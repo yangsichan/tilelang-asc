@@ -67,11 +67,6 @@ def _validate_length_values(lengths, width, name="topk_length"):
     return host_lengths
 
 
-def _constant_on_device(shape, value, dtype, device):
-    # Build metadata/sink defaults on CPU, then transfer their bytes.
-    return torch.full(shape, value, dtype=dtype, device="cpu").to(device)
-
-
 def _max_tasks_per_core(sq, width, grid):
     tiles = (width + 127) // 128
     return (sq * tiles + grid - 1) // grid + tiles
@@ -269,6 +264,7 @@ def _build_multi_tile(
     unroll_pairs=False,
     input_sq=None,
     kv_split=1,
+    has_sink=True,
 ):
     """Online attention over contiguous Query ranges.
 
@@ -290,6 +286,9 @@ def _build_multi_tile(
     from tilelang.layout import make_ascend_compact_nz_layout, make_ascend_l0c_layout
 
     block, qk_d, pv_d = KV_TILE_ROWS, 128, 128
+    single_tile = width <= block
+    rescale_tiles = not single_tile and fixed_offset is None
+    use_sink = has_sink and kv_split == 1
     input_sq = sq if input_sq is None else input_sq
     input_width = width * kv_split
     output_dtype = "float32" if kv_split > 1 else "bfloat16"
@@ -309,17 +308,15 @@ def _build_multi_tile(
     static_full = bool(full_length and legal_indices)
     direct_kv_l1 = _use_direct_kv_l1(width, full_length, pipeline_queries, full_valid_kv, pair_dma, kv_split)
     meta_cols = 2 if (full_length or not pipeline_queries) else _meta_cols(sq, width, grid)
-    # Match the baseline L1 budget for the pipelined path: three KV slots,
-    # two P slots and the three Q half slots.
+    # The baseline P slots now hold the two weight components. This keeps
+    # the L1 budget with three KV slots and the three Q half slots.
     stages = 2 if pipeline_stages == 2 and prefetch_kv else 1
     # Task stages address their buffers by logical task. In the nested schedule
     # the tile loop restarts for each Query, so those buffers use a counter.
     if pipeline_queries:
         kv_versions = (kv_slots, "iteration")
-        p_versions = (2, "iteration")
     else:
         kv_versions = (3, "counter") if stages == 2 else 1
-        p_versions = (2, "counter") if stages == 2 else 1
     max_pair_delta = (2**31 - 1) // (D * 2)
 
     def tail_rows_for(n):
@@ -638,21 +635,19 @@ def _build_multi_tile(
         T.dual_copy(scores[:, :tile_rows], score_ub[:, :tile_rows])
 
     @T.macro
-    def softmax_tile(
-        tile, score_ub, valid, raw, stats, p_scale, m, ell, alpha, sink_ub, tail64, tail_rows, state, task_max, task_sum, masked, short
-    ):
+    def softmax_tile(tile, score_ub, valid, raw, residual, stats, m, ell, alpha, tail_rows, state, task_max, task_sum, masked, short):
         full = S.pset(32, "PAT_ALL")
         heads = S.pset(32, "PAT_VL32")
         scalar = S.pset(32, "PAT_VL1")
         p_mask = S.pset(16, "PAT_VL64")
         zero = S.vdup(T.float32(0), "float32", full)
-        one = S.vdup(T.float32(1), "float32", full)
         neg_inf = S.vdup(-T.infinity("float32"), "float32", full)
-        if tile == 0:
-            S.vsts(m[state, 0], neg_inf, full)
-            S.vsts(ell[state, 0], zero, full)
-            S.mem_bar("VST_VLD")
-        if short:
+        if not single_tile:  # noqa: SIM102 - Python guard around the TIR tile check
+            if tile == 0:
+                S.vsts(m[state, 0], neg_inf, full)
+                S.vsts(ell[state, 0], zero, full)
+                S.mem_bar("VST_VLD")
+        if short:  # noqa: SIM102 - short is a Python flag; tail_rows is a TIR value
             if tail_rows < 64:
                 # FIXP only initialized the active Cube columns. The
                 # aligned vector load also reads the rest of this half.
@@ -661,19 +656,10 @@ def _build_multi_tile(
                 for h in T.serial(half):
                     S.vsts(score_ub[h, 0], neg_inf, padding)
                 S.mem_bar("VST_VLD")
-        elif tail64:
-            for h in T.serial(half):
-                S.vsts(score_ub[h, 64], neg_inf, full)
-            S.mem_bar("VST_VLD")
         if masked:
             v0 = S.vcmps(S.vld(valid[0]), T.int32(0), full, "ne")
             if not short:
                 v1 = S.vcmps(S.vld(valid[64]), T.int32(0), full, "ne")
-        elif width % block != 0:
-            # Full-length tails have exactly 64 rows. Keep the unused
-            # score half out of the sum even if the active scores are NaN.
-            tail_lanes = S.vdup(T.cast(tail64, "int32"), "int32", full)
-            v1 = S.vcmps(tail_lanes, T.int32(0), full, "eq")
         for h in T.serial(half):
             r0 = S.vld(score_ub[h, 0])
             if masked:
@@ -689,33 +675,29 @@ def _build_multi_tile(
             # row result is equivalent because scale is positive.
             S.vsts(stats[h], S.vcmax(row_max, full), scalar, "ONEPT_B32")
         S.mem_bar("VST_VLD")
-        old_m = S.vld(m[state, 0])
-        new_m = S.vmax(old_m, S.vmuls(S.vld(stats[0]), T.float32(scale), heads), heads)
+        tile_max = S.vmuls(S.vld(stats[0]), T.float32(scale), heads)
+        if single_tile:
+            new_m = tile_max
+        else:
+            old_m = S.vld(m[state, 0])
+            new_m = S.vmax(old_m, tile_max, heads)
         if fixed_offset is None:
             empty = S.vcmps(new_m, -T.infinity("float32"), heads, "eq")
             origin = S.vsel(zero, new_m, empty)
-            old_empty = S.vcmps(old_m, -T.infinity("float32"), heads, "eq")
-            factor = S.vsel(zero, S.vexp(S.vsub(old_m, origin, heads), heads), old_empty)
-            sink = S.vld(sink_ub[0])
-            sink_infinite = S.vcmps(sink, T.infinity("float32"), heads, "eq")
-            output_max = S.vmax(new_m, sink, heads)
-            old_output_max = S.vmax(old_m, sink, heads)
-            degenerate = S.por(sink_infinite, S.vcmps(output_max, -T.infinity("float32"), heads, "eq"), heads)
-            output_origin = S.vsel(zero, output_max, degenerate)
-            output_alpha = S.vsel(one, S.vexp(S.vsub(old_output_max, output_origin, heads), heads), degenerate)
-            output_scale = S.vsel(zero, S.vexp(S.vsub(new_m, output_origin, heads), heads), sink_infinite)
-            S.vsts(p_scale[0], output_scale, heads)
         else:
             origin = S.vdup(T.float32(fixed_offset), "float32", full)
-            factor = one
-            output_alpha = one
         S.vsts(m[state, 0], new_m, full)
-        S.vsts(alpha[0], output_alpha, heads)
+        if rescale_tiles:
+            old_empty = S.vcmps(old_m, -T.infinity("float32"), heads, "eq")
+            factor = S.vsel(zero, S.vexp(S.vsub(old_m, origin, heads), heads), old_empty)
+            S.vsts(alpha[0], factor, heads)
         S.vsts(stats[0], origin, full)
         S.mem_bar("VST_VLD")
         p0_ptr = S.make_ubuf_ptr(T.access_ptr(raw[0], "w", extent=4 * pitch * 16), "bfloat16")
+        r0_ptr = S.make_ubuf_ptr(T.access_ptr(residual[0], "w", extent=4 * pitch * 16), "bfloat16")
         if not short:
             p1_ptr = S.make_ubuf_ptr(T.access_ptr(raw[4 * pitch * 16], "w", extent=4 * pitch * 16), "bfloat16")
+            r1_ptr = S.make_ubuf_ptr(T.access_ptr(residual[4 * pitch * 16], "w", extent=4 * pitch * 16), "bfloat16")
         for h in T.serial(half):
             origin_h = S.vld(stats[h], "BRC_B32")
             # Reload and scale the QK scores without a scaled-score buffer.
@@ -732,100 +714,78 @@ def _build_multi_tile(
                 if masked:
                     s1 = S.vsel(s1, neg_inf, v1)
                 p1 = S.vexp(S.vsub(s1, origin_h, full), full)
-                if masked or width % block != 0:
+                if masked:
                     p1 = S.vsel(p1, zero, v1)
                 row_prob = S.vadd(p0, p1, full)
             S.vsts(stats[h], S.vcadd(row_prob, full), scalar, "ONEPT_B32")
-            if fixed_offset is None:
-                # Keep the exact KV-only sum above. Cube receives weights
-                # on the output scale that includes the sink anchor.
-                scale_h = S.vld(p_scale[h], "BRC_B32")
-                b0 = S.vcvt(S.vmul(p0, scale_h, full), "bfloat16", full, sat=False, part=0)
-                if not short:
-                    b1 = S.vcvt(S.vmul(p1, scale_h, full), "bfloat16", full, sat=False, part=0)
-            else:
-                b0 = S.vcvt(p0, "bfloat16", full, sat=False, part=0)
-                if not short:
-                    b1 = S.vcvt(p1, "bfloat16", full, sat=False, part=0)
+            # Preserve the part discarded by the first BF16 rounding.
+            b0 = S.vcvt(p0, "bfloat16", full, sat=False, part=0)
+            error0 = S.vsub(p0, S.vcvt(b0, "float32", full, part=0), full)
+            d0 = S.vcvt(error0, "bfloat16", full, sat=False, part=0)
             pack0 = T.reinterpret(S.vpack(T.reinterpret(b0, "uint32x64"), 0), "bfloat16x128")
             p0_ptr = S.vsstb(pack0, p0_ptr, (pitch << 16) | 1, p_mask, update=True)
+            delta0 = T.reinterpret(S.vpack(T.reinterpret(d0, "uint32x64"), 0), "bfloat16x128")
+            r0_ptr = S.vsstb(delta0, r0_ptr, (pitch << 16) | 1, p_mask, update=True)
             if not short:
+                b1 = S.vcvt(p1, "bfloat16", full, sat=False, part=0)
+                error1 = S.vsub(p1, S.vcvt(b1, "float32", full, part=0), full)
+                d1 = S.vcvt(error1, "bfloat16", full, sat=False, part=0)
                 pack1 = T.reinterpret(S.vpack(T.reinterpret(b1, "uint32x64"), 0), "bfloat16x128")
                 p1_ptr = S.vsstb(pack1, p1_ptr, (pitch << 16) | 1, p_mask, update=True)
+                delta1 = T.reinterpret(S.vpack(T.reinterpret(d1, "uint32x64"), 0), "bfloat16x128")
+                r1_ptr = S.vsstb(delta1, r1_ptr, (pitch << 16) | 1, p_mask, update=True)
         S.mem_bar("VST_VLD")
-        total = S.vadd(S.vmul(factor, S.vld(ell[state, 0]), heads), S.vld(stats[0]), heads)
+        tile_sum = S.vld(stats[0])
+        if single_tile:
+            total = tile_sum
+        elif rescale_tiles:
+            total = S.vadd(S.vmul(factor, S.vld(ell[state, 0]), heads), tile_sum, heads)
+        else:
+            total = S.vadd(S.vld(ell[state, 0]), tile_sum, heads)
         S.vsts(ell[state, 0], total, full)
         if pipeline_queries:
             S.vsts(task_max[0, 0], new_m, heads)
             S.vsts(task_sum[0, 0], total, heads)
 
     @T.macro
-    def softmax(tile, score_ub, valid, prob_ub, p_l1, m, ell, alpha, sink_ub, tail64, tail_rows, state, task_max, task_sum):
+    def softmax(
+        tile, score_ub, valid, prob_ub, residual_ub, p_l1, residual_l1, m, ell, alpha, tail64, tail_rows, state, task_max, task_sum
+    ):
         stats = T.alloc_shared((64,), "float32")
-        p_scale = T.alloc_shared((64,), "float32")
         raw = T.Tensor((pitch * block,), "bfloat16", prob_ub.data, scope="shared.dyn")
-        T.annotate_buffer_versions({stats: 1, p_scale: 1})
+        residual = T.Tensor((pitch * block,), "bfloat16", residual_ub.data, scope="shared.dyn")
+        T.annotate_buffer_versions({stats: 1})
         with T.SimdVF():
-            if not full_length and tail64:
+            if tail64:
                 softmax_tile(
-                    tile,
-                    score_ub,
-                    valid,
-                    raw,
-                    stats,
-                    p_scale,
-                    m,
-                    ell,
-                    alpha,
-                    sink_ub,
-                    tail64,
-                    tail_rows,
-                    state,
-                    task_max,
-                    task_sum,
-                    True,
-                    True,
+                    tile, score_ub, valid, raw, residual, stats, m, ell, alpha, tail_rows, state, task_max, task_sum, not static_full, True
                 )
             else:
                 softmax_tile(
-                    tile,
-                    score_ub,
-                    valid,
-                    raw,
-                    stats,
-                    p_scale,
-                    m,
-                    ell,
-                    alpha,
-                    sink_ub,
-                    tail64,
-                    tail_rows,
-                    state,
-                    task_max,
-                    task_sum,
-                    not static_full,
-                    False,
+                    tile, score_ub, valid, raw, residual, stats, m, ell, alpha, tail_rows, state, task_max, task_sum, not static_full, False
                 )
-        # Publish P on MTE3 after both scan passes.
-        if full_length:
+        # A short PV only reads the first half of either weight buffer.
+        if full_blocks:
             T.dual_copy(prob_ub[:half, :], p_l1)
+            T.dual_copy(residual_ub[:half, :], residual_l1)
         else:
             with T.Task():
                 if tail64:
                     T.dual_copy(prob_ub[:half, :64], p_l1[:, :64])
+                    T.dual_copy(residual_ub[:half, :64], residual_l1[:, :64])
                 else:
                     T.dual_copy(prob_ub[:half, :], p_l1)
+                    T.dual_copy(residual_ub[:half, :], residual_l1)
 
     @T.macro
-    def pv(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, tile_rows):
-        if direct_kv_l1:
-            T.copy(p_l1[:, :tile_rows], pa[:, :tile_rows])
+    def pv(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, tile_rows):
+        T.copy(p_l1[:, :tile_rows], pa[:, :tile_rows])
+        T.copy(residual_l1[:, :tile_rows], pa_residual[:, :tile_rows])
         for part in T.serial(D // pv_d):
-            if not direct_kv_l1:
-                # On the shared L0A ring each panel owns its operand writes.
-                T.copy(p_l1[:, :tile_rows], pa[:, :tile_rows])
+            # Both MMADs consume the same V panel and accumulate in L0C.
             T.copy(kv_l1[:tile_rows, part * pv_d : (part + 1) * pv_d], vb[:, :tile_rows], transpose=True)
             T.gemm(pa[:, :tile_rows], vb[:, :tile_rows], product_parts[part, :, :], transpose_B=True, clear_accum=True)
+            T.gemm(pa_residual[:, :tile_rows], vb[:, :tile_rows], product_parts[part, :, :], transpose_B=True, clear_accum=False)
         T.dual_copy(product, product_ub)
 
     @T.macro
@@ -841,35 +801,66 @@ def _build_multi_tile(
             qk(q_l1, kv_l1, qa, kb, scores, score_ub, slot0, slot1, 64)
 
     @T.macro
-    def pv_tail(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, n):
+    def pv_tail(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, n):
         # PV contracts over the same real prefix, so invalid KV rows are
         # excluded from the GEMM instead of contributing 0 * KV.
         if n <= 1:
-            pv(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, 16)
+            pv(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, 16)
         elif n <= 33:
-            pv(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, 48)
+            pv(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, 48)
         else:
-            pv(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, 64)
+            pv(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, 64)
 
     @T.macro
     def update_output(tile, product_ub, accum, alpha):
         with T.SimdVF():
             full = S.pset(32, "PAT_ALL")
             for h in T.serial(half):
-                if tile == 0:
+                if single_tile or tile == 0:
                     for chunk in T.serial(D // 64):
                         value = S.vld(product_ub[h, chunk * 64])
                         S.vsts(accum[h, chunk * 64], value, full, "NORM_B32")
                 else:
-                    factor = S.vld(alpha[h], "BRC_B32")
+                    if rescale_tiles:
+                        factor = S.vld(alpha[h], "BRC_B32")
                     for chunk in T.serial(D // 64):
                         previous = S.vld(accum[h, chunk * 64])
                         current = S.vld(product_ub[h, chunk * 64])
-                        value = S.vadd(S.vmul(previous, factor, full), current, full)
+                        if rescale_tiles:
+                            previous = S.vmul(previous, factor, full)
+                        value = S.vadd(previous, current, full)
                         S.vsts(accum[h, chunk * 64], value, full, "NORM_B32")
 
     @T.macro
-    def finish(row, O, MaxLogits, LSE, accum, out_ub, m, ell, sink_ub, max_ub, lse_ub, inv_ub, sid, state):
+    def normalize_output(numerator_ub, out_ub, inv_ub, previous_ub=None, alpha=None):
+        full = S.pset(32, "PAT_ALL")
+        # Forward compaction is safe when the output aliases the accumulated
+        # numerator: the BF16 writes precede every unread FP32 element.
+        for h in T.serial(half):
+            inverse_h = S.vld(inv_ub[h], "BRC_B32")
+            if alpha is not None:
+                factor = S.vld(alpha[h], "BRC_B32")
+            for chunk in T.serial(D // 64):
+                col = chunk * 64
+                current = S.vld(numerator_ub[h, col])
+                if previous_ub is not None:
+                    previous = S.vld(previous_ub[h, col])
+                    if alpha is not None:
+                        previous = S.vmul(previous, factor, full)
+                    numerator = S.vadd(previous, current, full)
+                else:
+                    numerator = current
+                value = S.vmul(numerator, inverse_h, full)
+                if kv_split > 1:
+                    S.vsts(out_ub[h, col], value, full, "NORM_B32")
+                else:
+                    packed = S.vcvt(value, "bfloat16", full, sat=False, part=0)
+                    S.vsts(out_ub[h, col], packed, full, "PK_B32")
+
+    @T.macro
+    def finish(
+        row, O, MaxLogits, LSE, accum, out_ub, m, ell, sink_ub, max_ub, lse_ub, inv_ub, sid, state, product_ub=None, tile=0, alpha=None
+    ):
         with T.SimdVF():
             full = S.pset(32, "PAT_ALL")
             heads = S.pset(32, "PAT_VL32")
@@ -885,31 +876,36 @@ def _build_multi_tile(
             else:
                 origin = S.vdup(T.float32(fixed_offset), "float32", full)
             lse = S.vsel(S.vadd(origin, S.vln(safe_total, heads), heads), inf, nonempty)
-            sink = S.vld(sink_ub[0])
-            if fixed_offset is None:
-                sink_infinite = S.vcmps(sink, T.infinity("float32"), heads, "eq")
-                output_max = S.vsel(zero, S.vmax(origin, sink, heads), sink_infinite)
-                kv_term = S.vmul(safe_total, S.vexp(S.vsub(origin, output_max, heads), heads), heads)
-                sink_term = S.vexp(S.vsub(sink, output_max, heads), heads)
+            if use_sink:
+                sink = S.vld(sink_ub[0])
+                if fixed_offset is None:
+                    # Apply sink scaling once to the final FP32 numerator.
+                    sink_infinite = S.vcmps(sink, T.infinity("float32"), heads, "eq")
+                    output_max = S.vsel(zero, S.vmax(origin, sink, heads), sink_infinite)
+                    kv_scale = S.vsel(zero, S.vexp(S.vsub(origin, output_max, heads), heads), sink_infinite)
+                    kv_term = S.vmul(safe_total, kv_scale, heads)
+                    sink_term = S.vsel(one, S.vexp(S.vsub(sink, output_max, heads), heads), sink_infinite)
+                else:
+                    kv_scale = one
+                    kv_term = safe_total
+                    sink_term = S.vexp(S.vsub(sink, origin, heads), heads)
+                normalization = S.vdiv(kv_scale, S.vadd(kv_term, sink_term, heads), heads, precision="exact")
             else:
-                kv_term = safe_total
-                sink_term = S.vexp(S.vsub(sink, origin, heads), heads)
-            inverse = S.vsel(S.vdiv(one, S.vadd(kv_term, sink_term, heads), heads, precision="exact"), zero, nonempty)
+                normalization = S.vdiv(one, safe_total, heads, precision="exact")
+            inverse = S.vsel(normalization, zero, nonempty)
             S.vsts(max_ub[0], maximum, heads, extent=half)
             S.vsts(lse_ub[0], lse, heads, extent=half)
             S.vsts(inv_ub[0], inverse, heads, extent=half)
             S.mem_bar("VST_VLD")
-            # Forward compaction is safe: each BF16 write lies before the
-            # FP32 input bytes consumed by any following head or chunk.
-            for h in T.serial(half):
-                inverse_h = S.vld(inv_ub[h], "BRC_B32")
-                for chunk in T.serial(D // 64):
-                    value = S.vmul(S.vld(accum[h, chunk * 64]), inverse_h, full)
-                    if kv_split > 1:
-                        S.vsts(out_ub[h, chunk * 64], value, full, "NORM_B32")
-                    else:
-                        packed = S.vcvt(value, "bfloat16", full, sat=False, part=0)
-                        S.vsts(out_ub[h, chunk * 64], packed, full, "PK_B32")
+            if product_ub is None:
+                normalize_output(accum, out_ub, inv_ub)
+            elif single_tile:
+                normalize_output(product_ub, out_ub, inv_ub)
+            else:
+                if tile == 0:
+                    normalize_output(product_ub, out_ub, inv_ub)
+                else:
+                    normalize_output(product_ub, out_ub, inv_ub, accum, alpha)
         if pipeline_queries:
             start = row * H + sid * half
             T.copy(out_ub, O[start : start + half, :])
@@ -943,13 +939,11 @@ def _build_multi_tile(
             q_l1 = T.alloc_l1((q_slots, H, q_half), "bfloat16")
             kv_l1 = T.alloc_l1((block, D), "bfloat16")
             p_l1 = T.alloc_l1((H, block), "bfloat16")
+            residual_l1 = T.alloc_l1((H, block), "bfloat16")
             qa = T.alloc_l0a((H, qk_d), "bfloat16")
-            if direct_kv_l1:
-                # Two 16 KiB Q slots and one 16 KiB P slot fit in L0A.
-                pa = T.alloc_l0a((H, block), "bfloat16")
-                T.annotate_buffer_versions({pa: 1})
-            else:
-                pa = T.Tensor((H, block), "bfloat16", qa.data, scope="shared.l0a")
+            # Two Q banks and the two weight components fit in 64 KiB L0A.
+            pa = T.alloc_l0a((H, block), "bfloat16")
+            pa_residual = T.alloc_l0a((H, block), "bfloat16")
             kb = T.alloc_l0b((block, qk_d), "bfloat16")
             vb = T.Tensor((pv_d, block), "bfloat16", kb.data, scope="shared.l0b")
             scores = T.alloc_l0c((H, block), "float32")
@@ -960,6 +954,7 @@ def _build_multi_tile(
             valid = T.alloc_shared((1 if static_full else block,), "int32")
             score_ub = T.alloc_shared((half, block), "float32")
             prob_ub = T.alloc_shared((pitch, block), "bfloat16")
+            residual_ub = T.alloc_shared((pitch, block), "bfloat16")
             product_ub = T.alloc_shared((half, D), "float32")
             accum = T.alloc_shared((half, D), "float32")
             out_ub = T.Tensor((half, D), output_dtype, accum.data, scope="shared.dyn")
@@ -974,20 +969,37 @@ def _build_multi_tile(
             else:
                 task_max = m
                 task_sum = ell
-            alpha = T.alloc_shared((64,), "float32")
-            sink_ub = T.alloc_shared((64,), "float32")
+            if rescale_tiles:
+                alpha = T.alloc_shared((64,), "float32")
+                T.annotate_buffer_versions({alpha: (2, "iteration") if pipeline_queries else 1})
+            else:
+                alpha = None
+            if use_sink:
+                sink_ub = T.alloc_shared((64,), "float32")
+                T.annotate_buffer_versions({sink_ub: 1})
+            else:
+                sink_ub = None
             max_ub = T.alloc_shared((half,), "float32")
             lse_ub = T.alloc_shared((half,), "float32")
             inv_ub = T.alloc_shared((half,), "float32")
-            T.annotate_layout({prob_ub: make_ascend_compact_nz_layout(prob_ub), product: make_ascend_l0c_layout(product)})
+            T.annotate_layout(
+                {
+                    prob_ub: make_ascend_compact_nz_layout(prob_ub),
+                    residual_ub: make_ascend_compact_nz_layout(residual_ub),
+                    product: make_ascend_l0c_layout(product),
+                }
+            )
             # QK's K loops and PV's N loop are disjoint owners of L0B.
             # Counter versioning alternates slots at every operand panel.
             T.annotate_buffer_versions(
                 {
                     kv_l1: kv_versions,
-                    p_l1: p_versions,
+                    p_l1: 1,
+                    residual_l1: 1,
                     qa: (2, "counter"),
                     kb: (2, "counter"),
+                    pa: 1,
+                    pa_residual: 1,
                     scores: 1,
                     product_parts: 1,
                     product: 1,
@@ -996,13 +1008,12 @@ def _build_multi_tile(
                     valid: 1 if static_full else ((3, "iteration") if pipeline_queries else 1),
                     score_ub: (2, "iteration") if pipeline_queries else 1,
                     prob_ub: 1,
+                    residual_ub: 1,
                     product_ub: 1,
                     accum: 1,
                     out_ub: 1,
                     m: 1,
                     ell: 1,
-                    alpha: (2, "iteration") if pipeline_queries else 1,
-                    sink_ub: 1,
                     max_ub: 1,
                     lse_ub: 1,
                     inv_ub: 1,
@@ -1014,11 +1025,10 @@ def _build_multi_tile(
             # combination uses compiler-managed Q synchronization instead.
             if not (pipeline_queries and full_length and width % block != 0):
                 T.annotate_manual_multi_buffer(q_l1)
-            with T.SimdVF():
-                full = S.pset(32, "PAT_ALL")
-                initial_sink = -T.infinity("float32") if kv_split > 1 else T.float32(0)
-                S.vsts(sink_ub[0], S.vdup(initial_sink, "float32", full), full)
-            if kv_split == 1:
+            if use_sink:
+                with T.SimdVF():
+                    full = S.pset(32, "PAT_ALL")
+                    S.vsts(sink_ub[0], S.vdup(T.float32(0), "float32", full), full)
                 T.copy(Sink[sid * half : (sid + 1) * half], sink_ub[:half])
             # Cost-balanced contiguous query ownership: the wrapper supplies
             # each core's start/count and, for the task pipeline, a flat list
@@ -1105,16 +1115,57 @@ def _build_multi_tile(
                             load_q_half(Q, q_l1, next_row, next_q, 0)
                             load_q_half(Q, q_l1, next_row, next_q1, 1)
                     with T.Stage(2):
-                        softmax(tile, score_ub, valid, prob_ub, p_l1, m, ell, alpha, sink_ub, tail64, tail_rows, state, task_max, task_sum)
+                        softmax(
+                            tile,
+                            score_ub,
+                            valid,
+                            prob_ub,
+                            residual_ub,
+                            p_l1,
+                            residual_l1,
+                            m,
+                            ell,
+                            alpha,
+                            tail64,
+                            tail_rows,
+                            state,
+                            task_max,
+                            task_sum,
+                        )
                     with T.Stage(3):
                         if tail64:
-                            pv_tail(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, n)
+                            pv_tail(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, n)
                         else:
-                            pv(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, block)
+                            pv(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, block)
                     with T.Stage(3):
-                        update_output(tile, product_ub, accum, alpha)
-                        if last:
-                            finish(row, O, MaxLogits, LSE, accum, out_ub, task_max, task_sum, sink_ub, max_ub, lse_ub, inv_ub, sid, 0)
+                        if full_length:
+                            update_output(tile, product_ub, accum, alpha)
+                            if last:
+                                finish(row, O, MaxLogits, LSE, accum, out_ub, task_max, task_sum, sink_ub, max_ub, lse_ub, inv_ub, sid, 0)
+                        else:
+                            if last:
+                                # Keep the final numerator in registers through normalization.
+                                finish(
+                                    row,
+                                    O,
+                                    MaxLogits,
+                                    LSE,
+                                    accum,
+                                    out_ub,
+                                    task_max,
+                                    task_sum,
+                                    sink_ub,
+                                    max_ub,
+                                    lse_ub,
+                                    inv_ub,
+                                    sid,
+                                    0,
+                                    product_ub,
+                                    tile,
+                                    alpha,
+                                )
+                            else:
+                                update_output(tile, product_ub, accum, alpha)
             else:
                 # Startup load for the first query, then rotate the half slots
                 # (0,1) -> (2,0) -> (1,2) by advancing two slots per query.
@@ -1158,11 +1209,27 @@ def _build_multi_tile(
                             qk_tail(q_l1, kv_l1, qa, kb, scores, score_ub, slot0, slot1, n)
                         else:
                             qk(q_l1, kv_l1, qa, kb, scores, score_ub, slot0, slot1, block)
-                        softmax(tile, score_ub, valid, prob_ub, p_l1, m, ell, alpha, sink_ub, tail64, tail_rows, 0, task_max, task_sum)
+                        softmax(
+                            tile,
+                            score_ub,
+                            valid,
+                            prob_ub,
+                            residual_ub,
+                            p_l1,
+                            residual_l1,
+                            m,
+                            ell,
+                            alpha,
+                            tail64,
+                            tail_rows,
+                            0,
+                            task_max,
+                            task_sum,
+                        )
                         if tail64:
-                            pv_tail(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, n)
+                            pv_tail(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, n)
                         else:
-                            pv(kv_l1, p_l1, pa, vb, product_parts, product, product_ub, block)
+                            pv(kv_l1, p_l1, residual_l1, pa, pa_residual, vb, product_parts, product, product_ub, block)
                         update_output(tile, product_ub, accum, alpha)
                     workspace_base = (workspace_base + tiles_eff) % kv_slots
                     # The last query needs no additional GM loads.
@@ -1191,6 +1258,7 @@ def build_prefill_kernel(
     workspace_l2_cache="NORMAL_FV",
     unroll_pairs=False,
     kv_split=1,
+    has_sink=True,
 ):
     """Build the prefill PrimFunc with an internal KV workspace.
 
@@ -1199,6 +1267,9 @@ def build_prefill_kernel(
     when needed. Variable-length tails shrink the Cube N to a 16-row bucket of
     the real prefix (64 stays the cap). The kernel supports lengths, invalid
     indices and sinks.
+    The value GEMM accumulates the BF16 weights and their BF16 rounding
+    residual into the same FP32 tile, using the same V operand for both.
+    has_sink=False specializes the epilogue for KV-only normalization.
     pipeline_stages accepts 1 or 2. Scheduling flags are optimization hints;
     they do not change numerical semantics.
     pipeline_queries=True scans one flat S2 task stream per core (tasks may
@@ -1254,6 +1325,7 @@ def build_prefill_kernel(
         unroll_pairs=bool(unroll_pairs),
         input_sq=sq,
         kv_split=kv_split,
+        has_sink=bool(has_sink),
         **options,
     )
 
@@ -1374,9 +1446,8 @@ def _kv_split_factor(sq, width, cores, requested=None, full_length=True, max_top
 class _SplitKernel:
     """One address-mapped attention launch followed by one device merge."""
 
-    def __init__(self, inner, merge, sq, split, width):
+    def __init__(self, inner, merge):
         self._inner, self._merge = inner, merge
-        self._sq, self._split, self._width = sq, split, width
 
     def get_kernel_source(self):
         return self._inner.get_kernel_source() + "\n" + self._merge.get_kernel_source()
@@ -1392,7 +1463,7 @@ class _SplitKernel:
         return self._merge(partial, maximum, lse, sink)
 
 
-def build_kv_merge_kernel(sq, split, cores):
+def build_kv_merge_kernel(sq, split, cores, *, has_sink=True):
     """Fuse stable split reduction, a single sink term, and BF16 output."""
     import tilelang.ascend.language as T
     from tilelang.ascend.language import simd as S
@@ -1415,16 +1486,19 @@ def build_kv_merge_kernel(sq, split, cores):
             maxima = T.alloc_shared((split, H), "float32")
             logs = T.alloc_shared((split, H), "float32")
             weights = T.alloc_shared((split, 64), "float32")
-            sink_ub = T.alloc_shared((64,), "float32")
+            if has_sink:
+                sink_ub = T.alloc_shared((64,), "float32")
+                T.annotate_buffer_versions({sink_ub: 1})
             out = T.alloc_shared((D,), "bfloat16")
             max_ub = T.alloc_shared((64,), "float32")
             lse_ub = T.alloc_shared((64,), "float32")
-            T.annotate_buffer_versions({values: 1, maxima: 1, logs: 1, weights: 1, sink_ub: 1, out: 1, max_ub: 1, lse_ub: 1})
+            T.annotate_buffer_versions({values: 1, maxima: 1, logs: 1, weights: 1, out: 1, max_ub: 1, lse_ub: 1})
             for step in T.serial(T.ceildiv(rows, grid)):
                 row = step * grid + bx
                 if row < rows:
                     query, head = row // H, row % H
-                    T.copy(Sink[head : head + 1], sink_ub[:1])
+                    if has_sink:
+                        T.copy(Sink[head : head + 1], sink_ub[:1])
                     for piece in T.serial(split):
                         base = (query * split + piece) * H
                         T.copy(Partial[base + head, :], values[piece, :])
@@ -1456,17 +1530,20 @@ def build_kv_merge_kernel(sq, split, cores):
                             total = S.vadd(total, weight, full)
                         safe_total = S.vsel(total, one, nonempty)
                         kv_lse = S.vadd(safe_anchor, S.vln(safe_total, full), full)
-                        sink = S.vld(sink_ub[0], "BRC_B32")
-                        sink_inf = S.vcmps(sink, T.infinity("float32"), full, "eq")
-                        origin = S.vmax(S.vsel(kv_lse, neg_inf, nonempty), sink, full)
-                        degenerate = S.por(sink_inf, S.vcmps(origin, -T.infinity("float32"), full, "eq"), full)
-                        safe_origin = S.vsel(zero, origin, degenerate)
-                        active = S.pand(nonempty, S.vcmps(sink, T.infinity("float32"), full, "ne"), full)
-                        kv_scale = S.vsel(S.vexp(S.vsub(safe_anchor, safe_origin, full), full), zero, active)
-                        sink_weight = S.vsel(one, S.vexp(S.vsub(sink, safe_origin, full), full), sink_inf)
-                        denominator = S.vadd(S.vmul(total, kv_scale, full), sink_weight, full)
-                        safe_denominator = S.vsel(denominator, one, S.vcmps(denominator, T.float32(0), full, "gt"))
-                        factor = S.vsel(S.vdiv(kv_scale, safe_denominator, full, precision="exact"), zero, active)
+                        if has_sink:
+                            sink = S.vld(sink_ub[0], "BRC_B32")
+                            sink_inf = S.vcmps(sink, T.infinity("float32"), full, "eq")
+                            origin = S.vmax(S.vsel(kv_lse, neg_inf, nonempty), sink, full)
+                            degenerate = S.por(sink_inf, S.vcmps(origin, -T.infinity("float32"), full, "eq"), full)
+                            safe_origin = S.vsel(zero, origin, degenerate)
+                            active = S.pand(nonempty, S.vcmps(sink, T.infinity("float32"), full, "ne"), full)
+                            kv_scale = S.vsel(S.vexp(S.vsub(safe_anchor, safe_origin, full), full), zero, active)
+                            sink_weight = S.vsel(one, S.vexp(S.vsub(sink, safe_origin, full), full), sink_inf)
+                            denominator = S.vadd(S.vmul(total, kv_scale, full), sink_weight, full)
+                            safe_denominator = S.vsel(denominator, one, S.vcmps(denominator, T.float32(0), full, "gt"))
+                            factor = S.vsel(S.vdiv(kv_scale, safe_denominator, full, precision="exact"), zero, active)
+                        else:
+                            factor = S.vsel(S.vdiv(one, safe_total, full, precision="exact"), zero, nonempty)
                         S.vsts(max_ub[0], best, full)
                         S.vsts(lse_ub[0], S.vsel(kv_lse, inf, nonempty), full)
                         S.mem_bar("VST_VLD")
@@ -1508,6 +1585,7 @@ def _compile_prefill(
     unroll_pairs=False,
     kv_split=None,
     max_topk_length=None,
+    has_sink=True,
 ):
     # Resolve environment overrides before the cache lookup so a stale cached
     # kernel never hides a requested change of partitioning.
@@ -1528,6 +1606,7 @@ def _compile_prefill(
         workspace_l2_cache,
         bool(unroll_pairs),
         split,
+        bool(has_sink),
     )
 
 
@@ -1547,6 +1626,7 @@ def _compile_prefill_cached(
     workspace_l2_cache,
     unroll_pairs,
     split,
+    has_sink,
 ):
     import tilelang
     from tvm.target import Target
@@ -1568,6 +1648,7 @@ def _compile_prefill_cached(
                 workspace_l2_cache=workspace_l2_cache,
                 unroll_pairs=unroll_pairs,
                 kv_split=split,
+                has_sink=has_sink,
             ),
             target=target,
             execution_backend="tvm_ffi",
@@ -1587,8 +1668,10 @@ def _compile_prefill_cached(
         )
         if split == 1:
             return inner
-        merge = tilelang.compile(build_kv_merge_kernel(sq, split, cores), target=target, execution_backend="tvm_ffi", out_idx=[4, 5, 6])
-        return _SplitKernel(inner, merge, sq, split, width)
+        merge = tilelang.compile(
+            build_kv_merge_kernel(sq, split, cores, has_sink=has_sink), target=target, execution_backend="tvm_ffi", out_idx=[4, 5, 6]
+        )
+        return _SplitKernel(inner, merge)
 
 
 def flash_mla_sparse_fwd(
@@ -1663,12 +1746,9 @@ def flash_mla_sparse_fwd(
     if attn_sink is not None:
         _check_tensor("attn_sink", attn_sink, (H,), torch.float32, q.device)
     _require_npu(q)
-    lengths = _constant_on_device((sq,), width, torch.int32, q.device) if topk_length is None else topk_length.contiguous()
-    sink = _constant_on_device((H,), -math.inf, torch.float32, q.device) if attn_sink is None else attn_sink.contiguous()
-    # The reserved ExtraIndices/ExtraLengths arguments are never read by the
-    # shared main kernel; reuse a correctly shaped INT32 tensor as their ABI
-    # placeholder instead of allocating and transferring zeros per call.
-    zeros = lengths
+    # These ABI slots are unread in the implicit-length and no-sink variants.
+    lengths = torch.empty((sq,), dtype=torch.int32, device=q.device) if topk_length is None else topk_length.contiguous()
+    sink = torch.empty((H,), dtype=torch.float32, device=q.device) if attn_sink is None else attn_sink.contiguous()
     kv_flat = kv.contiguous().view(skv, D)
     idx = indices.contiguous().view(sq, width)
     with torch.npu.device(q.device):
@@ -1678,7 +1758,7 @@ def flash_mla_sparse_fwd(
             # The flat task table needs host-visible lengths; keep the
             # per-query schedule when validate_values=False skipped the read.
             stream_queries = False
-        options = {"pipeline_queries": stream_queries}
+        options = {"pipeline_queries": stream_queries, "has_sink": attn_sink is not None}
         if full_length:
             # One start/count record per core replaces the per-tile table.
             options["full_length"] = True
@@ -1693,5 +1773,6 @@ def flash_mla_sparse_fwd(
         # Full prefixes use the kernel's cached equal-range header. Varying
         # prefixes use the same virtual-query metadata builder as benchmarks.
         meta = None if full_length else kernel.prepare_metadata(host_lengths, sq).to(q.device)
-        o, max_logits, lse = kernel(flat_q, kv_flat, idx, lengths, kv_flat[:1], zeros.view(sq, 1), zeros, sink, meta)
+        # Existing inputs also serve as the three unread extra-cache arguments.
+        o, max_logits, lse = kernel(flat_q, kv_flat, idx, lengths, kv_flat[:1], lengths.view(sq, 1), lengths, sink, meta)
     return o.view(sq, H, D), max_logits.view(sq, H), lse.view(sq, H)
