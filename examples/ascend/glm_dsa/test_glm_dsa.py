@@ -32,7 +32,7 @@ def _build_mask_flag_probe(kv_len):
             T.copy(Mask, row)
             T.copy(Indices, selected)
             _expand_mask_row(row, words, kv_len)
-            _vector_mask_penalty(selected, words, penalty, kv_len)
+            _vector_mask_penalty(selected, words, penalty, kv_len, 0, False)
             T.copy(penalty, Out)
 
     return flags
@@ -110,18 +110,15 @@ def test_fully_masked_query_emits_zeros():
     assert torch.count_nonzero(actual.float()) == 0
 
 
-def test_partial_tile_tail():
-    """Ksel is not a multiple of the 128-wide tile, so the last tile is partial."""
-    _check(1, 16, 160, 8)
+@pytest.mark.parametrize("kv_len", [145, 160, 319])
+def test_partial_tile_tail(kv_len):
+    """Cover odd and even partial index tiles on the scalar mask path."""
+    _check(1, 16, kv_len, 8)
 
 
 @pytest.mark.parametrize("kv_len,seq_len", [(257, 8), (2049, 4)])
 def test_unaligned_kv_len(kv_len, seq_len):
-    """T need not be 32-aligned or <= 32768.
-
-    Both lengths read masks from GM. Sparse indices use GM reads for every
-    shape; T=2049 also exercises the 2048-position TopK limit.
-    """
+    """Cover scalar fallback and aligned DMA staging for unaligned mask rows."""
     _check(1, seq_len, kv_len, seq_len)
 
 

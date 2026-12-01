@@ -116,7 +116,7 @@ def _expand_mask_row(mask_row_ub, mask_words_ub, kv_len):
 
 
 @T.macro
-def _vector_mask_penalty(indices_ub, mask_words_ub, penalty_ub, kv_len):
+def _vector_mask_penalty(indices_ub, mask_words_ub, penalty_ub, kv_len, row_offset, shift_indices):
     """Produce this tile's 128 flags, matching the ascending paired K/V DMA."""
     with T.SimdVF():
         S.mem_bar("VST_VLD")
@@ -124,6 +124,10 @@ def _vector_mask_penalty(indices_ub, mask_words_ub, penalty_ub, kv_len):
         even, odd = S.vld2(indices_ub[0], "DINTLV_B32")
         first = T.reinterpret(S.vmin(even, odd, full), "uint32x64")
         second = T.reinterpret(S.vmax(even, odd, full), "uint32x64")
+        if shift_indices:
+            offset = S.vdup(T.uint32(row_offset), "uint32", full)
+            first = S.vadd(first, offset, full)
+            second = S.vadd(second, offset, full)
         keep_first = S.vgather2(T.access_ptr(mask_words_ub[0], "r", extent=kv_len), first, full)
         keep_second = S.vgather2(T.access_ptr(mask_words_ub[0], "r", extent=kv_len), second, full)
         zero = S.vdup(T.float32(0.0), ACCUM_DTYPE, full)
@@ -161,15 +165,15 @@ def glm_dsa_fwd(
     # The softmax handles two fp32x64 vectors and packs one bf16x128 vector.
     assert BLOCK_TOP_K == 128, "The current SIMD softmax packing requires block_topk == 128"
 
-    # One attention_mask row costs kv_len bytes of UB and its DMA source origin
-    # is the row start, so bulk staging is only legal when that origin and the
-    # row length are both 32B aligned and the row fits the window.  Any other
-    # kv_len reads the mask scalar from GM instead: same result, slower pass.
+    # DMA starts at the 32-byte boundary before the logical row. Reserve
+    # enough table entries for the logical columns and the leading bytes.
     MASK_STAGE_BYTES = 32 * 1024
-    MASK_STAGED = (kv_len % 32 == 0) and (kv_len <= MASK_STAGE_BYTES)
-    # Bound the widened row's UB footprint; other lengths keep the scalar path.
-    VECTOR_MASK = MASK_STAGED and kv_len % 256 == 0 and kv_len <= 8192 and top_k % BLOCK_TOP_K == 0
-    # K/V always read their indices from GM, independent of the mask path.
+    MASK_STAGED = kv_len % 32 == 0 and kv_len <= MASK_STAGE_BYTES
+    MASK_DMA_BYTES = (kv_len // 256) * 256
+    MASK_WORDS = ((kv_len + (31 if kv_len % 32 else 0) + 255) // 256) * 256
+    VECTOR_MASK = MASK_DMA_BYTES > 0 and MASK_WORDS <= 8192 and top_k % BLOCK_TOP_K == 0
+    SHIFT_MASK_ROW = VECTOR_MASK and kv_len % 256 != 0
+    CACHE_SPARSE_MASK = kv_len > MASK_STAGE_BYTES and top_k % BLOCK_TOP_K == 0 and HEADS_PER_TASK > 1
 
     NUM_BLOCKS = pick_num_blocks(seq_len, batch_size, heads_per_task=HEADS_PER_TASK) if num_blocks is None else num_blocks
     assert NUM_BLOCKS > 0, "num_blocks must be positive"
@@ -441,9 +445,13 @@ def glm_dsa_fwd(
             alpha_ub = T.alloc_shared((ROWS_PER_AIV,), ACCUM_DTYPE)
             old_m_ub = T.alloc_shared((ROWS_PER_AIV,), ACCUM_DTYPE)
             penalty_ub = T.alloc_shared((BLOCK_TOP_K,), ACCUM_DTYPE)
-            mask_row_ub = T.alloc_shared((kv_len if MASK_STAGED else 32,), "uint8")
-            mask_words_ub = T.alloc_shared((kv_len if VECTOR_MASK else 1,), "uint32")
+            mask_row_ub = T.alloc_shared((MASK_DMA_BYTES if VECTOR_MASK else kv_len if MASK_STAGED else 32,), "uint8")
+            mask_words_ub = T.alloc_shared((MASK_WORDS if VECTOR_MASK else 1,), "uint32")
             mask_indices_ub = T.alloc_shared((BLOCK_TOP_K,), "int32")
+            mask_flags_ub = T.alloc_shared((NUM_TOPK_BLOCKS if CACHE_SPARSE_MASK else 1, BLOCK_TOP_K), ACCUM_DTYPE)
+
+            if SHIFT_MASK_ROW:
+                flat_mask = T.reshape(Mask, (batch_size * seq_len * kv_len,))
 
             T.annotate_layout(
                 {
@@ -493,14 +501,32 @@ def glm_dsa_fwd(
                 head_start = (query_group % HEAD_GROUPS) * HEADS_PER_TASK
                 batch_id = query // seq_len
                 query_id = query % seq_len
-                # The mask row is per query and per KV position, so when it can
-                # be staged it is loaded once per query/head-group task and reused by all
-                # index tiles.  Otherwise every lookup stays a GM scalar read.
-                if MASK_STAGED:
+                if SHIFT_MASK_ROW:
+                    row_start = query * kv_len
+                    row_offset = row_start % 32
+                    dma_start = row_start - row_offset
+                    # The DMA interval ends within the logical row, even on
+                    # the last query. Only the scalar remainder reaches its end.
+                    T.copy(flat_mask[dma_start : dma_start + MASK_DMA_BYTES], mask_row_ub)
+                    _expand_mask_row(mask_row_ub, mask_words_ub, MASK_DMA_BYTES)
+                    for position in T.serial(MASK_DMA_BYTES, row_offset + kv_len):
+                        mask_words_ub[position] = T.uint32(flat_mask[dma_start + position])
+                elif MASK_STAGED:
                     T.copy(Mask[batch_id, 0, query_id, 0:kv_len], mask_row_ub)
+                    if VECTOR_MASK:
+                        _expand_mask_row(mask_row_ub, mask_words_ub, kv_len)
 
-                if VECTOR_MASK:
-                    _expand_mask_row(mask_row_ub, mask_words_ub, kv_len)
+                if CACHE_SPARSE_MASK:
+                    # One flag per sparse position, shared by all heads in the
+                    # task. Generate flags in the same ascending pair order as K/V.
+                    for tile in T.serial(NUM_TOPK_BLOCKS):
+                        for pair in T.serial(BLOCK_TOP_K // 2):
+                            index0 = read_index(Indices, batch_id, query_id, tile * BLOCK_TOP_K, pair * 2)
+                            index1 = read_index(Indices, batch_id, query_id, tile * BLOCK_TOP_K, pair * 2 + 1)
+                            keep0 = Mask[batch_id, 0, query_id, T.min(index0, index1)] != T.uint8(0)
+                            keep1 = Mask[batch_id, 0, query_id, T.max(index0, index1)] != T.uint8(0)
+                            mask_flags_ub[tile, pair * 2] = T.if_then_else(keep0, T.float32(0), T.float32(1))
+                            mask_flags_ub[tile, pair * 2 + 1] = T.if_then_else(keep1, T.float32(0), T.float32(1))
 
                 for head_offset in T.serial(HEADS_PER_TASK):
                     head = head_start + head_offset
@@ -563,7 +589,16 @@ def glm_dsa_fwd(
 
                         if VECTOR_MASK:
                             T.copy(Indices[batch_id, query_id, block_base : block_base + BLOCK_TOP_K], mask_indices_ub)
-                            _vector_mask_penalty(mask_indices_ub, mask_words_ub, penalty_ub, kv_len)
+                            _vector_mask_penalty(
+                                mask_indices_ub, mask_words_ub, penalty_ub, MASK_WORDS, query * kv_len % 32, SHIFT_MASK_ROW
+                            )
+                        elif CACHE_SPARSE_MASK:
+                            with T.SimdVF():
+                                S.mem_bar("VST_VLD")
+                                active = S.pset(32, "PAT_ALL")
+                                for column in T.serial(0, BLOCK_TOP_K, 64):
+                                    flags = S.vld(mask_flags_ub[block, column], "NORM")
+                                    S.vsts(penalty_ub[column], flags, active, "NORM_B32")
                         else:
                             mask_penalty(
                                 Mask,

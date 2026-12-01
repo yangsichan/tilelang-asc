@@ -18,7 +18,7 @@ A nonzero mask byte means that the position participates. Causal and padding res
 
 Comparison tools must preserve this True-means-keep contract. In the separately archived `NativeGBSA` adapter, `pack_indices` folds the mask into valid sparse indices, then sorts, compacts, and counts them. That adapter does not invert the bool mask or pass it directly to the native GBSA call. The adapter is maintained outside this directory; verify the deployed adapter version when reproducing results. This does not define the `atten_mask` convention of other operators.
 
-B, sq, and T are supplied to the builder and specialized at compilation. Positive unaligned lengths use supported fallback paths; this is not one precompiled binary for arbitrary shapes. This kernel does not generate sparse indices or integrate an entire model.
+B, sq, and T are supplied to the builder and specialized at compilation. The target ranges are `1 <= B <= 128`, `1 <= sq <= 16384`, and `2048 <= T <= 1048576`. Positive unaligned lengths use device-side staging or supported fallback paths. This kernel does not generate sparse indices or integrate an entire model.
 
 ## Implementation and entry points
 
@@ -28,15 +28,11 @@ Each head gathers 128 selected KV positions per tile and runs QK, masking, onlin
 
 Cube M contains 16 copies of the same query. The two-stage pipeline and five Cube `PIPE_ALL` barriers are retained. Changing those barriers requires separate correctness and performance validation.
 
-For aligned mask rows within the UB budget, the vector mask path:
+The compiled device entry takes the five logical input tensors. When the widened mask fits the 8192-position lookup window and the selection consists of complete 128-index tiles, the kernel prepares a uint32 mask table once per query/head-group. For a misaligned mask row, it aligns the DMA start down to a 32-byte boundary, copies the bulk of the row and reads the remaining legal bytes with scalar loads. SIMD lookup adds the leading-byte offset to each lookup index. External tensor strides and K/V indices retain their logical values.
 
-1. Widens the raw uint8 mask row to uint32 with vector operations once per query/head-group task.
-2. Copies each full 128-index tile into a separate buffer consumed only by SIMD loads; K/V gathers still read their indices from GM.
-3. Uses vector min/max to match the ascending pairs used by the DMA, gathers the corresponding mask words, and writes 128 penalty flags directly.
+For `T > 32768`, complete index tiles and multiple heads per task, the kernel computes sparse mask flags once per query/head-group and reuses those flags across its heads. It writes the flags in the same ascending pair order as the K/V DMA. Each head reads the cached flags with explicit SIMD loads and stores before applying softmax. Other shapes use the existing mask paths, including scalar lookup for partial index tiles. All staging takes place inside the device kernel.
 
-Eligibility requires T to be divisible by 256, T no larger than 8192, and `Ksel % 128 == 0`. The widened row and double-buffered index tile add at most approximately 33 KiB per AIV. There is no full sparse-selection flag cache. Other lengths and partial tiles retain the scalar mask path. The original raw mask-row staging rule remains T divisible by 32 and T no larger than 32768; larger or unaligned rows are read from GM. These are implementation choices, not new restrictions on valid input lengths.
-
-`compile_kernel` in the example returns the callable for the five input tensors. `make_inputs` and `reference_attention` in the example provide inputs and the FP32 Golden, reused by the tests. `run` checks one input at rtol=atol=0.01 and profiles the resident TileLang call with `msprof_detail`; compilation, input generation, and Golden are outside the timed callable. GBSA deployment, adaptation, and performance scripts are maintained separately from this directory.
+`make_inputs` and `reference_attention` in the example provide inputs and the FP32 Golden, reused by the tests. `run` checks one input at rtol=atol=0.01 and profiles the resident TileLang call with `msprof_detail`; compilation, input generation, and Golden are outside the timed callable. GBSA deployment, adaptation, and performance scripts are maintained separately from this directory.
 
 ## Run
 
