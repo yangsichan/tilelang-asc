@@ -59,6 +59,40 @@ MAX_SEQS: Final = 1024
 
 
 @T.macro
+def simd_zero_tail_rows(buf, first):
+    """Zero complete trailing rows; all row starts are 32-byte aligned."""
+    with T.SimdVF():
+        if buf.dtype == "float32":
+            mask = T.simd.pset(32)
+            zero = T.simd.vdup(T.float32(0.0), "float32", mask)
+            for row in T.serial(first, buf.shape[0]):
+                for part in T.serial(buf.shape[1] // 64):
+                    T.simd.vsts(buf[row, part * 64], zero, mask, extent=64)
+        else:
+            mask = T.simd.update_mask(buf.shape[1], 16)
+            zero = T.simd.vdup(T.bfloat16(0.0), "bfloat16", mask)
+            for row in T.serial(first, buf.shape[0]):
+                T.simd.vsts(buf[row, 0], zero, mask, dist="NORM_B16", extent=buf.shape[1])
+
+
+@T.macro
+def simd_zero_beta_tail(buf, rows):
+    """Preserve valid beta and zero padding after the short DMA completes.
+
+    Reading the full buffer creates a RAW dependency on the DMA, whose implicit
+    32-byte padding overlaps the tail even when the logical regions are disjoint.
+    """
+    with T.SimdVF():
+        mask = T.simd.pset(32)
+        index = T.simd.vci(T.int32(0), "int32")
+        valid = T.simd.vcmps(index, rows, mask, op="lt")
+        value = T.simd.vcvt(T.simd.vld(buf[0], "UNPK_B16"), "float32")
+        zero = T.simd.vdup(T.float32(0.0), "float32", mask)
+        clean = T.simd.vsel(value, zero, valid)
+        T.simd.vsts(buf[0], T.simd.vcvt(clean, "bfloat16"), mask, dist="PK_B32", extent=64)
+
+
+@T.macro
 def stage_pair(sid, src_a, src_b, a0, b0, a1, b1):
     """Each AIV writes its private UB tile into a distinct L1 slot."""
 
@@ -567,7 +601,7 @@ def prepare(
             else:
                 if is_tail:
                     T.copy(v[0, base : base + rows, head, :], kp_ub[:rows, :])
-                    T.fill(kp_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                    simd_zero_tail_rows(kp_ub, rows)
                 else:
                     T.copy(v[0, base : base + BLOCK_T, head, :], kp_ub)
             with T.SimdVF():
@@ -692,18 +726,18 @@ def prepare(
             # the task with the full chunks, so the UB-to-L1 copies exist once.
             if is_tail:
                 T.copy(raw_g[0, base : base + rows, head, :], raw_g_ub[:rows, :])
-                T.fill(raw_g_ub[rows:BLOCK_T, :], T.float32(0))
+                simd_zero_tail_rows(raw_g_ub, rows)
                 T.copy(beta[0, base : base + rows, head], beta_ub[:rows])
-                T.fill(beta_ub[rows:BLOCK_T], T.bfloat16(0))
+                simd_zero_beta_tail(beta_ub, rows)
             else:
                 T.copy(raw_g[0, base : base + BLOCK_T, head, :], raw_g_ub)
                 T.copy(beta[0, base : base + BLOCK_T, head], beta_ub)
             T.copy(dt_bias[head * DIM_K : (head + 1) * DIM_K], dt_bias_ub)
             if is_tail:
                 T.copy(q[0, base : base + rows, head, :], qg_ub[:rows, :])
-                T.fill(qg_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                simd_zero_tail_rows(qg_ub, rows)
                 T.copy(k[0, base : base + rows, head, :], kp_ub[:rows, :])
-                T.fill(kp_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                simd_zero_tail_rows(kp_ub, rows)
             else:
                 T.copy(q[0, base : base + BLOCK_T, head, :], qg_ub)
                 T.copy(k[0, base : base + BLOCK_T, head, :], kp_ub)
@@ -1049,12 +1083,12 @@ def state(
             if not aligned:  # noqa: SIM102
                 if is_tail:
                     T.copy(w[0, base : base + rows, head, k0 : k0 + 64], w_ub[:rows, :])
-                    T.fill(w_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                    simd_zero_tail_rows(w_ub, rows)
                     T.copy(kg[0, base : base + rows, head, k0 : k0 + 64], kg_ub[:rows, :])
-                    T.fill(kg_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                    simd_zero_tail_rows(kg_ub, rows)
                     if sid == 0:
                         T.copy(u[0, base : base + rows, head, v0 : v0 + 64], u_ub[:rows, :])
-                        T.fill(u_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                        simd_zero_tail_rows(u_ub, rows)
             T.copy(dec[slot, head, k0 : k0 + 64], dec_ub)
             with T.SimdVF():
                 mask = T.simd.pset(32)
@@ -1389,11 +1423,11 @@ def output(
                         is_tail = local_chunk == whole
                         if is_tail:
                             T.copy(qg[0, base : base + rows, head, :], q_ub[:rows, :])
-                            T.fill(q_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                            simd_zero_tail_rows(q_ub, rows)
                             T.copy(aqk[0, base : base + rows, head, :], a_ub[:rows, :])
-                            T.fill(a_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                            simd_zero_tail_rows(a_ub, rows)
                             T.copy(vn[0, base : base + rows, head, v0 : v0 + 64], vn_ub[:rows, :])
-                            T.fill(vn_ub[rows:BLOCK_T, :], T.bfloat16(0))
+                            simd_zero_tail_rows(vn_ub, rows)
                         else:
                             T.copy(qg[0, base : base + BLOCK_T, head, :], q_ub)
                             T.copy(aqk[0, base : base + BLOCK_T, head, :], a_ub)
