@@ -950,6 +950,30 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
            "with the same element count, got source "
         << src_layout.modes[0].size << " and destination "
         << dst_layout.modes[0].size << ".";
+    {
+      With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+      PrimExpr src_offset = src_layout.offset;
+      if (auto physical_src = T.buffer_remap.Get(op.src)) {
+        if (auto layout = T.layout_map.Get(op.src)) {
+          Array<PrimExpr> indices;
+          for (const Range &range : src_range) {
+            indices.push_back(cast(DataType::Int(32), range->min));
+          }
+          auto physical_indices = layout.value()->Forward(indices);
+          src_offset = physical_src.value()->ElemOffset(physical_indices)[0];
+        }
+      }
+      PrimExpr src_bits = cast(DataType::Int(64), src_offset) * elem_bits;
+      PrimExpr zero_bits = make_zero(src_bits.dtype());
+      TVM_FFI_CHECK(
+          analyzer->CanProveEqual(
+              FloorMod(src_bits, make_const(src_bits.dtype(), 256)), zero_bits),
+          ValueError)
+          << "Ascend raw UB->L1 copy requires a 32-byte aligned source offset, "
+             "but got "
+          << src_offset << " elements from source buffer " << op.src->name
+          << " ranges " << src_range << ".";
+    }
     PrimExpr raw_total_bytes =
         AscendMTEBytesFromElements(src_layout.modes[0].size, elem_bits);
     TVM_FFI_CHECK(

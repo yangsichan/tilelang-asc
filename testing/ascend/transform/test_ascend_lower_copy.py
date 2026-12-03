@@ -94,6 +94,20 @@ def test_ub_to_l1_contiguous_preserves_dma_arguments():
     _equal(copy.args[2:], (0, 8, 1, 0, 0))
 
 
+@pytest.mark.parametrize("start", [1, 32])
+def test_ub_to_l1_contiguous_checks_source_alignment(start):
+    src = tirx.decl_buffer((1, 96), "uint8", scope="shared.dyn")
+    dst = tirx.decl_buffer((1, 64), "uint8", scope="shared.l1")
+    src_region = _region(src, (1, 64), (0, start))
+    if start == 1:
+        with pytest.raises(ValueError, match="32-byte aligned source offset"):
+            _lower(src, dst, src_region)
+        return
+    (copy,) = calls(_lower(src, dst, src_region), "tl.ascend_copy_ubuf_to_cbuf")
+    _equal(copy.args[2:], (0, 2, 1, 0, 0))
+    _equal(copy.args[1].args[2:], (start, 64, 1))
+
+
 @pytest.mark.parametrize(
     "pitch,cols,start,match",
     [
