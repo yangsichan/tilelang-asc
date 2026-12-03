@@ -15,8 +15,6 @@ Inputs, reference computations and correctness checks run on the NPU.
 
 For advanced GEMM implementations and tuning, see [deepgemm](deepgemm).
 Attention kernels are in [flash_attention](flash_attention/README.md).
-The [Lightning Indexer](lightning_indexer/README.md) includes specialized
-prefill and decode paths for DeepSeek V4.1.
 
 Run an example directly to check correctness and report device performance.
 GEMM and attention report latency and TFLOPS; vector addition, RMSNorm and FP8
