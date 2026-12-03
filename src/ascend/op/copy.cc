@@ -838,7 +838,8 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
            (dtype.is_float() && elem_bits >= 16));
       TVM_FFI_CHECK(dtype == op.dst->dtype && dtype.lanes() == 1 &&
                         (standard_scalar || dtype.is_float8_e4m3fn() ||
-                         dtype.is_float8_e8m0fnu() || dtype.is_float4_e2m1fn()),
+                         dtype.is_float8_e5m2() || dtype.is_float8_e8m0fnu() ||
+                         dtype.is_float4_e2m1fn()),
                     ValueError)
           << "Ascend strided UB->L1 requires a supported matching dtype, got "
           << dtype << " and " << op.dst->dtype;

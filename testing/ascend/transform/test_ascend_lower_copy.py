@@ -70,6 +70,7 @@ def _equal(actual, expected):
         ("int32", 32),
         ("int64", 64),
         ("float8_e4m3fn", 8),
+        ("float8_e5m2", 8),
         ("float8_e8m0fnu", 8),
         ("float4_e2m1fn", 4),
     ],
@@ -130,7 +131,7 @@ def test_ub_to_l1_strided_rejects_out_of_bounds_final_burst():
         _lower(src, dst, _region(src, (4, 64), (1, 0)))
 
 
-@pytest.mark.parametrize("src_dtype,dst_dtype", [("int8", "uint8"), ("float8_e5m2", "float8_e5m2")])
+@pytest.mark.parametrize("src_dtype,dst_dtype", [("int8", "uint8"), ("float8_e4m3fn", "float8_e5m2")])
 def test_ub_to_l1_strided_rejects_unsupported_dtype(src_dtype, dst_dtype):
     src = tirx.decl_buffer((4, 96), src_dtype, scope="shared.dyn")
     dst = tirx.decl_buffer((4, 64), dst_dtype, scope="shared.l1")
