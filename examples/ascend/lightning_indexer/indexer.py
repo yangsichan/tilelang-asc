@@ -31,7 +31,7 @@ _VIS_CACHE = {}
 
 
 _CL_CACHE = {}
-_MAX_TOPK_KEYS = 32768
+_MAX_TOPK_KEYS = 65536
 
 
 def _score_plan(m, n):
