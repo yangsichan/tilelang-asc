@@ -2,6 +2,7 @@
 
 import functools
 
+import tilelang
 import torch
 
 from ._kernels import (
@@ -18,8 +19,11 @@ from ._kernels import (
     _score_kernel_small,
     _mask_kernel,
     _topk_kernel,
-    _fused_kernel,
     _p1_identity_kernel,
+    _resident_prefill,
+    _resident_prefill_p90,
+    p4_kernel,
+    p5_kernel,
 )
 
 
@@ -211,17 +215,15 @@ def _split_batch(q, k, weights, lengths, topk=512, apply_mask=True, offset=0):
 
 def _paired(q, k, weights, lengths):
     batch, rows, heads, dim = q.shape
-    m, n = batch * rows, k.shape[1]
-    vis = lengths.reshape(m).to(torch.int32).contiguous()
-    packed = vis[:, None].expand(m, 64).contiguous()
-    scratch = torch.empty((m, n), device=q.device, dtype=torch.float32)
-    ix = torch.empty((m, 512), device=q.device, dtype=torch.int32)
-    val = torch.empty_like(ix, dtype=torch.float32)
-    blk_n = 256
-    _fused_kernel(m, n, 512, blk_n=blk_n, cap=2048, rows_per_batch=rows)(
-        q.reshape(m * heads, dim), k.reshape(batch * n, dim), weights.reshape(m, heads), vis, packed, scratch, ix, val
+    vis = lengths.reshape(batch * rows).to(torch.int32).contiguous()
+    output_shape = (batch, rows // 8, 2, 4, 512)
+    indices = torch.empty(output_shape, device=q.device, dtype=torch.int32)
+    values = torch.empty_like(indices, dtype=torch.float32)
+    kernel = _resident_prefill_p90 if batch == 4 else _resident_prefill
+    kernel(batch, rows, k.shape[1], 512, NUM_BLOCKS)(
+        q.reshape(-1, dim), k.reshape(-1, dim), weights.reshape(-1, heads), vis, indices, values
     )
-    return ix.reshape(batch, rows, 512), val.reshape(batch, rows, 512)
+    return indices.reshape(batch, rows, 512), values.reshape(batch, rows, 512)
 
 
 @functools.lru_cache(maxsize=16)
@@ -247,13 +249,38 @@ def _decode_fast_inputs(q, keys, weights, lengths):
     )
 
 
-def _decode_fast(q, keys, weights, lengths, batch):
-    score, select = _decode_handles(batch, q.device)
-    logits = torch.empty((batch, 2048), dtype=torch.float32, device=q.device)
-    indices = torch.empty((batch, 512), dtype=torch.int32, device=q.device)
+@functools.lru_cache(maxsize=16)
+def _p4_launch(device):
+    return tilelang.compile(p4_kernel(), target="ascend")
+
+
+@functools.lru_cache(maxsize=16)
+def _p5_launch(device):
+    return tilelang.compile(p5_kernel(), target="ascend")
+
+
+def _short_decode_single(q, keys, weights, lengths):
+    scratch = torch.empty(2048, device=q.device, dtype=torch.float32)
+    indices = torch.empty((1, 512), device=q.device, dtype=torch.int32)
     values = torch.empty_like(indices, dtype=torch.float32)
-    score(q.view(batch, H, D), keys.view(batch * 2048, D), weights.view(batch, H), logits.view(-1))
-    select(logits, indices, values, lengths.view(batch))
+    _p4_launch(q.device)(q.view(32, 128), keys, weights.view(32), lengths.view(1), scratch, scratch, indices, values)
+    return indices, values
+
+
+def _short_decode_batched(q, keys, weights, lengths):
+    scratch = torch.empty((16, 2048), device=q.device, dtype=torch.float32)
+    indices = torch.empty((16, 1, 512), device=q.device, dtype=torch.int32)
+    values = torch.empty_like(indices, dtype=torch.float32)
+    _p5_launch(q.device)(
+        q.view(-1, 128),
+        keys.view(-1, 128),
+        weights.view(16, 32),
+        lengths.view(16),
+        scratch,
+        scratch,
+        indices.view(16, 512),
+        values.view(16, 512),
+    )
     return indices, values
 
 
@@ -325,7 +352,7 @@ def indexer_fwd_v41_topk(q, k, weights, compress_lens, topk=512, apply_mask=True
         and _decode_fast_inputs(q, k, weights, compress_lens)
         and compress_lens.numel() == 1
     ):
-        return _decode_fast(q, k, weights, compress_lens, 1)
+        return _short_decode_single(q, k, weights, compress_lens)
 
     if (
         tuple(q.shape) == (512, 32, 128)
@@ -361,8 +388,7 @@ def indexer_fwd_v41_topk_batched(q, k, weights, lengths, topk=512, apply_mask=Tr
         and _decode_fast_inputs(q, k, weights, lengths)
         and lengths.numel() == 16
     ):
-        indices, values = _decode_fast(q, k, weights, lengths, 16)
-        return indices.view(16, 1, 512), values.view(16, 1, 512)
+        return _short_decode_batched(q, k, weights, lengths)
 
     if apply_mask and offset == 0 and topk == 512 and k.shape[1] == 2048 and tuple(q.shape[:2]) in ((1, 4096), (4, 2048)):
         return _paired(q, k, weights, lengths)
