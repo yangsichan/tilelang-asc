@@ -75,10 +75,7 @@ def _score_kernel_big(
                 ob0 = T.alloc_shared((qg * half,), "float32")
                 ob1 = T.alloc_shared((qg * half,), "float32")
 
-                # Skip a whole (kt, mc) task when none of its query rows
-                # can see this K tile.  vis is nondecreasing over the
-                # task rows for causal prefill and constant for decode, so
-                # the last row is the maximum.
+                # Skip the tile only if it is invisible to every row in this task.
                 if use_vis > 0:
                     _vals = [vis[b * m + mc * gpc * qg + rv] for rv in range(gpc * qg)]
                     mxv = functools.reduce(lambda a, v: T.max(a, v), _vals[1:], _vals[0])
@@ -606,7 +603,7 @@ def _topk_kernel(m: int, n: int, k: int, num_blocks: int = 28, cap: int = CAP, n
 
 
 @T.macro
-def score_rows_f32(
+def _accumulate_prefill_scores(
     dots,
     head_weight,
     packed,
@@ -614,7 +611,7 @@ def score_rows_f32(
     half,
     tile,
 ):
-    """Accumulate 4 query rows x 128 keys in strict FP32 and pack BF16 ordered keys."""
+    """Store weighted FP32 scores for the rows owned by one vector subcore."""
     lane = 64
     vectors = tile // lane
     m32 = T.simd.pset(32)
@@ -647,14 +644,13 @@ def score_rows_f32(
 
 
 @tilelang.jit(target="ascend")
-def _resident_prefill(batch, rows, keys, top, launch_blocks):
-    """Strict FP32 auto-scheduled Prefill kernel (tile=128, dual_copy, exact bad=0)."""
+def _prefill_radix_kernel(batch, rows, keys, top, launch_blocks):
+    """Fuse query-resident scoring with full-row FP32 radix selection."""
     group = 8
     half = 4
     tile = 128
     groups_per_batch = rows // group
-    short_groups = 0
-    active_per_batch = groups_per_batch - short_groups
+    active_per_batch = groups_per_batch
     total_active = batch * active_per_batch
     split_b = batch > 1 and launch_blocks >= batch and (launch_blocks % batch == 0)
     k_l2 = "NORMAL_PERS"
@@ -737,7 +733,7 @@ def _resident_prefill(batch, rows, keys, top, launch_blocks):
                         )
                         T.dual_copy(prod, dots, unit_flag_ctrl=3)
                         with T.SimdVF():
-                            score_rows_f32(
+                            _accumulate_prefill_scores(
                                 dots,
                                 head_weight,
                                 packed,
@@ -901,8 +897,8 @@ def _resident_prefill(batch, rows, keys, top, launch_blocks):
 
 
 @T.macro
-def bucket_radix(keys_ub, vectors, valid_keys, rank, seed, digit_start, result, need):
-    # Use the same 64-bin radix rank as p80, split into three-digit stages.
+def _radix_select_bucket(keys_ub, vectors, valid_keys, rank, seed, digit_start, result, need):
+    # Two 7-bit digits locate the cutoff bucket. Three 6-bit digits refine it and compute the tie quota.
     full = T.simd.pset(32)
     m16 = T.simd.pset(16)
     m8m4 = T.simd.pset(8, "PAT_M4")
@@ -960,14 +956,14 @@ def bucket_radix(keys_ub, vectors, valid_keys, rank, seed, digit_start, result, 
 
 
 @T.macro
-def cutoff_bucket_f32(keys_ub, nvec, rank, capacity, cutoff, need):
+def _find_bucketed_cutoff(keys_ub, nvec, rank, capacity, cutoff, need):
     coarse = T.alloc_shared((1,), "uint32")
     compact = T.alloc_shared((capacity,), "uint32")
     compact_size = T.alloc_shared((1,), "int32")
     lower_count = T.alloc_shared((1,), "int32")
     exact = T.alloc_shared((1,), "uint32")
     with T.SimdVF():
-        bucket_radix(keys_ub, nvec, nvec * 64, rank, T.uint32(0), 0, coarse, need)
+        _radix_select_bucket(keys_ub, nvec, nvec * 64, rank, T.uint32(0), 0, coarse, need)
     T.ascend_pipe_barrier("PIPE_ALL")
 
     with T.SimdVF():
@@ -996,7 +992,7 @@ def cutoff_bucket_f32(keys_ub, nvec, rank, capacity, cutoff, need):
     blocks = T.ceildiv(count, 64)
     rank_in_bucket = rank - lower_count[0] + blocks * 64 - count
     with T.SimdVF():
-        bucket_radix(compact, blocks, count, rank_in_bucket, coarse[0], 3, exact, need)
+        _radix_select_bucket(compact, blocks, count, rank_in_bucket, coarse[0], 3, exact, need)
     T.ascend_pipe_barrier("PIPE_ALL")
     with T.SimdVF():
         full = T.simd.pset(32)
@@ -1009,14 +1005,13 @@ def cutoff_bucket_f32(keys_ub, nvec, rank, capacity, cutoff, need):
 
 
 @tilelang.jit(target="ascend")
-def _resident_prefill_p90(batch, rows, keys, top, launch_blocks):
-    """Strict FP32 auto-scheduled Prefill kernel (tile=128, dual_copy, exact bad=0)."""
+def _prefill_bucketed_kernel(batch, rows, keys, top, launch_blocks):
+    """Fuse query-resident scoring with exact selection in a compacted cutoff bucket."""
     group = 8
     half = 4
     tile = 128
     groups_per_batch = rows // group
-    short_groups = 0
-    active_per_batch = groups_per_batch - short_groups
+    active_per_batch = groups_per_batch
     total_active = batch * active_per_batch
     split_b = batch > 1 and launch_blocks >= batch and (launch_blocks % batch == 0)
     k_l2 = "NORMAL_PERS"
@@ -1099,7 +1094,7 @@ def _resident_prefill_p90(batch, rows, keys, top, launch_blocks):
                         )
                         T.dual_copy(prod, dots, unit_flag_ctrl=3)
                         with T.SimdVF():
-                            score_rows_f32(
+                            _accumulate_prefill_scores(
                                 dots,
                                 head_weight,
                                 packed,
@@ -1158,7 +1153,7 @@ def _resident_prefill_p90(batch, rows, keys, top, launch_blocks):
                                     key = T.simd.vxor(bits, T.simd.vsel(ones, sign, negative))
                                     T.simd.vsts(key_ub[c * 64], key, full, dist="NORM_B32")
                             T.ascend_pipe_barrier("PIPE_ALL")
-                            cutoff_bucket_f32(key_ub, nvec, nvec * 64 - top, keys, lo_ub, need_ub)
+                            _find_bucketed_cutoff(key_ub, nvec, nvec * 64 - top, keys, lo_ub, need_ub)
                             T.ascend_pipe_barrier("PIPE_ALL")
                             cp = nvec * 64
                             # pass B: keep all x>lo, then the first `need` of x==lo (by index)
@@ -1208,7 +1203,7 @@ def _resident_prefill_p90(batch, rows, keys, top, launch_blocks):
 
 
 @tilelang.jit(target="ascend")
-def _p1_identity_kernel(
+def _prefill_all_keys_kernel(
     m: int,
     n: int,
     k: int,
@@ -1318,8 +1313,8 @@ def _p1_identity_kernel(
 
 
 @T.macro
-def select_f32(packed, visible, oi, ov, row):
-    """p80 exact FP32 radix selection, in ascending index order."""
+def _select_short_decode_topk(packed, visible, oi, ov, row):
+    """Select exact FP32 top-k and write scores in ascending index order."""
     keys = 2048
     top = 512
     nvec = T.ceildiv(visible, 64)
@@ -1472,7 +1467,7 @@ def select_f32(packed, visible, oi, ov, row):
 
 
 @T.macro
-def score_f32(dots, w, tile_scores):
+def _accumulate_decode_scores(dots, w, tile_scores):
     full = T.simd.pset(32)
     score = T.simd.alloc_local((2,), "float32")
     for c in T.unroll(2):
@@ -1485,7 +1480,7 @@ def score_f32(dots, w, tile_scores):
         T.simd.vsts(tile_scores[c * 64], score[c], full, "NORM_B32")
 
 
-def p4_kernel():
+def _short_decode_single_kernel():
     @T.prim_func
     def main(
         q: T.Tensor((32, 128), "bfloat16"),
@@ -1528,7 +1523,7 @@ def p4_kernel():
                 col = tile * 256 + sid * 128
                 T.copy(tile_scores, scratch_w[col : col + 128], l2_cache_ctrl="NORMAL_PERS")
 
-            # Both AIVs on each block participate, as in PR33 decode.
+            # Both vector subcores publish their scores before selection reads scratch.
             if sid == 0:
                 T.ascend_cross_core_set_flag(0, "PIPE_MTE3", 8)
                 T.ascend_cross_core_wait_flag(0, "PIPE_MTE2", 8)
@@ -1540,12 +1535,12 @@ def p4_kernel():
                 T.copy(scratch_r, packed, l2_cache_ctrl="NORMAL_PERS")
                 T.ascend_pipe_barrier("PIPE_ALL")
                 visible = T.min(2048, T.max(0, lengths[row]))
-                select_f32(packed, visible, oi, ov, 0)
+                _select_short_decode_topk(packed, visible, oi, ov, 0)
 
     return main
 
 
-def p5_kernel():
+def _short_decode_batched_kernel():
     @T.prim_func
     def main(
         q: T.Tensor((16 * 32, 128), "bfloat16"),
@@ -1582,7 +1577,7 @@ def p5_kernel():
                     T.gemm(query_l0, key_l0, products, transpose_B=True, clear_accum=True, unit_flag_ctrl=3)
                     T.dual_copy(products, dots, unit_flag_ctrl=3)
                     with T.SimdVF():
-                        score_f32(dots, w, tile_scores)
+                        _accumulate_decode_scores(dots, w, tile_scores)
                     T.copy(tile_scores, scratch_w[row, col : col + 128], l2_cache_ctrl="NORMAL_PERS")
 
             if sid == 0:
@@ -1596,6 +1591,6 @@ def p5_kernel():
                 T.copy(scratch_r[row, 0:2048], packed, l2_cache_ctrl="NORMAL_PERS")
                 T.ascend_pipe_barrier("PIPE_ALL")
                 visible = T.min(2048, T.max(0, lengths[row]))
-                select_f32(packed, visible, oi, ov, row)
+                _select_short_decode_topk(packed, visible, oi, ov, row)
 
     return main
