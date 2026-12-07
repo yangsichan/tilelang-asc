@@ -21,40 +21,31 @@ _BWD_VF_STACK_BYTES = 6144
 _STAGES = 2
 _LANES = 64
 _EPSILON = 1e-7
-_PASS_CONFIG = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False}
-
-
-def cdiv(x: int, y: int) -> int:
-    return (x + y - 1) // y
-
-
-def _fwd_rstd_scratch_rows(tile_rows: int) -> int:
-    """Pad the RSTD scratch so a vector load can cover the final partial group."""
-    return cdiv(tile_rows, _LANES) * _LANES
 
 
 def _fwd_config(batch_size: int, dim: int, aiv_cores: int, max_rows: int | None) -> tuple[int, int, int, int, bool]:
     """Select the block count, tile rows, rows per core, wave count and row partition."""
     blocks = min(aiv_cores, max(1, batch_size))
-    rows_per_core = cdiv(batch_size, blocks)
+    rows_per_core = (batch_size + blocks - 1) // blocks
     row_bytes = 2 * dim
     if max_rows is None:
         dma_bytes = _FWD_STREAM_DMA_TARGET_BYTES if batch_size * row_bytes > _FWD_L2_BYTES else _FWD_DMA_TARGET_BYTES
-        dma_rows = cdiv(dma_bytes, row_bytes)
+        dma_rows = (dma_bytes + row_bytes - 1) // row_bytes
         # Grow narrow tiles when each core has enough rows for two transfers.
         max_rows = max(_FWD_BLOCK_B, min(dma_rows, rows_per_core // 2))
     matrix_rows = (_UB_BUDGET - row_bytes) // (4 * row_bytes)
     tile_rows = min(max_rows, matrix_rows, max(1, rows_per_core))
-    rstd_bytes = 2 * _fwd_rstd_scratch_rows(tile_rows) * 4
+    rstd_scratch_rows = ((tile_rows + _LANES - 1) // _LANES) * _LANES
+    rstd_bytes = 2 * rstd_scratch_rows * 4
     capacity_rows = (_FWD_UB_BUDGET - row_bytes - rstd_bytes) // (4 * row_bytes)
     tile_rows = min(tile_rows, capacity_rows)
 
-    waves = cdiv(rows_per_core, tile_rows)
+    waves = (rows_per_core + tile_rows - 1) // tile_rows
     if waves > 0:
-        tile_rows = cdiv(rows_per_core, waves)
+        tile_rows = (rows_per_core + waves - 1) // waves
     if waves == 1 and rows_per_core == 2:
         # Pack two rows per block while keeping the longest block at two rows.
-        blocks = cdiv(batch_size, rows_per_core)
+        blocks = (batch_size + rows_per_core - 1) // rows_per_core
     # Balance short runs and partitions that would otherwise leave a block empty.
     balanced = waves <= 1 or (blocks - 1) * rows_per_core >= batch_size
     return blocks, tile_rows, rows_per_core, waves, balanced
@@ -71,7 +62,7 @@ def _fwd_gamma_vectors(dim: int, tile_rows: int, has_gamma: bool) -> int:
     return chunks if has_gamma and tile_rows > 1 and chunks <= _FWD_GAMMA_REGISTERS else 0
 
 
-@tilelang.jit(out_idx=[], target="ascend", pass_configs=_PASS_CONFIG)
+@tilelang.jit(out_idx=[], target="ascend")
 def _rms_norm_fwd_kernel(batch_size, dim, has_gamma, aiv_cores, fwd_tile_rows=None):
     """Compute normalized rows and the inverse RMS needed by backward."""
     blocks, block_b, rows_per_core, num_waves, balanced = _fwd_config(batch_size, dim, aiv_cores, fwd_tile_rows)
@@ -80,7 +71,8 @@ def _rms_norm_fwd_kernel(batch_size, dim, has_gamma, aiv_cores, fwd_tile_rows=No
     stages = 4 if slots == 2 else 1
     y_cache_ctrl = _fwd_y_cache_ctrl(batch_size, dim)
     gamma_vectors = _fwd_gamma_vectors(dim, block_b, has_gamma)
-    scalar_size = _fwd_rstd_scratch_rows(block_b)
+    # Pad the RSTD scratch for vector loads over the final partial group.
+    scalar_size = ((block_b + _LANES - 1) // _LANES) * _LANES
     chunks = dim // _LANES
     parts = 4 if chunks % 4 == 0 else 1
 
@@ -202,12 +194,13 @@ def _bwd_config(
     return block_b, dma_rows, cache, column_first
 
 
-@tilelang.jit(out_idx=[], target="ascend", pass_configs=_PASS_CONFIG)
+@tilelang.jit(out_idx=[], target="ascend")
 def _rms_norm_bwd_kernel(batch_size, dim, has_gamma, aiv_cores, bwd_dma_rows=None):
     """Compute input gradients and per-core FP32 Gamma gradients in one launch."""
     block_b, dma_rows, cache, column_first = _bwd_config(batch_size, dim, has_gamma, aiv_cores, bwd_dma_rows)
     blocks = aiv_cores
-    num_tiles = cdiv(batch_size, dma_rows)
+    num_tiles = (batch_size + dma_rows - 1) // dma_rows
+    num_waves = (num_tiles + blocks - 1) // blocks
     chunks = dim // _LANES
     parts = 4 if chunks % 4 == 0 else 1
     rstd_rows = max(8, dma_rows)
@@ -241,7 +234,7 @@ def _rms_norm_bwd_kernel(batch_size, dim, has_gamma, aiv_cores, bwd_dma_rows=Non
                     for j in T.serial(chunks):
                         T.simd.vsts(dg_ub[j * _LANES], zero, full)
                     T.simd.mem_bar("VST_VLD")
-            for wave in T.Pipelined(cdiv(num_tiles, blocks), num_stages=_STAGES):
+            for wave in T.Pipelined(num_waves, num_stages=_STAGES):
                 tile = wave * blocks + pid
                 if tile < num_tiles:
                     row = T.Cast("int64", tile) * dma_rows
