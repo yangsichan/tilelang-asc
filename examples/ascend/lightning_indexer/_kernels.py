@@ -1,7 +1,4 @@
-"""AscendC kernels for the DeepSeek V4.1 Lightning Indexer example.
-
-The implementation was adapted from the TileLang MLIR Ascend indexer.
-"""
+"""AscendC kernels for the DeepSeek V4.1 Lightning Indexer."""
 
 import functools
 
@@ -231,7 +228,7 @@ def _score_kernel_small(
 
 @tilelang.jit(target="ascend")
 def _mask_kernel(tile: int = 4096, num_blocks: int = NUM_BLOCKS):
-    # `tile` must divide n; the caller picks 512 or 4096 (n is a multiple of 512).
+    # Each mask tile covers an integral portion of the score row.
     m = T.symbolic("m")
     n = T.symbolic("n")
 
@@ -348,7 +345,7 @@ def _topk_kernel(m: int, n: int, k: int, num_blocks: int = 28, cap: int = CAP, n
                                         T.simd.vsts(a_ub[c * 64], x, full, dist="NORM_B32")
                                 T.simd.mem_bar("VST_VLD")
                         T.ascend_pipe_barrier("PIPE_ALL")
-                        # all visible positions fit in K -> identity output
+                    # Copy the visible prefix directly when it fits in the output.
                     if ((n <= 32768) if scan else (n <= 1024)) and (clv_ub[0] <= k):
                         with T.SimdVF():
                             full = T.simd.pset(32)
@@ -1313,10 +1310,8 @@ def _prefill_all_keys_kernel(
 
 
 @T.macro
-def _select_short_decode_topk(packed, visible, oi, ov, row):
+def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
     """Select exact FP32 top-k and write scores in ascending index order."""
-    keys = 2048
-    top = 512
     nvec = T.ceildiv(visible, 64)
     a_ub = packed
     oi_ub = T.alloc_shared((1, top), "int32")
@@ -1462,8 +1457,8 @@ def _select_short_decode_topk(packed, visible, oi, ov, row):
                 i = T.simd.vcvt(f, "int32")
                 T.simd.vsts(oi_ub[0, c * 64], i, dist="NORM_B32")
         T.ascend_pipe_barrier("PIPE_ALL")
-    T.copy(oi_ub[0, 0:512], oi[row, 0:512])
-    T.copy(ov_ub[0, 0:512], ov[row, 0:512])
+    T.copy(oi_ub[0, 0:top], oi[row, 0:top])
+    T.copy(ov_ub[0, 0:top], ov[row, 0:top])
 
 
 @T.macro
@@ -1480,19 +1475,19 @@ def _accumulate_decode_scores(dots, w, tile_scores):
         T.simd.vsts(tile_scores[c * 64], score[c], full, "NORM_B32")
 
 
-def _short_decode_single_kernel():
+def _short_decode_single_kernel(keys, top):
     @T.prim_func
     def main(
         q: T.Tensor((32, 128), "bfloat16"),
-        k: T.Tensor((2048, 128), "bfloat16"),
+        k: T.Tensor((keys, 128), "bfloat16"),
         weights: T.Tensor((32,), "float32"),
         lengths: T.Tensor((1,), "int32"),
-        scratch_w: T.Tensor((2048,), "float32"),
-        scratch_r: T.Tensor((2048,), "float32"),
-        oi: T.Tensor((1, 512), "int32"),
-        ov: T.Tensor((1, 512), "float32"),
+        scratch_w: T.Tensor((keys,), "float32"),
+        scratch_r: T.Tensor((keys,), "float32"),
+        oi: T.Tensor((1, top), "int32"),
+        ov: T.Tensor((1, top), "float32"),
     ):
-        with T.MixedKernel(8) as (block, sid):
+        with T.MixedKernel(keys // 256) as (block, sid):
             query = T.alloc_l1((32, 128), "bfloat16")
             key = T.alloc_l1((256, 128), "bfloat16")
             query_l0 = T.alloc_l0a((32, 128), "bfloat16")
@@ -1530,31 +1525,35 @@ def _short_decode_single_kernel():
             else:
                 T.ascend_cross_core_set_flag(0, "PIPE_MTE3", 8)
                 T.ascend_cross_core_wait_flag(0, "PIPE_MTE2", 8)
-            for row in T.serial(block * 2 + sid, 1, 16):
-                packed = T.alloc_shared((1, 2048), "float32")
+            for row in T.serial(block * 2 + sid, 1, keys // 128):
+                packed = T.alloc_shared((1, keys), "float32")
                 T.copy(scratch_r, packed, l2_cache_ctrl="NORMAL_PERS")
                 T.ascend_pipe_barrier("PIPE_ALL")
-                visible = T.min(2048, T.max(0, lengths[row]))
-                _select_short_decode_topk(packed, visible, oi, ov, 0)
+                visible = T.min(keys, T.max(0, lengths[row]))
+                _select_short_decode_topk(packed, visible, oi, ov, 0, keys, top)
 
     return main
 
 
-def _short_decode_batched_kernel():
+def _short_decode_batched_kernel(batch, keys, top):
+    tiles_per_row = keys // 256
+    tiles = batch * tiles_per_row
+    blocks = min(NUM_BLOCKS, tiles)
+
     @T.prim_func
     def main(
-        q: T.Tensor((16 * 32, 128), "bfloat16"),
-        k: T.Tensor((16 * 2048, 128), "bfloat16"),
-        weights: T.Tensor((16, 32), "float32"),
-        lengths: T.Tensor((16,), "int32"),
-        scratch_w: T.Tensor((16, 2048), "float32"),
-        scratch_r: T.Tensor((16, 2048), "float32"),
-        oi: T.Tensor((16, 512), "int32"),
-        ov: T.Tensor((16, 512), "float32"),
+        q: T.Tensor((batch * 32, 128), "bfloat16"),
+        k: T.Tensor((batch * keys, 128), "bfloat16"),
+        weights: T.Tensor((batch, 32), "float32"),
+        lengths: T.Tensor((batch,), "int32"),
+        scratch_w: T.Tensor((batch, keys), "float32"),
+        scratch_r: T.Tensor((batch, keys), "float32"),
+        oi: T.Tensor((batch, top), "int32"),
+        ov: T.Tensor((batch, top), "float32"),
     ):
-        with T.MixedKernel(28) as (block, sid):
-            first = block * 128 // 28
-            end = (block + 1) * 128 // 28
+        with T.MixedKernel(blocks) as (block, sid):
+            first = block * tiles // blocks
+            end = (block + 1) * tiles // blocks
             query = T.alloc_l1((32, 128), "bfloat16")
             key = T.alloc_l1((256, 128), "bfloat16")
             query_l0 = T.alloc_l0a((32, 128), "bfloat16")
@@ -1564,15 +1563,15 @@ def _short_decode_batched_kernel():
             w = T.alloc_shared((32,), "float32")
             tile_scores = T.alloc_shared((128,), "float32")
             T.annotate_buffer_versions({key: 2, key_l0: 1, products: 2, dots: 2, tile_scores: 2})
-            for row in T.serial(first // 8, (end - 1) // 8 + 1):
+            for row in T.serial(first // tiles_per_row, (end - 1) // tiles_per_row + 1):
                 T.copy(q[row * 32, 0], query, l2_cache_ctrl="NORMAL_PERS")
                 T.copy(query, query_l0)
                 T.copy(weights[row, 0:32], w, l2_cache_ctrl="NORMAL_PERS")
-                tile_first = T.max(first - row * 8, 0)
-                tile_end = T.min(end - row * 8, 8)
+                tile_first = T.max(first - row * tiles_per_row, 0)
+                tile_end = T.min(end - row * tiles_per_row, tiles_per_row)
                 for tile in T.Pipelined(tile_first, tile_end, num_stages=2, annotations={"enable_offset": True}):
                     col = tile * 256 + sid * 128
-                    T.copy(k[row * 2048 + tile * 256, 0], key, l2_cache_ctrl="NORMAL_PERS")
+                    T.copy(k[row * keys + tile * 256, 0], key, l2_cache_ctrl="NORMAL_PERS")
                     T.copy(key, key_l0)
                     T.gemm(query_l0, key_l0, products, transpose_B=True, clear_accum=True, unit_flag_ctrl=3)
                     T.dual_copy(products, dots, unit_flag_ctrl=3)
@@ -1586,11 +1585,11 @@ def _short_decode_batched_kernel():
             else:
                 T.ascend_cross_core_set_flag(0, "PIPE_MTE3", 8)
                 T.ascend_cross_core_wait_flag(0, "PIPE_MTE2", 8)
-            for row in T.serial(block * 2 + sid, 16, 56):
-                packed = T.alloc_shared((1, 2048), "float32")
-                T.copy(scratch_r[row, 0:2048], packed, l2_cache_ctrl="NORMAL_PERS")
+            for row in T.serial(block * 2 + sid, batch, 2 * blocks):
+                packed = T.alloc_shared((1, keys), "float32")
+                T.copy(scratch_r[row, 0:keys], packed, l2_cache_ctrl="NORMAL_PERS")
                 T.ascend_pipe_barrier("PIPE_ALL")
-                visible = T.min(2048, T.max(0, lengths[row]))
-                _select_short_decode_topk(packed, visible, oi, ov, row)
+                visible = T.min(keys, T.max(0, lengths[row]))
+                _select_short_decode_topk(packed, visible, oi, ov, row, keys, top)
 
     return main

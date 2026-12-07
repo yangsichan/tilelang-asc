@@ -40,9 +40,8 @@ def _score_plan(m, n):
     want = max(1, (896 if m >= 512 else 224) // (n // BLK_N_BIG))
     cap = max(1, ngroups // 2)
     mchunks = 1
-    while mchunks * 2 <= min(cap, want):
+    while mchunks * 2 <= min(cap, want) and ngroups % (mchunks * 2) == 0:
         mchunks *= 2
-    assert ngroups % mchunks == 0
     return mchunks, ngroups // mchunks
 
 
@@ -62,8 +61,8 @@ def _score(q, k, weights, logits, bsz, rows, n, vis=None):
     only if no row in the task can see it.
     """
     h, d = H, D
-    if rows >= QG:
-        mchunks, gpc = _score_plan(rows, n)
+    mchunks, gpc = _score_plan(rows, n)
+    if rows % QG == 0 and gpc % 2 == 0:
         use_vis = 1 if (vis is not None and n > BLK_N_BIG) else 0
         if vis is None:
             vis = _dummy_vis(bsz * rows, q.device)
@@ -109,7 +108,7 @@ def indexer_fwd_v41(q, k, weights, compress_lens, apply_mask=True, score_vis=Non
     if apply_mask:
         if not torch.is_tensor(compress_lens):
             compress_lens = torch.full((m,), int(compress_lens), device=q.device, dtype=torch.int32)
-        _mask_kernel(n if n < 4096 else 4096, MASK_BLOCKS)(logits, compress_lens)
+        _mask_kernel(min(n, 4096) if n <= 4096 or n % 4096 == 0 else BLK_N_BIG, MASK_BLOCKS)(logits, compress_lens)
     return logits
 
 
@@ -133,7 +132,7 @@ def indexer_fwd_v41_batched(q, k, weights, lengths, apply_mask=True, score_vis=N
     _score(q, k, weights, logits, B, S, n, vis=vis)
     if apply_mask:
         cl = lengths.reshape(-1).to(torch.int32)
-        _mask_kernel(n if n < 4096 else 4096, MASK_BLOCKS)(logits, cl)
+        _mask_kernel(min(n, 4096) if n <= 4096 or n % 4096 == 0 else BLK_N_BIG, MASK_BLOCKS)(logits, cl)
     return logits.reshape(B, S, n)
 
 
@@ -167,10 +166,8 @@ def topk_tl(logits, k, cl=None, scan=False):
 def _split_single(q, k, weights, compress_lens, topk=512, apply_mask=True, offset=0):
     """Full indexer contract: score + top-k, both in TileLang.
 
-    Returns (sparse_indices [m, topk] int32, sparse_values [m, topk] fp32),
-    with indices in **ascending order** -- matching CANN `lightning_indexer`
-    (its sparse_indices [1, m, 1, topk] is ascending by index, not sorted by
-    value). Invalid slots are -1; `offset` is added to valid indices.
+    Outputs are ordered by ascending key index. Padding indices are -1.
+    The offset applies to valid indices only.
     """
     m = q.shape[0]
     keys = k.shape[0]
@@ -183,7 +180,7 @@ def _split_single(q, k, weights, compress_lens, topk=512, apply_mask=True, offse
         vis = compress_lens
     else:
         vis = torch.full((m,), keys, device=q.device, dtype=torch.int32)
-    logits = indexer_fwd_v41(q, k, weights, compress_lens, apply_mask=False, score_vis=True, vis=vis)
+    logits = indexer_fwd_v41(q, k, weights, vis, apply_mask=keys > 32768, score_vis=True, vis=vis)
     idx, val = topk_tl(logits, int(topk), vis, scan=(m > 1 and keys >= 2048))
     if offset:
         idx = torch.where(idx >= 0, idx + int(offset), idx)
@@ -209,24 +206,31 @@ def _split_batch(q, k, weights, lengths, topk=512, apply_mask=True, offset=0):
         vis = lengths.reshape(-1).to(torch.int32)
     else:
         vis = torch.full((B * S,), C, device=q.device, dtype=torch.int32)
-    logits = indexer_fwd_v41_batched(q, k, weights, lengths, apply_mask=False, score_vis=True, vis=vis)
+    logits = indexer_fwd_v41_batched(q, k, weights, vis, apply_mask=n > 32768, score_vis=True, vis=vis)
     idx, val = topk_tl(logits.reshape(B * S, n), K, vis, scan=(S > 1 and n >= 2048))
     if offset:
         idx = torch.where(idx >= 0, idx + int(offset), idx)
     return idx.reshape(B, S, K), val.reshape(B, S, K)
 
 
-def _fused_prefill(q, k, weights, lengths):
+def _fused_prefill(q, k, weights, lengths, top):
     batch, rows, heads, dim = q.shape
-    vis = lengths.reshape(batch * rows).to(torch.int32).contiguous()
-    output_shape = (batch, rows // 8, 2, 4, 512)
-    indices = torch.empty(output_shape, device=q.device, dtype=torch.int32)
-    values = torch.empty_like(indices, dtype=torch.float32)
-    kernel = _prefill_bucketed_kernel if batch == 4 else _prefill_radix_kernel
-    kernel(batch, rows, k.shape[1], 512, NUM_BLOCKS)(
-        q.reshape(-1, dim).contiguous(), k.reshape(-1, dim).contiguous(), weights.reshape(-1, heads).contiguous(), vis, indices, values
-    )
-    return indices.reshape(batch, rows, 512), values.reshape(batch, rows, 512)
+    keys = k.shape[1]
+    vis = lengths.reshape(-1).contiguous()
+    q_arg = q.reshape(-1, dim).contiguous()
+    k_arg = k.reshape(-1, dim).contiguous()
+    weights_arg = weights.reshape(-1, heads).contiguous()
+    if keys == top == BLK_N_SMALL:
+        indices = torch.empty((batch * rows, top), device=q.device, dtype=torch.int32)
+        values = torch.empty_like(indices, dtype=torch.float32)
+        _prefill_all_keys_kernel(batch * rows, keys, top, blk_n=keys, rows_per_batch=rows)(q_arg, k_arg, weights_arg, vis, indices, values)
+    else:
+        output_shape = (batch, rows // 8, 2, 4, top)
+        indices = torch.empty(output_shape, device=q.device, dtype=torch.int32)
+        values = torch.empty_like(indices, dtype=torch.float32)
+        kernel = _prefill_bucketed_kernel if batch > 1 else _prefill_radix_kernel
+        kernel(batch, rows, keys, top, NUM_BLOCKS)(q_arg, k_arg, weights_arg, vis, indices, values)
+    return indices.reshape(batch, rows, top), values.reshape(batch, rows, top)
 
 
 def _decode_fast_inputs(q, keys, weights, lengths):
@@ -244,150 +248,117 @@ def _decode_fast_inputs(q, keys, weights, lengths):
     )
 
 
-@functools.lru_cache(maxsize=16)
-def _short_decode_single_handle(device):
-    return tilelang.compile(_short_decode_single_kernel(), target="ascend")
+def _supports_short_decode(keys, top):
+    return 0 < keys <= 2048 and keys % BLK_N_SMALL == 0 and 0 < top <= min(keys, 512) and top % 64 == 0
 
 
 @functools.lru_cache(maxsize=16)
-def _short_decode_batched_handle(device):
-    return tilelang.compile(_short_decode_batched_kernel(), target="ascend")
+def _short_decode_handle(device, batch, keys, top):
+    kernel = _short_decode_single_kernel(keys, top) if batch == 1 else _short_decode_batched_kernel(batch, keys, top)
+    return tilelang.compile(kernel, target="ascend")
 
 
-def _short_decode_single(q, keys, weights, lengths):
-    scratch = torch.empty(2048, device=q.device, dtype=torch.float32)
-    indices = torch.empty((1, 512), device=q.device, dtype=torch.int32)
-    values = torch.empty_like(indices, dtype=torch.float32)
-    _short_decode_single_handle(q.device)(q.view(32, 128), keys, weights.view(32), lengths.view(1), scratch, scratch, indices, values)
-    return indices, values
-
-
-def _short_decode_batched(q, keys, weights, lengths):
-    scratch = torch.empty((16, 2048), device=q.device, dtype=torch.float32)
-    indices = torch.empty((16, 1, 512), device=q.device, dtype=torch.int32)
-    values = torch.empty_like(indices, dtype=torch.float32)
-    _short_decode_batched_handle(q.device)(
-        q.view(-1, 128),
-        keys.view(-1, 128),
-        weights.view(16, 32),
-        lengths.view(16),
-        scratch,
-        scratch,
-        indices.view(16, 512),
-        values.view(16, 512),
-    )
-    return indices, values
-
-
-def prepare_short_decode(q, keys, weights, lengths):
-    """Bind a fused 2048-key decode call to stable input tensor storage.
-
-    Callers may update the contents in place and bind again if inputs change
-    storage, layout, or shape. Each invocation returns fresh output tensors.
-    """
-    single = tuple(q.shape) == (1, H, D) and tuple(keys.shape) == (2048, D) and tuple(weights.shape) == (1, H)
-    batched = tuple(q.shape) == (16, 1, H, D) and tuple(keys.shape) == (16, 2048, D) and tuple(weights.shape) == (16, 1, H)
-    batch = 1 if single else 16
-    if not (single or batched) or not _decode_fast_inputs(q, keys, weights, lengths) or lengths.numel() != batch:
-        raise ValueError("prepare_short_decode requires contiguous 2048-key inputs with one query row per batch and batch size 1 or 16")
-
-    device = q.device
-    launch = _short_decode_single_handle(device) if single else _short_decode_batched_handle(device)
-    q_arg = q.view(-1, D)
-    keys_arg = keys.view(-1, D)
-    weights_arg = weights.view(H) if single else weights.view(batch, H)
+def _bind_short_decode(q, keys, weights, lengths, top):
+    batch, _, heads, dim = q.shape
+    width = keys.shape[1]
+    launch = _short_decode_handle(q.device, batch, width, top)
+    q_arg = q.view(-1, dim)
+    keys_arg = keys.view(-1, dim)
+    weights_arg = weights.view(heads) if batch == 1 else weights.view(batch, heads)
     lengths_arg = lengths.view(batch)
-    out_shape = (1, 512) if single else (batch, 1, 512)
-    scratch_shape = (2048,) if single else (batch, 2048)
+    scratch_shape = (width,) if batch == 1 else (batch, width)
 
     def run():
-        scratch = torch.empty(scratch_shape, dtype=torch.float32, device=device)
-        indices = torch.empty(out_shape, dtype=torch.int32, device=device)
+        scratch = torch.empty(scratch_shape, dtype=torch.float32, device=q.device)
+        indices = torch.empty((batch, top), dtype=torch.int32, device=q.device)
         values = torch.empty_like(indices, dtype=torch.float32)
-        launch(q_arg, keys_arg, weights_arg, lengths_arg, scratch, scratch, indices.view(batch, 512), values.view(batch, 512))
-        return indices, values
+        launch(q_arg, keys_arg, weights_arg, lengths_arg, scratch, scratch, indices, values)
+        return indices.view(batch, 1, top), values.view(batch, 1, top)
 
     return run
 
 
+def prepare_short_decode(q, keys, weights, lengths, topk=512):
+    """Bind contiguous decode inputs. Each call reads current lengths and returns fresh outputs."""
+    single = q.ndim == 3
+    if single:
+        q, keys, weights = q.unsqueeze(0), keys.unsqueeze(0), weights.unsqueeze(0)
+    batch = q.shape[0]
+    if not (
+        batch > 0
+        and _supports_short_decode(keys.shape[1], topk)
+        and q.shape == (batch, 1, H, D)
+        and keys.shape == (batch, keys.shape[1], D)
+        and weights.shape == (batch, 1, H)
+        and _decode_fast_inputs(q, keys, weights, lengths)
+        and lengths.numel() == batch
+    ):
+        raise ValueError("Expected contiguous decode inputs with tile-aligned key and top-k counts")
+    run = _bind_short_decode(q, keys, weights, lengths, topk)
+    if not single:
+        return run
+
+    def run_single():
+        indices, values = run()
+        return indices[0], values[0]
+
+    return run_single
+
+
 @functools.lru_cache(maxsize=16)
-def _long_decode_handles(device):
-    # Device participates in the cache key; buffers are allocated per call.
-    score = _score_kernel_small(H, D, BLK_N_SMALL, NUM_BLOCKS, 1, 1, 1)
-    select = _topk_kernel(1, 32768, 512, 56, CAP, NL, 512, 0)
+def _long_decode_handles(device, batch, keys, top):
+    score = _score_kernel_small(H, D, BLK_N_SMALL, NUM_BLOCKS, 1, 1, batch)
+    select = _topk_kernel(batch, keys, top, 56, CAP, NL, top, 0)
     return score, select
+
+
+def _specialized_topk(q, k, weights, lengths, top):
+    batch, rows, heads, dim = q.shape
+    keys = k.shape[1]
+    if not (
+        batch > 0
+        and rows > 0
+        and (heads, dim) == (H, D)
+        and k.shape == (batch, keys, D)
+        and weights.shape == (batch, rows, H)
+        and _decode_fast_inputs(q, k, weights, lengths)
+        and lengths.numel() == batch * rows
+    ):
+        return None
+    if rows == 1:
+        if _supports_short_decode(keys, top):
+            return _bind_short_decode(q, k, weights, lengths, top)()
+        if 2048 < keys <= 32768 and keys % BLK_N_BIG == 0 and 0 < top <= 512 and top % 64 == 0:
+            score, select = _long_decode_handles(q.device, batch, keys, top)
+            logits = torch.empty((batch, keys), dtype=torch.float32, device=q.device)
+            indices = torch.empty((batch, top), dtype=torch.int32, device=q.device)
+            values = torch.empty_like(indices, dtype=torch.float32)
+            score(q.view(batch, H, D), k.view(-1, D), weights.view(batch, H), logits.view(-1))
+            select(logits, indices, values, lengths.view(batch))
+            return indices.view(batch, 1, top), values.view(batch, 1, top)
+    elif rows % 8 == 0 and 0 < keys <= 2048 and keys % 128 == 0 and 0 < top <= min(keys, 512) and top % 64 == 0:
+        return _fused_prefill(q, k, weights, lengths, top)
+    return None
 
 
 def indexer_fwd_v41_topk(q, k, weights, compress_lens, topk=512, apply_mask=True, offset=0):
     """Return ascending top-k indices and FP32 scores for a single request."""
-    if (
-        apply_mask
-        and offset == 0
-        and topk == 512
-        and tuple(q.shape) == (1, H, D)
-        and tuple(k.shape) == (32768, D)
-        and tuple(weights.shape) == (1, H)
-        and _decode_fast_inputs(q, k, weights, compress_lens)
-        and compress_lens.numel() == 1
-    ):
-        score, select = _long_decode_handles(q.device)
-        logits = torch.empty((1, 32768), dtype=torch.float32, device=q.device)
-        indices = torch.empty((1, 512), dtype=torch.int32, device=q.device)
-        values = torch.empty_like(indices, dtype=torch.float32)
-        score(q, k, weights, logits.view(-1))
-        select(logits, indices, values, compress_lens.view(1))
-        return indices, values
-
-    if (
-        apply_mask
-        and offset == 0
-        and topk == 512
-        and tuple(q.shape) == (1, H, D)
-        and tuple(k.shape) == (2048, D)
-        and tuple(weights.shape) == (1, H)
-        and _decode_fast_inputs(q, k, weights, compress_lens)
-        and compress_lens.numel() == 1
-    ):
-        return _short_decode_single(q, k, weights, compress_lens)
-
-    if (
-        tuple(q.shape) == (512, 32, 128)
-        and tuple(k.shape) == (256, 128)
-        and topk == 256
-        and apply_mask
-        and offset == 0
-        and torch.is_tensor(compress_lens)
-    ):
-        vis = compress_lens.reshape(512).to(torch.int32).contiguous()
-        idx = torch.empty((512, 256), device=q.device, dtype=torch.int32)
-        val = torch.empty_like(idx, dtype=torch.float32)
-        _prefill_all_keys_kernel(512, 256, 256, blk_n=256, rows_per_batch=512)(
-            q.reshape(-1, 128).contiguous(), k.contiguous(), weights.contiguous(), vis, idx, val
-        )
-        return idx, val
-
-    if apply_mask and offset == 0 and topk == 512 and k.shape[0] == 2048 and q.shape[0] == 4096 and torch.is_tensor(compress_lens):
-        ix, val = _fused_prefill(q[None], k[None], weights[None], compress_lens)
-        return ix[0], val[0]
-
+    if apply_mask and offset == 0:
+        result = _specialized_topk(q.unsqueeze(0), k.unsqueeze(0), weights.unsqueeze(0), compress_lens, min(topk, k.shape[0]))
+        if result is not None:
+            return result[0][0], result[1][0]
+    if k.shape[0] == 0 or k.shape[0] % BLK_N_BIG:
+        if apply_mask and not torch.is_tensor(compress_lens):
+            compress_lens = torch.full((q.shape[0],), int(compress_lens), device=q.device, dtype=torch.int32)
+        indices, values = _split_batch(q.unsqueeze(0), k.unsqueeze(0), weights.unsqueeze(0), compress_lens, topk, apply_mask, offset)
+        return indices[0], values[0]
     return _split_single(q, k, weights, compress_lens, topk, apply_mask, offset)
 
 
 def indexer_fwd_v41_topk_batched(q, k, weights, lengths, topk=512, apply_mask=True, offset=0):
     """Return ascending top-k indices and FP32 scores for each batch and row."""
-    if (
-        apply_mask
-        and offset == 0
-        and topk == 512
-        and tuple(q.shape) == (16, 1, H, D)
-        and tuple(k.shape) == (16, 2048, D)
-        and tuple(weights.shape) == (16, 1, H)
-        and _decode_fast_inputs(q, k, weights, lengths)
-        and lengths.numel() == 16
-    ):
-        return _short_decode_batched(q, k, weights, lengths)
-
-    if apply_mask and offset == 0 and topk == 512 and k.shape[1] == 2048 and tuple(q.shape[:2]) in ((1, 4096), (4, 2048)):
-        return _fused_prefill(q, k, weights, lengths)
-
+    if apply_mask and offset == 0:
+        result = _specialized_topk(q, k, weights, lengths, min(topk, k.shape[1]))
+        if result is not None:
+            return result
     return _split_batch(q, k, weights, lengths, topk, apply_mask, offset)
