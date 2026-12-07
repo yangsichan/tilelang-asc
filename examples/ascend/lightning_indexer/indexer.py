@@ -13,12 +13,9 @@ from ._kernels import (
     NUM_BLOCKS,
     MASK_BLOCKS,
     QG,
-    CAP,
-    NL,
     _score_kernel_big,
     _score_kernel_small,
     _mask_kernel,
-    _topk_kernel,
     _prefill_all_keys_kernel,
     _prefill_radix_kernel,
     _prefill_bucketed_kernel,
@@ -30,7 +27,6 @@ from ._kernels import (
 _VIS_CACHE = {}
 
 
-_CL_CACHE = {}
 _MAX_TOPK_KEYS = 65536
 
 
@@ -142,25 +138,26 @@ def _check_topk_width(keys):
 
 
 def topk_tl(logits, k, cl=None, scan=False):
-    m, n = logits.shape
-    _check_topk_width(n)
-    kk = min(k, n)
-    kpad = ((kk + 63) // 64) * 64
-    if cl is None:
-        key = (m, n, logits.device)
-        cl = _CL_CACHE.get(key)
-        if cl is None:
-            cl = torch.full((m,), n, device=logits.device, dtype=torch.int32)
-            _CL_CACHE[key] = cl
+    """Select top-k scores, breaking ties by key index and returning indices in ascending order."""
+    rows, keys = logits.shape
+    _check_topk_width(keys)
+    if k < 0:
+        raise ValueError("k must be nonnegative")
+    width = min(k, keys)
+    if cl is not None:
+        lengths = cl.reshape(rows, 1)
+        key_indices = torch.arange(keys, device=logits.device)
+        scores = logits.masked_fill(key_indices >= lengths, float("-inf"))
     else:
-        cl = cl.reshape(-1).to(torch.int32)
-    out_idx = torch.empty((m, kpad), device=logits.device, dtype=torch.int32)
-    out_val = torch.empty((m, kpad), device=logits.device, dtype=torch.float32)
-    _topk_kernel(m, n, kk, 56, CAP, NL, kpad, 1 if scan else 0)(logits.contiguous(), out_idx, out_val, cl)
-    if kpad != kk:
-        out_idx = out_idx[:, :kk].contiguous()
-        out_val = out_val[:, :kk].contiguous()
-    return out_idx, out_val
+        scores = logits
+    ranked = scores.argsort(dim=-1, descending=True, stable=True)
+    indices = ranked[:, :width].sort(dim=-1).values
+    values = logits.gather(-1, indices)
+    if cl is not None:
+        valid = indices < lengths
+        indices = indices.masked_fill(~valid, -1)
+        values = values.masked_fill(~valid, float("-inf"))
+    return indices.to(torch.int32), values.to(torch.float32)
 
 
 def _split_single(q, k, weights, compress_lens, topk=512, apply_mask=True, offset=0):
@@ -180,8 +177,8 @@ def _split_single(q, k, weights, compress_lens, topk=512, apply_mask=True, offse
         vis = compress_lens
     else:
         vis = torch.full((m,), keys, device=q.device, dtype=torch.int32)
-    logits = indexer_fwd_v41(q, k, weights, vis, apply_mask=keys > 32768, score_vis=True, vis=vis)
-    idx, val = topk_tl(logits, int(topk), vis, scan=(m > 1 and keys >= 2048))
+    logits = indexer_fwd_v41(q, k, weights, vis, apply_mask=False, score_vis=True, vis=vis)
+    idx, val = topk_tl(logits, int(topk), vis)
     if offset:
         idx = torch.where(idx >= 0, idx + int(offset), idx)
     return idx, val
@@ -206,8 +203,8 @@ def _split_batch(q, k, weights, lengths, topk=512, apply_mask=True, offset=0):
         vis = lengths.reshape(-1).to(torch.int32)
     else:
         vis = torch.full((B * S,), C, device=q.device, dtype=torch.int32)
-    logits = indexer_fwd_v41_batched(q, k, weights, vis, apply_mask=n > 32768, score_vis=True, vis=vis)
-    idx, val = topk_tl(logits.reshape(B * S, n), K, vis, scan=(S > 1 and n >= 2048))
+    logits = indexer_fwd_v41_batched(q, k, weights, vis, apply_mask=False, score_vis=True, vis=vis)
+    idx, val = topk_tl(logits.reshape(B * S, n), K, vis)
     if offset:
         idx = torch.where(idx >= 0, idx + int(offset), idx)
     return idx.reshape(B, S, K), val.reshape(B, S, K)
@@ -305,13 +302,6 @@ def prepare_short_decode(q, keys, weights, lengths, topk=512):
     return run_single
 
 
-@functools.lru_cache(maxsize=16)
-def _long_decode_handles(device, batch, keys, top):
-    score = _score_kernel_small(H, D, BLK_N_SMALL, NUM_BLOCKS, 1, 1, batch)
-    select = _topk_kernel(batch, keys, top, 56, CAP, NL, top, 0)
-    return score, select
-
-
 def _specialized_topk(q, k, weights, lengths, top):
     batch, rows, heads, dim = q.shape
     keys = k.shape[1]
@@ -328,14 +318,6 @@ def _specialized_topk(q, k, weights, lengths, top):
     if rows == 1:
         if _supports_short_decode(keys, top):
             return _bind_short_decode(q, k, weights, lengths, top)()
-        if 2048 < keys <= 32768 and keys % BLK_N_BIG == 0 and 0 < top <= 512 and top % 64 == 0:
-            score, select = _long_decode_handles(q.device, batch, keys, top)
-            logits = torch.empty((batch, keys), dtype=torch.float32, device=q.device)
-            indices = torch.empty((batch, top), dtype=torch.int32, device=q.device)
-            values = torch.empty_like(indices, dtype=torch.float32)
-            score(q.view(batch, H, D), k.view(-1, D), weights.view(batch, H), logits.view(-1))
-            select(logits, indices, values, lengths.view(batch))
-            return indices.view(batch, 1, top), values.view(batch, 1, top)
     elif rows % 8 == 0 and 0 < keys <= 2048 and keys % 128 == 0 and 0 < top <= min(keys, 512) and top % 64 == 0:
         return _fused_prefill(q, k, weights, lengths, top)
     return None
