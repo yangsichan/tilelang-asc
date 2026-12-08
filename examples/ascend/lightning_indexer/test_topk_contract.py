@@ -31,7 +31,10 @@ finite score ranges and carries a per-chunk tail mask, so all three assert the
 full contract unmarked.
 """
 
-import pytest
+try:  # optional: the direct-call contract driver runs without pytest
+    import pytest
+except ImportError:
+    pytest = None
 import torch
 
 from lightning_indexer import topk_tl
