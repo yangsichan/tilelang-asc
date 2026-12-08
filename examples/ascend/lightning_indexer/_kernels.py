@@ -1310,6 +1310,170 @@ def _prefill_all_keys_kernel(
 
 
 @T.macro
+def _pack_u32_keys(logits_ub, khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, n):
+    """fp32 row -> uint32 order keys -> two compact u16 planes (PK_B32)."""
+    with T.SimdVF():
+        m16 = T.simd.pset(16)
+        m32 = T.simd.pset(32)
+        pos_xor = T.simd.vdup(T.int32(-2147483648), "int32", m32)
+        neg_xor = T.simd.vdup(T.int32(-1), "int32", m32)
+        zero32 = T.simd.vdup(T.int32(0), "int32", m32)
+        clv32 = T.simd.vdupv(T.simd.vld(clv_ub[0], dist="NORM_B32"), pos="POS_LOWEST")
+        for chunk in T.serial(n // 64):
+            lane = T.simd.vci(chunk * 64, "int32")
+            vis = T.simd.vcmp(lane, clv32, m32, "lt")
+            v = T.simd.vld(logits_ub[chunk * 64], "NORM")
+            bits = T.reinterpret(v, "int32x64")
+            neg = T.simd.vcmps(bits, T.int32(0), m32, "lt")
+            k = T.simd.vxor(bits, T.simd.vsel(neg_xor, pos_xor, neg), m32)
+            k = T.simd.vsel(k, zero32, vis)
+            khi_words = T.reinterpret(T.simd.vshrs(k, 16, m32), "uint16x128")
+            T.simd.vsts(khi_ub[0, chunk * 64], khi_words, m16, "PK_B32")
+            klo_words = T.reinterpret(k, "uint16x128")
+            T.simd.vsts(klo_ub[0, chunk * 64], klo_words, m16, "PK_B32")
+        T.simd.mem_bar("VST_VLD")
+
+
+@T.macro
+def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, n, top,
+                   ids16_ub, khi16_ub, klo16_ub, ids32_ub, val32_ub):
+    with T.SimdVF():
+        m8 = T.simd.pset(8)
+        m16 = T.simd.pset(16)
+        m32 = T.simd.pset(32)
+        mask = m16
+        length = T.simd.vdup(T.uint16(n), "uint16", mask)
+        left = T.simd.alloc_var("uint16")
+        pfx_hi = T.simd.alloc_var("uint16")
+        pfx_lo = T.simd.alloc_var("uint16")
+        left = T.simd.vdup(T.uint16(top), "uint16", mask)
+        pfx_hi = T.simd.vdup(T.uint16(0), "uint16", mask)
+        pfx_lo = T.simd.vdup(T.uint16(0), "uint16", mask)
+        missing = T.simd.vdup(T.uint16(65535), "uint16", mask)
+        lo_bins = T.reinterpret(T.simd.vci(0, "int16"), "uint16x128")
+        hi_bins = T.reinterpret(T.simd.vci(128, "int16"), "uint16x128")
+        zero8 = T.simd.vdup(T.uint8(0), "uint8", m8)
+
+        # ---- pass 1: hi16 plane (bytes b3/b2) -- PR33 digits, verbatim ----
+        for digit in T.Unroll(2, explicit=True):
+            first = T.simd.alloc_var("uint16")
+            second = T.simd.alloc_var("uint16")
+            first = T.simd.vdup(T.uint16(0), "uint16", mask)
+            second = T.simd.vdup(T.uint16(0), "uint16", mask)
+            hi_raw = T.reinterpret(T.simd.vshrs(pfx_hi, 8, mask), "uint8x256")
+            hi_byte = T.simd.vdupv(hi_raw, m8)
+            for chunk in T.serial(n // 256):
+                low, high = T.simd.vld2(khi_bytes[0, chunk * 512], "DINTLV_B8")
+                if digit == 0:
+                    T.simd.chistv2(first, high, m8, bin=0)
+                    T.simd.chistv2(second, high, m8, bin=1)
+                else:
+                    matched = T.simd.vcmp(high, hi_byte, m8, "eq")
+                    data = T.simd.vsel(low, zero8, matched)
+                    T.simd.chistv2(first, data, m8, bin=0)
+                    T.simd.chistv2(second, data, m8, bin=1)
+            rank = T.simd.vadds(T.simd.vsub(length, left, mask), T.uint16(1), mask)
+            k_lo = T.simd.vcmp(first, rank, mask, "ge")
+            k_hi = T.simd.vcmp(second, rank, mask, "ge")
+            bins = T.simd.vsel(lo_bins, T.simd.vsel(hi_bins, missing, k_hi), k_lo)
+            cdf = T.simd.vsel(first, T.simd.vsel(second, missing, k_hi), k_lo)
+            bucket = T.simd.vdupv(T.simd.vcmin(bins, mask), mask)
+            count = T.simd.vdupv(T.simd.vcmin(cdf, mask), mask)
+            pfx_hi = T.simd.vor(pfx_hi, T.simd.vshls(bucket, (1 - digit) * 8, mask), mask)
+            left = T.simd.vsub(left, T.simd.vsub(length, count, mask), mask)
+
+        # ---- pass 2: lo16 plane, gated on exact hi16 match (bytes b1/b0) ----
+        b3_vec = T.simd.vdupv(T.reinterpret(T.simd.vshrs(pfx_hi, 8, mask), "uint8x256"), m8)
+        b2_vec = T.simd.vdupv(T.reinterpret(pfx_hi, "uint8x256"), m8)
+        for digit in T.Unroll(2, explicit=True):
+            first = T.simd.alloc_var("uint16")
+            second = T.simd.alloc_var("uint16")
+            first = T.simd.vdup(T.uint16(0), "uint16", mask)
+            second = T.simd.vdup(T.uint16(0), "uint16", mask)
+            # re-derived from the *current* prefix each digit (PR33 pattern);
+            # digit 0 does not consume it, digit 1 sees the b1 found by digit 0
+            b1_vec = T.simd.vdupv(
+                T.reinterpret(T.simd.vshrs(pfx_lo, 8, mask), "uint8x256"), m8)
+            for chunk in T.serial(n // 256):
+                hlo, hhi = T.simd.vld2(khi_bytes[0, chunk * 512], "DINTLV_B8")
+                llo, lhi = T.simd.vld2(klo_bytes[0, chunk * 512], "DINTLV_B8")
+                gate2 = T.simd.pand(
+                    T.simd.vcmp(hhi, b3_vec, m8, "eq"),
+                    T.simd.vcmp(hlo, b2_vec, m8, "eq"), m8)
+                if digit == 0:
+                    data = T.simd.vsel(lhi, zero8, gate2)
+                    T.simd.chistv2(first, data, m8, bin=0)
+                    T.simd.chistv2(second, data, m8, bin=1)
+                else:
+                    gate3 = T.simd.pand(gate2, T.simd.vcmp(lhi, b1_vec, m8, "eq"), m8)
+                    data = T.simd.vsel(llo, zero8, gate3)
+                    T.simd.chistv2(first, data, m8, bin=0)
+                    T.simd.chistv2(second, data, m8, bin=1)
+            rank = T.simd.vadds(T.simd.vsub(length, left, mask), T.uint16(1), mask)
+            k_lo = T.simd.vcmp(first, rank, mask, "ge")
+            k_hi = T.simd.vcmp(second, rank, mask, "ge")
+            bins = T.simd.vsel(lo_bins, T.simd.vsel(hi_bins, missing, k_hi), k_lo)
+            cdf = T.simd.vsel(first, T.simd.vsel(second, missing, k_hi), k_lo)
+            bucket = T.simd.vdupv(T.simd.vcmin(bins, mask), mask)
+            count = T.simd.vdupv(T.simd.vcmin(cdf, mask), mask)
+            pfx_lo = T.simd.vor(pfx_lo, T.simd.vshls(bucket, (1 - digit) * 8, mask), mask)
+            left = T.simd.vsub(left, T.simd.vsub(length, count, mask), mask)
+
+        # ---- scatter: gt/eq on both planes, vusqz compaction (PR33 verbatim) ----
+        gpos = T.simd.alloc_var("uint16")
+        epos = T.simd.alloc_var("uint16")
+        gpos = T.simd.vdup(T.uint16(0), "uint16", mask)
+        epos = T.simd.vsub(T.simd.vdup(T.uint16(top), "uint16", mask), left, mask)
+        for chunk in T.serial(T.ceildiv(clv_ub[0], 128)):
+            khi_v = T.simd.vld(khi_ub[0, chunk * 128], "NORM")
+            klo_v = T.simd.vld(klo_ub[0, chunk * 128], "NORM")
+            ids = T.reinterpret(T.simd.vci(chunk * 128, "int16"), "uint16x128")
+            gt_hi = T.simd.vcmp(khi_v, pfx_hi, mask, "gt")
+            eq_hi = T.simd.vcmp(khi_v, pfx_hi, mask, "eq")
+            gt_lo = T.simd.vcmp(klo_v, pfx_lo, mask, "gt")
+            eq_lo = T.simd.vcmp(klo_v, pfx_lo, mask, "eq")
+            gt = T.simd.por(gt_hi, T.simd.pand(eq_hi, gt_lo, mask), mask)
+            eq = T.simd.pand(eq_hi, eq_lo, mask)
+            gr = T.reinterpret(T.simd.vusqz(gt, "int16"), "uint16x128")
+            er = T.reinterpret(T.simd.vusqz(eq, "int16"), "uint16x128")
+            gs = T.simd.vadd(gpos, gr, mask)
+            es = T.simd.vadd(epos, er, mask)
+            keep = T.simd.pand(eq, T.simd.vcmps(es, T.Cast("uint16", top), mask, "lt"), mask)
+            T.simd.vscatter(ids, ids16_ub[0], gs, gt)
+            T.simd.vscatter(ids, ids16_ub[0], es, keep)
+            T.simd.vscatter(khi_v, khi16_ub[0], gs, gt)
+            T.simd.vscatter(khi_v, khi16_ub[0], es, keep)
+            T.simd.vscatter(klo_v, klo16_ub[0], gs, gt)
+            T.simd.vscatter(klo_v, klo16_ub[0], es, keep)
+            gt_cnt = T.simd.vcmax(T.simd.vadds(gr, T.uint16(1), gt), mask)
+            eq_cnt = T.simd.vcmax(T.simd.vadds(er, T.uint16(1), eq), mask)
+            gpos = T.simd.vadd(gpos, T.simd.vdupv(gt_cnt, mask), mask)
+            epos = T.simd.vadd(epos, T.simd.vdupv(eq_cnt, mask), mask)
+
+        # ---- tail: reload scattered planes, fill short rows, emit outputs ----
+        T.simd.mem_bar("VST_VLD")
+        clv32 = T.simd.vdupv(T.simd.vld(clv_ub[0], dist="NORM_B32"), pos="POS_LOWEST")
+        minus1 = T.simd.vdup(T.int32(-1), "int32", m32)
+        ninf = T.simd.vdup(-T.infinity("float32"), "float32", m32)
+        pos_xor = T.simd.vdup(T.int32(-2147483648), "int32", m32)
+        neg_xor = T.simd.vdup(T.int32(-1), "int32", m32)
+        for chunk in T.Unroll((top + 63) // 64, explicit=True):
+            ids16 = T.simd.vld(ids16_ub[chunk * 64], "UNPK_B16")
+            ids32 = T.reinterpret(ids16, "int32x64")
+            lane = T.simd.vci(chunk * 64, "int32")
+            pred = T.simd.vcmp(lane, clv32, m32, "lt")
+            ids32 = T.simd.vsel(ids32, minus1, pred)
+            T.simd.vsts(ids32_ub[chunk * 64], ids32, m32, "NORM_B32")
+            khi32 = T.reinterpret(T.simd.vld(khi16_ub[chunk * 64], "UNPK_B16"), "int32x64")
+            klo32 = T.reinterpret(T.simd.vld(klo16_ub[chunk * 64], "UNPK_B16"), "int32x64")
+            k32 = T.simd.vor(T.simd.vshls(khi32, 16, m32), klo32, m32)
+            negm = T.simd.vcmps(k32, T.int32(0), m32, "lt")
+            bits = T.simd.vxor(k32, T.simd.vsel(pos_xor, neg_xor, negm), m32)
+            vv = T.reinterpret(bits, "float32x64")
+            vv = T.simd.vsel(vv, ninf, pred)
+            T.simd.vsts(val32_ub[chunk * 64], vv, m32, "NORM_B32")
+
+@T.macro
 def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
     """Select exact FP32 top-k and write scores in ascending index order."""
     nvec = T.ceildiv(visible, 64)
@@ -1332,131 +1496,24 @@ def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
                     T.simd.vsts(oi_ub[0, c * 64], miss, full, "NORM_B32")
                     T.simd.vsts(ov_ub[0, c * 64], ninf, full, "NORM_B32")
     else:
-        key_ub = T.alloc_shared((keys,), "uint32")
-        lo_ub = T.alloc_shared((1,), "float32")
-        ngt_ub = T.alloc_shared((1,), "int32")
-        oif_ub = T.alloc_shared((top,), "float32")
-        if visible % 64 != 0:
-            with T.SimdVF():
-                full = T.simd.pset(32)
-                first = (nvec - 1) * 64
-                ids = T.simd.vci(first, "int32")
-                valid = T.simd.vcmps(ids, visible, full, "lt")
-                x = T.simd.vld(packed[0, first], dist="NORM")
-                ninf = T.simd.vdup(-T.infinity("float32"), "float32", full)
-                T.simd.vsts(packed[0, first], T.simd.vsel(x, ninf, valid), full, "NORM_B32")
-            T.ascend_pipe_barrier("PIPE_ALL")
-        # Map finite floats to monotonically ordered unsigned keys, with both zeros tied.
-        with T.SimdVF():
-            full = T.simd.pset(32)
-            sign = T.simd.vdup(T.uint32(2147483648), "uint32", full)
-            ones = T.simd.vdup(T.uint32(4294967295), "uint32", full)
-            zero = T.simd.vdup(T.uint32(0), "uint32", full)
-            for c in T.serial(nvec):
-                x = T.simd.vld(a_ub[0, c * 64], dist="NORM")
-                bits = T.simd.vsel(zero, tirx.reinterpret("uint32x64", x), T.simd.vcmps(x, T.float32(0.0), op="eq"))
-                negative = T.simd.vcmps(tirx.reinterpret("int32x64", bits), T.int32(0), op="lt")
-                key = T.simd.vxor(bits, T.simd.vsel(ones, sign, negative))
-                T.simd.vsts(key_ub[c * 64], key, full, dist="NORM_B32")
+        khi_ub = T.alloc_shared((1, keys), "uint16")
+        klo_ub = T.alloc_shared((1, keys), "uint16")
+        khi_bytes = T.view(khi_ub, shape=(1, keys * 2), dtype="uint8")
+        klo_bytes = T.view(klo_ub, shape=(1, keys * 2), dtype="uint8")
+        clv_ub = T.alloc_shared((1,), "int32")
+        ids16_ub = T.alloc_shared((top,), "uint16")
+        khi16_ub = T.alloc_shared((top,), "uint16")
+        klo16_ub = T.alloc_shared((top,), "uint16")
+        ids32_ub = T.alloc_shared((top,), "int32")
+        val32_ub = T.alloc_shared((top,), "float32")
+        clv_ub[0] = visible
+        _pack_u32_keys(packed, khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, keys)
         T.ascend_pipe_barrier("PIPE_ALL")
-        # For each digit, map lesser prefixes to bin 0 and greater prefixes to bin 127.
-        # This keeps the same global rank for every digit. Digits occupy bins 1 through 64.
-        with T.SimdVF():
-            full = T.simd.pset(32)
-            m16 = T.simd.pset(16)
-            m8m4 = T.simd.pset(8, "PAT_M4")
-            prefix = T.simd.alloc_var("uint32")
-            prefix = T.simd.vdup(T.uint32(0), "uint32", full)
-            nk = tirx.reinterpret("uint16", T.int16(nvec * 64 - top))
-            digit_mask = T.simd.vdup(T.uint32(63), "uint32", full)
-            below = T.simd.vdup(T.uint32(0), "uint32", full)
-            above = T.simd.vdup(T.uint32(127), "uint32", full)
-            zero16 = T.simd.vdup(T.int16(0), "int16", m16)
-            one = T.simd.vdup(T.int16(1), "int16", m16)
-            one32 = T.simd.vdup(T.uint32(1), "uint32", full)
-            for digit in T.serial(6):
-                shift = 30 - digit * 6
-                lower = T.simd.vshls(prefix, 6)
-                upper = T.simd.vor(lower, digit_mask)
-                cum = T.simd.alloc_var("uint16")
-                cum = T.simd.vdup(T.uint16(0), "uint16", m16)
-                for c in T.serial(nvec):
-                    key = T.simd.vld(key_ub[c * 64], dist="NORM")
-                    shifted = T.simd.vshrs(key, shift)
-                    small = T.simd.vcmp(shifted, lower, op="lt")
-                    large = T.simd.vcmp(shifted, upper, op="gt")
-                    bucket = T.simd.vadds(T.simd.vand(shifted, digit_mask), T.uint32(1))
-                    bucket = T.simd.vsel(below, bucket, small)
-                    bucket = T.simd.vsel(above, bucket, large)
-                    bucketf = T.simd.vcvt(tirx.reinterpret("int32x64", bucket), "float32")
-                    bucket16 = T.simd.vcvt(bucketf, "int16", round="ROUND_Z")
-                    T.simd.chistv2(cum, T.simd.vcvt(bucket16, "uint8"), m8m4, bin=0)
-                hit = T.simd.vcmps(cum, nk, op="le")
-                counts = T.simd.vsel(one, zero16, hit)
-                bin_index = T.simd.vdupv(T.simd.vcadd(counts), pos="POS_LOWEST")
-                bin_float = T.simd.vcvt(bin_index, "float32")
-                index = tirx.reinterpret("uint32x64", T.simd.vcvt(bin_float, "int32"))
-                prefix = T.simd.vadd(lower, T.simd.vsub(index, one32))
-            sign = T.simd.vdup(T.uint32(2147483648), "uint32", full)
-            ones = T.simd.vdup(T.uint32(4294967295), "uint32", full)
-            positive = T.simd.vcmps(tirx.reinterpret("int32x64", prefix), T.int32(0), op="lt")
-            cutoff = tirx.reinterpret("float32x64", T.simd.vxor(prefix, T.simd.vsel(sign, ones, positive)))
-            T.simd.vsts(lo_ub[0], cutoff, dist="ONEPT_B32", extent=1)
+        _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, keys, top,
+                         ids16_ub, khi16_ub, klo16_ub, ids32_ub, val32_ub)
         T.ascend_pipe_barrier("PIPE_ALL")
-        cp = nvec * 64
-        # pass A: count n_gt = #{x > lo}
-        with T.SimdVF():
-            ng = T.simd.alloc_var("int32")
-            ng = T.simd.vdup(T.int32(0), "int32")
-            lovb = T.simd.vdupv(T.simd.vld(lo_ub[0], dist="NORM"), pos="POS_LOWEST")
-            for c in T.serial(cp >> 6):
-                x = T.simd.vld(a_ub[0, c * 64], dist="NORM")
-                gt = T.simd.vcmp(x, lovb, op="gt")
-                one = T.simd.vsel(T.simd.vdup(T.int32(1), "int32"), T.simd.vdup(T.int32(0), "int32"), gt)
-                ng = T.simd.vadd(ng, T.simd.vdupv(T.simd.vcadd(one), pos="POS_LOWEST"))
-            T.simd.vsts(ngt_ub[0], ng, dist="NORM_B32")
-        T.ascend_pipe_barrier("PIPE_ALL")
-        # pass B: keep all x>lo, then the first `need` of x==lo (by index)
-        with T.SimdVF():
-            runv = T.simd.alloc_var("int32")
-            eqrv = T.simd.alloc_var("int32")
-            runv = T.simd.vdup(T.int32(0), "int32")
-            eqrv = T.simd.vdup(T.int32(0), "int32")
-            ngtv = T.simd.vdupv(T.simd.vld(ngt_ub[0], dist="NORM_B32"), pos="POS_LOWEST")
-            needv = T.simd.vsub(T.simd.vdup(T.int32(top), "int32"), ngtv)
-            lovb = T.simd.vdupv(T.simd.vld(lo_ub[0], dist="NORM"), pos="POS_LOWEST")
-            one_i = T.simd.vdup(T.int32(1), "int32")
-            zero_i = T.simd.vdup(T.int32(0), "int32")
-            for c in T.serial(cp >> 6):
-                x = T.simd.vld(a_ub[0, c * 64], dist="NORM")
-                gt = T.simd.vcmp(x, lovb, op="gt")
-                eq = T.simd.vcmp(x, lovb, op="eq")
-                eqp = T.simd.vusqz(eq, "int32")
-                eqtot = T.simd.vadd(eqrv, eqp)
-                ok_eq = T.simd.vcmp(eqtot, needv, op="lt")
-                gti = T.simd.vsel(one_i, zero_i, gt)
-                oki = T.simd.vsel(one_i, zero_i, ok_eq)
-                tkeep = T.simd.vsel(oki, gti, eq)
-                keep = T.simd.vcmps(tkeep, T.int32(0), op="ne")
-                eqk = T.simd.vsel(oki, zero_i, eq)
-                pos2 = T.simd.vusqz(keep, "int32")
-                offi2 = T.simd.vadd(pos2, runv)
-                off = tirx.reinterpret("uint32x64", offi2)
-                T.simd.vscatter(x, ov_ub[0, 0], off, keep)
-                idxf = T.simd.vcvt(T.simd.vci(c * 64, "int32"), "float32")
-                T.simd.vscatter(idxf, oif_ub[0], off, keep)
-                onek = T.simd.vsel(one_i, zero_i, keep)
-                runv = T.simd.vadd(runv, T.simd.vdupv(T.simd.vcadd(onek), pos="POS_LOWEST"))
-                tote = T.simd.vcadd(eqk)
-                eqrv = T.simd.vadd(eqrv, T.simd.vdupv(tote, pos="POS_LOWEST"))
-        T.ascend_pipe_barrier("PIPE_ALL")
-        # convert float indices to int32
-        with T.SimdVF():
-            for c in T.serial(top // 64):
-                f = T.simd.vld(oif_ub[c * 64], dist="NORM")
-                i = T.simd.vcvt(f, "int32")
-                T.simd.vsts(oi_ub[0, c * 64], i, dist="NORM_B32")
-        T.ascend_pipe_barrier("PIPE_ALL")
+        T.copy(ids32_ub, oi_ub[0, 0:top])
+        T.copy(val32_ub, ov_ub[0, 0:top])
     T.copy(oi_ub[0, 0:top], oi[row, 0:top])
     T.copy(ov_ub[0, 0:top], ov[row, 0:top])
 
