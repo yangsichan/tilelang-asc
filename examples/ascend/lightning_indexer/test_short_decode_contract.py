@@ -36,6 +36,7 @@ except ImportError:
 
 try:  # optional: the direct-call contract driver runs without pytest
     import pytest
+
     _npu_skip = pytest.mark.skipif(torch_npu is None, reason="requires an Ascend NPU host")
 except ImportError:
     pytest = None
@@ -54,14 +55,12 @@ def _check_row(name, idx, val, ref, clv, top):
     vis_ref = ref[:clv].float()
     got_vals = vis_ref[filled.long()]
     assert torch.allclose(got_vals, val[:kk], rtol=0, atol=ATOL), (
-        f"{name}: value/index pair mismatch (got {got_vals[:8].tolist()} "
-        f"at {filled[:8].tolist()}, row has {val[:kk][:8].tolist()})"
+        f"{name}: value/index pair mismatch (got {got_vals[:8].tolist()} at {filled[:8].tolist()}, row has {val[:kk][:8].tolist()})"
     )
     ref_sorted, _ = torch.sort(torch.topk(vis_ref, kk).values, descending=True)
     got_sorted, _ = torch.sort(val[:kk], descending=True)
     assert torch.allclose(ref_sorted, got_sorted, rtol=0, atol=ATOL), (
-        f"{name}: top-k multiset mismatch: got {got_sorted[:8].tolist()} "
-        f"want {ref_sorted[:8].tolist()}"
+        f"{name}: top-k multiset mismatch: got {got_sorted[:8].tolist()} want {ref_sorted[:8].tolist()}"
     )
 
 
@@ -88,9 +87,7 @@ def _run_case(name, batch, keys, top, lengths, w_scale, seed):
             # Zero-pad keys: each column's score only depends on that column's
             # key, so scores for the first `keys` columns are unchanged.
             pad = 512 - keys % 512
-            kb = torch.cat(
-                [kb, torch.zeros(pad, kb.shape[-1], dtype=kb.dtype, device=kb.device)],
-                dim=0)
+            kb = torch.cat([kb, torch.zeros(pad, kb.shape[-1], dtype=kb.dtype, device=kb.device)], dim=0)
         ref = indexer_fwd_v41(q[b], kb, w[b], clv, apply_mask=False).view(-1)[:keys].cpu()
         _check_row(f"{name}/r{b}", idx[b], val[b], ref, clv, top)
 
@@ -100,8 +97,7 @@ def test_short_decode_single_contract():
     # batch == 1 -> _short_decode_single_kernel with the C1 radix selection
     for clv in (1, 511, 512, 513, 1024, 2048):
         for w_scale in (1.0, 1e-3, 1e3):
-            _run_case(f"single/n2048/k512/clv{clv}/w{w_scale}",
-                      1, 2048, 512, [clv], w_scale, seed=clv + int(w_scale * 1000))
+            _run_case(f"single/n2048/k512/clv{clv}/w{w_scale}", 1, 2048, 512, [clv], w_scale, seed=clv + int(w_scale * 1000))
 
 
 @_npu_skip
@@ -127,8 +123,7 @@ def test_short_decode_long_contract():
     # clv variants are free: lengths are read per run, so one compile per
     # (batch, keys, top) shape covers fast/radix/padding-edge behaviour.
     for clv in (1, 513, 4095, 4096):
-        _run_case(f"long/n4096/k512/clv{clv}", 1, 4096, 512, [clv], 1.0,
-                  seed=clv + 700)
+        _run_case(f"long/n4096/k512/clv{clv}", 1, 4096, 512, [clv], 1.0, seed=clv + 700)
     _run_case("long/n8192/k512/batched", 2, 8192, 512, [8192, 1024], 1e-3, seed=15)
     _run_case("long/n8192/k512/mixed", 2, 8192, 512, [1, 513], 1.0, seed=16)
     _run_case("long/n32768/k512/full", 1, 32768, 512, [32768], 1.0, seed=17)

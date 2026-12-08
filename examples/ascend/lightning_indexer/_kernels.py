@@ -1338,8 +1338,7 @@ def _pack_u32_keys(logits_ub, khi_ub, klo_ub, khi_bytes, klo_bytes, clv, n):
 
 
 @T.macro
-def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top,
-                   ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub):
+def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub):
     # One SimdVF region: radix + scatter + VST_VLD barrier + reload/decode.
     # The scatter -> reload edge must be ordered by an *in-region* explicit
     # instruction: the compiler's sync pass models MTE/S/MTE3 pipes and
@@ -1406,14 +1405,11 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top,
             second = T.simd.vdup(T.uint16(0), "uint16", mask)
             # re-derived from the *current* prefix each digit (PR33 pattern);
             # digit 0 does not consume it, digit 1 sees the b1 found by digit 0
-            b1_vec = T.simd.vdupv(
-                T.reinterpret(T.simd.vshrs(pfx_lo, 8, mask), "uint8x256"), m8)
+            b1_vec = T.simd.vdupv(T.reinterpret(T.simd.vshrs(pfx_lo, 8, mask), "uint8x256"), m8)
             for chunk in T.serial(n // 256):
                 hlo, hhi = T.simd.vld2(khi_bytes[0, chunk * 512], "DINTLV_B8")
                 llo, lhi = T.simd.vld2(klo_bytes[0, chunk * 512], "DINTLV_B8")
-                gate2 = T.simd.pand(
-                    T.simd.vcmp(hhi, b3_vec, m8, "eq"),
-                    T.simd.vcmp(hlo, b2_vec, m8, "eq"), m8)
+                gate2 = T.simd.pand(T.simd.vcmp(hhi, b3_vec, m8, "eq"), T.simd.vcmp(hlo, b2_vec, m8, "eq"), m8)
                 if digit == 0:
                     data = T.simd.vsel(lhi, zero8, gate2)
                     T.simd.chistv2(first, data, m8, bin=0)
@@ -1493,11 +1489,11 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top,
             vv = T.simd.vsel(vv, ninf, pred)
             T.simd.vsts(ov_ub[0, chunk * 64], vv, m32, "NORM_B32")
 
+
 @T.macro
 def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
     """Select exact FP32 top-k and write scores in ascending index order."""
     nvec = T.ceildiv(visible, 64)
-    a_ub = packed
     oi_ub = T.alloc_shared((1, top), "int32")
     ov_ub = T.alloc_shared((1, top), "float32")
     if visible <= top:
@@ -1526,8 +1522,7 @@ def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
         klo16_ub = T.alloc_shared((top,), "uint16")
         clv_ub[0] = visible
         _pack_u32_keys(packed, khi_ub, klo_ub, khi_bytes, klo_bytes, visible, keys)
-        _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, visible, keys, top,
-                         ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub)
+        _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, visible, keys, top, ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub)
     # The select's tail writes oi_ub/ov_ub with in-band V-pipe stores; the
     # compiler emits the V->MTE3 handshake before these GM copies (verified
     # in device_kernel.asc), so they read fully-written planes. There is no
@@ -1667,6 +1662,7 @@ def _short_decode_batched_kernel(batch, keys, top):
                 T.ascend_pipe_barrier("PIPE_ALL")
                 visible = T.min(keys, T.max(0, lengths[row]))
                 _select_short_decode_topk(packed, visible, oi, ov, row, keys, top)
+
     return main
 
 
@@ -1738,9 +1734,7 @@ def _long_fused_kernel(batch, keys, top):
             tile_scores = T.alloc_shared((128,), "float32")
             khi_tile = T.alloc_shared((1, 128), "uint16")
             klo_tile = T.alloc_shared((1, 128), "uint16")
-            T.annotate_buffer_versions(
-                {key: 2, key_l0: 1, products: 2, dots: 2, tile_scores: 2,
-                 khi_tile: 2, klo_tile: 2})
+            T.annotate_buffer_versions({key: 2, key_l0: 1, products: 2, dots: 2, tile_scores: 2, khi_tile: 2, klo_tile: 2})
             for row in T.serial(first // tiles_per_row, (end - 1) // tiles_per_row + 1):
                 row_clv = T.min(keys, T.max(0, lengths[row]))
                 T.copy(q[row * 32, 0], query, l2_cache_ctrl="NORMAL_PERS")
@@ -1756,8 +1750,7 @@ def _long_fused_kernel(batch, keys, top):
                     T.dual_copy(products, dots, unit_flag_ctrl=3)
                     with T.SimdVF():
                         _accumulate_decode_scores(dots, w, tile_scores)
-                        _pack_tile_keys(tile_scores, khi_tile, klo_tile,
-                                        T.min(128, T.max(0, row_clv - col)))
+                        _pack_tile_keys(tile_scores, khi_tile, klo_tile, T.min(128, T.max(0, row_clv - col)))
                     T.copy(khi_tile, khi_w[row, col : col + 128], l2_cache_ctrl="NORMAL_PERS")
                     T.copy(klo_tile, klo_w[row, col : col + 128], l2_cache_ctrl="NORMAL_PERS")
 
@@ -1778,8 +1771,9 @@ def _long_fused_kernel(batch, keys, top):
                 T.copy(klo_r[row, 0:keys], klo_ub, l2_cache_ctrl="NORMAL_PERS")
                 row_clv = T.min(keys, T.max(0, lengths[row]))
                 clv_ub[0] = row_clv
-                _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, row_clv, keys, top,
-                                 ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub)
+                _select_topk_u32(
+                    khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, row_clv, keys, top, ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub
+                )
                 T.copy(oi_ub[0, 0:top], oi[row, 0:top])
                 T.copy(ov_ub[0, 0:top], ov[row, 0:top])
 
