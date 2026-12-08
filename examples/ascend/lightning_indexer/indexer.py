@@ -24,6 +24,7 @@ from ._kernels import (
     _prefill_bucketed_kernel,
     _short_decode_single_kernel,
     _short_decode_batched_kernel,
+    _long_fused_kernel,
 )
 
 
@@ -307,9 +308,27 @@ def prepare_short_decode(q, keys, weights, lengths, topk=512):
 
 @functools.lru_cache(maxsize=16)
 def _long_decode_handles(device, batch, keys, top):
-    score = _score_kernel_small(H, D, BLK_N_SMALL, NUM_BLOCKS, 1, 1, batch)
-    select = _topk_kernel(batch, keys, top, 56, CAP, NL, top, 0)
-    return score, select
+    return tilelang.compile(_long_fused_kernel(batch, keys, top), target="ascend")
+
+
+def _bind_long_decode(q, keys, weights, lengths, top):
+    batch, _, heads, dim = q.shape
+    width = keys.shape[1]
+    launch = _long_decode_handles(q.device, batch, width, top)
+    q_arg = q.view(-1, dim)
+    keys_arg = keys.view(-1, dim)
+    weights_arg = weights.view(batch, heads)
+    lengths_arg = lengths.view(batch)
+
+    def run():
+        khi = torch.empty((batch, width), dtype=torch.uint16, device=q.device)
+        klo = torch.empty((batch, width), dtype=torch.uint16, device=q.device)
+        indices = torch.empty((batch, top), dtype=torch.int32, device=q.device)
+        values = torch.empty_like(indices, dtype=torch.float32)
+        launch(q_arg, keys_arg, weights_arg, lengths_arg, khi, khi, klo, klo, indices, values)
+        return indices.view(batch, 1, top), values.view(batch, 1, top)
+
+    return run
 
 
 def _specialized_topk(q, k, weights, lengths, top):
@@ -329,13 +348,7 @@ def _specialized_topk(q, k, weights, lengths, top):
         if _supports_short_decode(keys, top):
             return _bind_short_decode(q, k, weights, lengths, top)()
         if 2048 < keys <= 32768 and keys % BLK_N_BIG == 0 and 0 < top <= 512 and top % 64 == 0:
-            score, select = _long_decode_handles(q.device, batch, keys, top)
-            logits = torch.empty((batch, keys), dtype=torch.float32, device=q.device)
-            indices = torch.empty((batch, top), dtype=torch.int32, device=q.device)
-            values = torch.empty_like(indices, dtype=torch.float32)
-            score(q.view(batch, H, D), k.view(-1, D), weights.view(batch, H), logits.view(-1))
-            select(logits, indices, values, lengths.view(batch))
-            return indices.view(batch, 1, top), values.view(batch, 1, top)
+            return _bind_long_decode(q, k, weights, lengths, top)()
     elif rows % 8 == 0 and 0 < keys <= 2048 and keys % 128 == 0 and 0 < top <= min(keys, 512) and top % 64 == 0:
         return _fused_prefill(q, k, weights, lengths, top)
     return None
