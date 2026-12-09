@@ -76,7 +76,6 @@ Run correctness checks with `python -m pytest -v -s test_glm_dsa.py`. The exampl
 
 The 2026-11-16 organization revision moves functions without changing the device algorithm. The hashes above describe historical single-file snapshots, not the split files. Local checks produced identical device source before and after the split for eight shapes. On Ascend 950 with 28 available Cube cores, the split revision passed all 17 regression tests and six supplementary boundary tests. Six performance shapes were measured in three rounds with four heads per task, using five warmups and 20 repeats (three warmups and five repeats for sq=8192). The framework base was `32684998`; the custom GBSA source was ops-transformer commit `aaad76f2b1a2f0d4aaf2a5fd531cff7aa9c1cc68`, in the same September 30 CANN environment used for the preceding run.
 
-
 | B / sq / T | Split TileLang median, ms | Minimum resident GBSA / TileLang across three rounds |
 | --- | --- | --- |
 | 1 / 1 / 4097 | 0.260 | 2.518x |
@@ -87,6 +86,5 @@ The 2026-11-16 organization revision moves functions without changing the device
 | 1 / 8192 / 8192 | 838.655 | 3.057x |
 
 TileLang's median of the three round medians differed by less than 0.5% from the preceding single-file run for every measured shape. These remain complete-call resident comparisons, not isolated AICore measurements. E2E did not meet 1.0x in every round for sq=17/T=2049. The largest shape retained cross-round variation (approximately 696-845 ms); large-shape accuracy checks sampled 16 query rows. No all-shape or model-level acceptance is claimed.
-
 
 The subsequent example-layout revision restores the shared FP32 reference and input generator to the example, following the FlashAttention examples. The DSL remains unchanged. On the same server, the example passed its B=1/sq=2/T=257 accuracy check and completed `msprof_detail` profiling; all 17 regressions and six supplementary boundary tests passed again. Across the same six shapes and three rounds, the minimum resident ratios were 2.478x, 1.915x, 1.198x, 3.776x, 2.387x, and 3.047x, respectively. E2E ratios also exceeded 1.0x in this run, but some rounds had substantial variability and sq=1 was nearly tied (minimum 1.00016x); this does not establish a stable E2E margin. Large-shape checks still sampled 16 query rows.
