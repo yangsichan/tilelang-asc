@@ -116,8 +116,10 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None, num_stages=2):
             raise ValueError("KV length must be a positive multiple of 128 and match the static length when specified.")
         q_tiles = (Q.shape[0] + 127) // 128
         cores = num_blocks if num_blocks is not None else torch.npu.get_device_properties(Q.device.index).cube_core_num
-        split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)
-        launch_cores = cores if split or q_tiles >= cores else None
+        # One or two KV tiles do not justify launching the merge kernel.
+        split = q_tiles > cores and q_tiles % cores != 0 and K.shape[0] > 256
+        even_static_grid = q_len is not None and q_tiles % cores == 0
+        launch_cores = cores if split or even_static_grid else None
         forward, merge = compile_path(launch_cores, split)
         if merge is None:
             return forward(Q, K, V)
