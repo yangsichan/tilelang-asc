@@ -1,9 +1,10 @@
 # FlashAttention (Ascend NPU)
 
-Online-softmax FlashAttention forward and GQA backward kernels. MHA and GQA
-forward share the `flash_attention_fwd` builder in `core.py`. MHA is a special
-case with `q_len == kv_len` and one query tile per core. GQA flattens query groups
-into `q_len = S1 * G` and distributes the work across cores using `num_blocks`.
+Online-softmax FlashAttention forward and GQA backward kernels. MHA uses the
+query-lane implementation in `core_mha.py`. Its launcher uses a direct kernel
+for small or evenly distributed shapes and balances Q/KV tiles across Cube
+cores for the remaining shapes, merging partial outputs using their LSE.
+GQA uses the builder in `core.py` and flattens query groups into `q_len = S1 * G`.
 
 GQA backward consumes the optional LSE output from forward and retains the
 fastest current path, using `T.Stage` with AutoSchedule. First,
@@ -15,7 +16,8 @@ the `O * dO` reduction 64 times for the full shape, so both launches remain part
 of this implementation.
 
 ```
-core.py          # Shared flash_attention_fwd builder + FwdTiling
+core.py          # GQA forward builder + FwdTiling
+core_mha.py      # MHA forward builder with direct and split-KV paths
 core_bwd.py      # Delta and T.Stage AutoSchedule fused builders
 example_mha.py   # MHA wrapper + reference + benchmark
 example_gqa.py   # GQA wrapper + reference + benchmark
@@ -26,21 +28,22 @@ test_mha.py / test_gqa.py / test_gqa_bwd.py
 
 ## Limitations
 
-MHA/GQA forward share the same SIMD softmax-packing implementation. Backward
-packing also uses a fixed 128x128 tile:
+The MHA and GQA forward builders use SIMD softmax packing. Backward packing
+also uses a fixed 128x128 tile:
 
 - **`head_dim` is fixed at 128.** Softmax writes probabilities directly in NZ
   layout, using a 128-column `vsstb` stride and `uint16x128` merging. This path
   hardcodes D=128, enforced by `assert head_dim == 128` in the builder. Other
   values of D are unsupported until the implementation is generalized.
-- **Tile shapes are constrained.** `block_q` must be even, and
-  `block_kv == 2 * VL == 128` (64 fp32 SIMD lanes). Both
-  `q_len % block_q == 0` and `kv_len % block_kv == 0` must hold.
+- **Tile shapes are constrained.** MHA uses 128×128 score tiles. Static MHA
+  requires Q and KV lengths divisible by 128. Use `compile_mha()` for runtime
+  lengths and Q tails. KV must still be a positive multiple of 128. GQA
+  requires `q_len % block_q == 0` and `kv_len % block_kv == 0`.
 - **Inputs must use bfloat16**, with float32 accumulation. The output dtype is
   configurable: MHA writes float32 directly without a cast; GQA writes bfloat16
   through an additional `vcvt` cast into a byte alias of `O_ub`, requiring no
   extra UB storage.
-- **No causal mask.** Dropout, attention bias, variable lengths, and padding
+- **No causal mask.** Dropout, attention bias, ragged batches, and padding
   masks are unsupported.
 - **Backward currently supports only the flattened GQA layout.** Inputs, `dO`,
   and output gradients use bfloat16. dQ uses BF16 atomic adds across KV tiles.
@@ -51,7 +54,9 @@ packing also uses a fixed 128x128 tile:
 - **GQA `num_blocks` must divide `q_len / block_q`**, the number of M tiles,
   to avoid an uneven workload across cores.
 
-## Performance (current shapes, Ascend 950 / dav-3510, bf16)
+## Baseline performance (Ascend 950 / dav-3510, bf16)
+
+The MHA row was measured before the query-lane implementation.
 
 | Kernel | Shape | TileLang | Torch SDPA | Comparison |
 |---|---|---|---|---|
