@@ -13,12 +13,11 @@ from ._kernels import (
     NUM_BLOCKS,
     MASK_BLOCKS,
     QG,
-    CAP,
-    NL,
     _score_kernel_big,
     _score_kernel_small,
     _mask_kernel,
-    _topk_kernel,
+    _pack_f32_kernel,
+    _select_f32_kernel,
     _prefill_all_keys_kernel,
     _prefill_radix_kernel,
     _prefill_bucketed_kernel,
@@ -142,11 +141,37 @@ def _check_topk_width(keys):
         raise ValueError(f"Lightning Indexer top-k supports at most {_MAX_TOPK_KEYS} keys, got {keys}")
 
 
+# Compiled (pack, select) launcher pairs, keyed by shape.  Both stages are
+# shape-specialised prim_funcs, so a build is worth caching: the contract
+# suites re-run the same handful of shapes hundreds of times.
+_TOPK_LAUNCHERS = {}
+
+
+def _topk_launchers(m, n_pad, kk, kpad):
+    key = (m, n_pad, kk, kpad)
+    got = _TOPK_LAUNCHERS.get(key)
+    if got is None:
+        got = (
+            tilelang.compile(_pack_f32_kernel(m, n_pad, kk, kpad), target="ascend"),
+            tilelang.compile(_select_f32_kernel(m, n_pad, kk, kpad), target="ascend"),
+        )
+        _TOPK_LAUNCHERS[key] = got
+    return got
+
+
 def topk_tl(logits, k, cl=None, scan=False):
+    """Exact top-k over fp32 logits via the two-launch GM-plane fallback.
+
+    Stage 1 packs each row's raw fp32 scores into sortable-u32 GM planes;
+    stage 2 runs the radix select on those planes.  `scan` is accepted for
+    API compatibility and ignored: the new kernel covers the full domain of
+    the retired streaming scan kernel.
+    """
     m, n = logits.shape
     _check_topk_width(n)
     kk = min(k, n)
     kpad = ((kk + 63) // 64) * 64
+    n_pad = ((n + 255) // 256) * 256
     if cl is None:
         key = (m, n, logits.device)
         cl = _CL_CACHE.get(key)
@@ -155,9 +180,23 @@ def topk_tl(logits, k, cl=None, scan=False):
             _CL_CACHE[key] = cl
     else:
         cl = cl.reshape(-1).to(torch.int32)
+    logits = logits.contiguous()
+    if n_pad != n:
+        # The packer iterates whole 256-column tiles; park the logits in a
+        # zero-padded buffer when the width is not already aligned.
+        padded = torch.zeros((m, n_pad), device=logits.device, dtype=torch.float32)
+        padded[:, :n] = logits
+        logits = padded
+    # Cross-launch planes: written by the pack launch and read by the select
+    # launch; each launch binds write and read references to the same buffer
+    # (long-fused launch precedent) to defeat alias analysis.
+    khi = torch.empty((1, m * n_pad), device=logits.device, dtype=torch.uint16)
+    klo = torch.empty((1, m * n_pad), device=logits.device, dtype=torch.uint16)
     out_idx = torch.empty((m, kpad), device=logits.device, dtype=torch.int32)
     out_val = torch.empty((m, kpad), device=logits.device, dtype=torch.float32)
-    _topk_kernel(m, n, kk, 56, CAP, NL, kpad, 1 if scan else 0)(logits.contiguous(), out_idx, out_val, cl)
+    _pack, _select = _topk_launchers(m, n_pad, kk, kpad)
+    _pack(logits, cl, khi, klo, out_idx, out_val)
+    _select(khi, khi, klo, klo, cl, out_idx, out_val)
     if kpad != kk:
         out_idx = out_idx[:, :kk].contiguous()
         out_val = out_val[:, :kk].contiguous()
@@ -181,8 +220,8 @@ def _split_single(q, k, weights, compress_lens, topk=512, apply_mask=True, offse
         vis = compress_lens
     else:
         vis = torch.full((m,), keys, device=q.device, dtype=torch.int32)
-    logits = indexer_fwd_v41(q, k, weights, vis, apply_mask=keys > 32768, score_vis=True, vis=vis)
-    idx, val = topk_tl(logits, int(topk), vis, scan=(m > 1 and keys >= 2048))
+    logits = indexer_fwd_v41(q, k, weights, vis, apply_mask=False, score_vis=True, vis=vis)
+    idx, val = topk_tl(logits, int(topk), vis)
     if offset:
         idx = torch.where(idx >= 0, idx + int(offset), idx)
     return idx, val
@@ -207,8 +246,8 @@ def _split_batch(q, k, weights, lengths, topk=512, apply_mask=True, offset=0):
         vis = lengths.reshape(-1).to(torch.int32)
     else:
         vis = torch.full((B * S,), C, device=q.device, dtype=torch.int32)
-    logits = indexer_fwd_v41_batched(q, k, weights, vis, apply_mask=n > 32768, score_vis=True, vis=vis)
-    idx, val = topk_tl(logits.reshape(B * S, n), K, vis, scan=(S > 1 and n >= 2048))
+    logits = indexer_fwd_v41_batched(q, k, weights, vis, apply_mask=False, score_vis=True, vis=vis)
+    idx, val = topk_tl(logits.reshape(B * S, n), K, vis)
     if offset:
         idx = torch.where(idx >= 0, idx + int(offset), idx)
     return idx.reshape(B, S, K), val.reshape(B, S, K)

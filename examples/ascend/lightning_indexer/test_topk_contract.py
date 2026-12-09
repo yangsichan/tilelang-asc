@@ -26,7 +26,7 @@ narrower than an fp32 bin coordinate still selects exactly, because the width fl
 
 The three former strict-xfail pins (k=1 slot fill, cutoff inside an extremely
 dense value bucket, padded row at n = 65536) are plain tests now: the
-rank-from-bottom radix selection in _topk_kernel selects exactly for arbitrary
+rank-from-bottom radix selection in _select_topk_u32 selects exactly for arbitrary
 finite score ranges and carries a per-chunk tail mask, so all three assert the
 full contract unmarked.
 """
@@ -254,10 +254,8 @@ def test_topk_cap_cluster_multiround():
     the true top-k (the 103 values above the cluster are the *last* columns of the
     row, so they are exactly what row-order truncation drops).
 
-    n = 65536 is included because it is `_MAX_TOPK_KEYS`: until this fix the
-    escalation was gated on n <= 65535 (the uint16 counter), so the widest legal
-    row skipped re-binning entirely.  That shape runs with cl = n only: a *padded*
-    row at n = 65536 trips a separate, older defect (test_topk_padded_row_65536).
+    n = 65536 is included because it is `_MAX_TOPK_KEYS`.  That shape runs with
+    cl = n; the padded variant is covered by test_topk_padded_row_65536.
     """
     for m, n in ((8, 16384), (2, 32768), (2, 65536)):
         mat = _narrow_cluster(m, n)
@@ -266,20 +264,18 @@ def test_topk_cap_cluster_multiround():
 
 
 def test_topk_padded_row_65536():
-    """Pre-existing defect, pinned strictly: a padded row at n = 65536.
+    """Padded row at n = 65536, the widest row the public API accepts.
 
-    For n > 32768 the kernel walks the row in 4096-lane chunks and the scatter is
-    bounded by a vector count rather than by clv, so lanes past cl are still
-    visible when cl is not a multiple of the chunk: the selector then returns an
-    index >= cl (`oob: max idx 555 >= cl 513`) or fills slots from outside cl
-    (`underfill: 511/512 padded`).  n = 65536 is the widest row the public API
-    accepts (_MAX_TOPK_KEYS), so this is reachable, but it is *unrelated to the
-    candidate-overflow work*: it reproduces on the untouched kernel as well, and
-    fixing it means reworking the chunk walk to carry a per-chunk tail mask -- a
-    larger change than the multi-round escalation this test file accompanies.
+    The fused select kernel walks all 65536 lanes of the row while `cl` may be
+    smaller, so this shape has to keep lanes past `cl` out of the population and
+    out of the answer.  It used to fail for two independent reasons, both fixed
+    inside `_vf_bin_select`: the cumulative uint16 tally wrapped when the counted
+    population reached exactly 65536 (bin counts are stored as "items <= bin"),
+    and the count above the answer bin was recovered from a reduction over a
+    plane that decreases with the bin index, so `left` never advanced.
 
-    Pinned so the limit stays visible: strict xfail turns green (XPASS -> error)
-    only when the chunk walk is fixed.
+    Before the fix this failed with an out-of-range index or an underfilled row
+    (`oob: max idx 555 >= cl 513`, `underfill: 511/512`), in both scan modes.
     """
     for scan in (True, False):
         f = _run_shape(2, 65536, scan)

@@ -2,7 +2,7 @@
 
 Drives the *fused* decode entry (`prepare_short_decode` -> single/batched
 kernel -> `_select_short_decode_topk` -> uint32 two-plane radix selection),
-not the scan-mode `_topk_kernel` covered by test_topk_contract.py.
+not the scan-mode fallback covered by test_topk_contract.py.
 
 Reference scores come from `indexer_fwd_v41` on the same q/k/w.  The fused
 decode kernel accumulates each lane's score in the same head-serial
@@ -129,3 +129,9 @@ def test_short_decode_long_contract():
     _run_case("long/n32768/k512/full", 1, 32768, 512, [32768], 1.0, seed=17)
     _run_case("long/n32768/k512/clv4096", 1, 32768, 512, [4096], 1e3, seed=18)
     _run_case("long/n4096/k64/clv2048", 1, 4096, 64, [2048], 1.0, seed=19)
+    # n = 65536 is `_MAX_TOPK_KEYS`, and it exceeds the widest row the fused
+    # long kernel takes (32768), so both rows below go through the same
+    # pack+select fallback the retired scan kernel used to serve.  The padded
+    # row keeps the kernel walking 65536 lanes with cl = 5000.
+    _run_case("long/n65536/k512/full", 1, 65536, 512, [65536], 1.0, seed=20)
+    _run_case("long/n65536/k512/padded", 1, 65536, 512, [5000], 1e-3, seed=21)

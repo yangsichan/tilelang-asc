@@ -15,17 +15,8 @@ NUM_BLOCKS = 28
 MASK_BLOCKS = 56  # mask is vector-only; use the full AIV count
 VL = 64
 QG = 2
-NL = 3  # refinement levels after the first histogram
-CAP = 8192
 BLK_N = 512
 GPT = 2
-
-
-def _chunk(n):
-    c = min(4096, n)
-    while n % c != 0:
-        c //= 2
-    return c
 
 
 @tilelang.jit(target="ascend")
@@ -268,333 +259,6 @@ def _mask_kernel(tile: int = 4096, num_blocks: int = NUM_BLOCKS):
                     # remaining full tiles are entirely invalid
                     for c in T.serial(base // tile + 1, n // tile):
                         T.copy(neg_ub, o[row, c * tile : (c + 1) * tile])
-
-    return main
-
-
-@tilelang.jit(target="ascend")
-def _topk_kernel(m: int, n: int, k: int, num_blocks: int = 28, cap: int = CAP, nl: int = NL, kpad: int = 0, scan: int = 0):
-    ch = _chunk(n)
-    nch = n // ch  # noqa: F841
-    rows = (m + num_blocks - 1) // num_blocks
-    kpad = kpad or k
-
-    @T.prim_func
-    def main(
-        logits: T.Tensor((m, n), "float32"),
-        out_idx: T.Tensor((m, kpad), "int32"),
-        out_val: T.Tensor((m, kpad), "float32"),
-        cl: T.Tensor((m,), "int32"),
-    ):
-        with T.Kernel(num_blocks) as bx:
-            # whole row in UB when it fits (n<=32768); else one chunk at a time
-            a_ub = T.alloc_shared(((max(n, kpad) if n <= 32768 else ch),), "float32")
-            cum_ub = T.alloc_shared((128,), "uint16")
-            m_ub = T.alloc_shared((1,), "float32")
-            s_ub = T.alloc_shared((1,), "float32")
-            lo_ub = T.alloc_shared((1,), "float32")
-            hi_ub = T.alloc_shared((1,), "float32")
-            inv_ub = T.alloc_shared((1,), "float32")
-            b_ub = T.alloc_shared((1,), "int16")  # noqa: F841
-            cnt_ub = T.alloc_shared((1,), "int32")
-            if scan:
-                nvec_ub = T.alloc_shared((1,), "int32")
-            ngt_ub = T.alloc_shared((1,), "int32")
-            need_ub = T.alloc_shared((1,), "int32")  # noqa: F841
-            run_ub = T.alloc_shared((64,), "int32")
-            eqrun_ub = T.alloc_shared((64,), "int32")  # noqa: F841
-            clv_ub = T.alloc_shared((64,), "int32")
-            cv_ub = T.alloc_shared((cap,), "float32")
-            cif_ub = T.alloc_shared((cap,), "float32")
-            ov_ub = T.alloc_shared((kpad,), "float32")
-            oif_ub = T.alloc_shared((kpad,), "float32")
-            oi_ub = T.alloc_shared((kpad,), "int32")
-
-            for rr in T.serial(rows):
-                row = bx + rr * num_blocks
-                if row < m:
-                    clv_ub[0] = cl[row]
-                    # scan only the chunks that can hold visible positions
-                    cnt_ub[0] = (clv_ub[0] + ch - 1) // ch
-                    if scan:
-                        nvec_ub[0] = (clv_ub[0] + 63) // 64
-                    T.ascend_pipe_barrier("PIPE_ALL")
-                    if n <= 32768:
-                        T.copy(logits[row, 0:n], a_ub)
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        # exclude j >= cl[row] in UB once, so the scan passes
-                        # below need no per-chunk masking.
-                        if clv_ub[0] < n:
-                            with T.SimdVF():
-                                full = T.simd.pset(32)
-                                ninf = T.simd.vdup(-T.infinity("float32"), "float32", full)
-                                cntv = T.simd.vdupv(T.simd.vld(clv_ub[0], dist="NORM_B32"), pos="POS_LOWEST")
-                                if scan:
-                                    # only the vector holding the cl boundary can
-                                    # contain lanes >= cl; later vectors are not scanned.
-                                    base = (clv_ub[0] // 64) * 64
-                                    lane = T.simd.vci(base, "int32")
-                                    x = T.simd.vld(a_ub[base], dist="NORM")
-                                    x = T.simd.vsel(x, ninf, T.simd.vcmp(lane, cntv, op="lt"))
-                                    T.simd.vsts(a_ub[base], x, full, dist="NORM_B32")
-                                else:
-                                    for c in T.serial(n // 64):
-                                        lane = T.simd.vci(c * 64, "int32")
-                                        x = T.simd.vld(a_ub[c * 64], dist="NORM")
-                                        x = T.simd.vsel(x, ninf, T.simd.vcmp(lane, cntv, op="lt"))
-                                        T.simd.vsts(a_ub[c * 64], x, full, dist="NORM_B32")
-                                T.simd.mem_bar("VST_VLD")
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                    # Copy the visible prefix directly when it fits in the output.
-                    if ((n <= 32768) if scan else (n <= 1024)) and (clv_ub[0] <= k):
-                        with T.SimdVF():
-                            full = T.simd.pset(32)
-                            ninf = T.simd.vdup(-T.infinity("float32"), "float32", full)
-                            m1 = T.simd.vdup(T.int32(-1), "int32")
-                            cntv = T.simd.vdupv(T.simd.vld(clv_ub[0], dist="NORM_B32"), pos="POS_LOWEST")
-                            for c in T.serial(kpad // 64):
-                                lane = T.simd.vci(c * 64, "int32")
-                                keep = T.simd.vcmp(lane, cntv, op="lt")
-                                T.simd.vsts(oi_ub[c * 64], T.simd.vsel(lane, m1, keep), full, dist="NORM_B32")
-                                T.simd.vsts(
-                                    ov_ub[c * 64], T.simd.vsel(T.simd.vld(a_ub[c * 64], dist="NORM"), ninf, keep), full, dist="NORM_B32"
-                                )
-                            T.simd.mem_bar("VST_VLD")
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        T.copy(ov_ub[0:k], out_val[row, 0:k])
-                        T.copy(oi_ub[0:k], out_idx[row, 0:k])
-                    if ((n > 32768) if scan else (n > 1024)) or (clv_ub[0] > k):
-                        # ---------------- pass 1: max ----------------
-                        if n <= 32768:
-                            with T.SimdVF():
-                                macc = T.simd.alloc_var("float32")
-                                macc = T.simd.vdup(T.float32(-1.0), "float32")
-                                for ci in T.serial(cnt_ub[0]):
-                                    for c in T.serial(T.min(ch // 64, nvec_ub[0] - ci * (ch // 64)) if scan else ch // 64):
-                                        x = T.simd.vld(a_ub[ci * ch + c * 64], dist="NORM")
-                                        macc = T.simd.vmax(macc, T.simd.vcmax(x))
-                                T.simd.vsts(m_ub[0], macc, dist="ONEPT_B32", extent=1)
-                            T.ascend_pipe_barrier("PIPE_ALL")
-                        else:
-                            m_ub[0] = T.float32(-1.0)
-                            for ci in T.serial(cnt_ub[0]):
-                                T.copy(logits[row, ci * ch : ci * ch + ch], a_ub)
-                                T.ascend_pipe_barrier("PIPE_ALL")
-                                with T.SimdVF():
-                                    macc = T.simd.alloc_var("float32")
-                                    macc = T.simd.vld(m_ub[0], dist="NORM")
-                                    for c in T.serial(ch // 64):
-                                        x = T.simd.vld(a_ub[c * 64], dist="NORM")
-                                        macc = T.simd.vmax(macc, T.simd.vcmax(x))
-                                    T.simd.vsts(m_ub[0], macc, dist="ONEPT_B32", extent=1)
-                                T.ascend_pipe_barrier("PIPE_ALL")
-                        if n <= 32768:
-                            with T.SimdVF():
-                                mv = T.simd.vdupv(T.simd.vld(m_ub[0], dist="NORM"), pos="POS_LOWEST")
-                                inv = T.simd.vdiv(T.simd.vdup(T.float32(127.0), "float32"), mv)
-                                T.simd.vsts(s_ub[0], inv, dist="ONEPT_B32", extent=1)
-                                m16 = T.simd.pset(16)
-                                m8m4 = T.simd.pset(8, "PAT_M4")
-                                cum = T.simd.alloc_var("uint16")
-                                cum = T.simd.vdup(T.uint16(0), "uint16")
-                                for ci in T.serial(cnt_ub[0]):
-                                    for c in T.serial(T.min(ch // 64, nvec_ub[0] - ci * (ch // 64)) if scan else ch // 64):
-                                        x = T.simd.vld(a_ub[ci * ch + c * 64], dist="NORM")
-                                        y = T.simd.vmins(T.simd.vmul(x, inv), T.float32(127.0))
-                                        s16 = T.simd.vcvt(y, "int16", round="ROUND_Z")
-                                        b8 = T.simd.vcvt(s16, "uint8")
-                                        T.simd.chistv2(cum, b8, m8m4, bin=0)
-                                T.simd.vsts(cum_ub[0], cum, m16, dist="NORM_B16")
-                            T.ascend_pipe_barrier("PIPE_ALL")
-                        else:
-                            with T.SimdVF():
-                                mv = T.simd.vdupv(T.simd.vld(m_ub[0], dist="NORM"), pos="POS_LOWEST")
-                                inv = T.simd.vdiv(T.simd.vdup(T.float32(127.0), "float32"), mv)
-                                T.simd.vsts(s_ub[0], inv, dist="ONEPT_B32", extent=1)
-                                m16 = T.simd.pset(16)
-                                z = T.simd.vdup(T.uint16(0), "uint16")
-                                T.simd.vsts(cum_ub[0], z, m16, dist="NORM_B16")
-                            for ci in T.serial(cnt_ub[0]):
-                                T.copy(logits[row, ci * ch : ci * ch + ch], a_ub)
-                                T.ascend_pipe_barrier("PIPE_ALL")
-                                with T.SimdVF():
-                                    m16 = T.simd.pset(16)
-                                    m8m4 = T.simd.pset(8, "PAT_M4")
-                                    cum = T.simd.alloc_var("uint16")
-                                    cum = T.simd.vld(cum_ub[0], dist="NORM_B16")
-                                    for c in T.serial(ch // 64):
-                                        x = T.simd.vld(a_ub[c * 64], dist="NORM")
-                                        y = T.simd.vmins(T.simd.vmuls(x, s_ub[0]), T.float32(127.0))
-                                        s16 = T.simd.vcvt(y, "int16", round="ROUND_Z")
-                                        b8 = T.simd.vcvt(s16, "uint8")
-                                        T.simd.chistv2(cum, b8, m8m4, bin=0)
-                                    T.simd.vsts(cum_ub[0], cum, m16, dist="NORM_B16")
-                                T.ascend_pipe_barrier("PIPE_ALL")
-                        # cum[127] == n; for n >= 65536 the uint16 accumulator wraps it to a
-                        # small value that would falsely look "<= nk". Pin it above nk.
-                        cum_ub[127] = T.uint16(65535)
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        # ---------------- level-1 bin search ----------------
-                        with T.SimdVF():
-                            m16 = T.simd.pset(16)
-                            cum = T.simd.vld(cum_ub[0], dist="NORM_B16")
-                            nk = T.uint16(nvec_ub[0] * 64 - k) if scan else T.uint16(n - k)
-                            mk = T.simd.vcmps(cum, nk, op="le")
-                            onei = T.simd.vsel(T.simd.vdup(T.int16(1), "int16"), T.simd.vdup(T.int16(0), "int16"), mk)
-                            bv = T.simd.vcvt(T.simd.vdupv(T.simd.vcadd(onei), pos="POS_LOWEST"), "float32")
-                            sv = T.simd.vdupv(T.simd.vld(s_ub[0], dist="NORM"), pos="POS_LOWEST")
-                            lov = T.simd.vdiv(bv, sv)
-                            hiv = T.simd.vdiv(T.simd.vadds(bv, 1.0), sv)
-                            span = T.simd.vsub(hiv, lov)
-                            iv = T.simd.vdiv(T.simd.vdup(T.float32(127.0), "float32"), span)
-                            T.simd.vsts(lo_ub[0], lov, dist="ONEPT_B32", extent=1)
-                            T.simd.vsts(hi_ub[0], hiv, dist="ONEPT_B32", extent=1)
-                            T.simd.vsts(inv_ub[0], iv, dist="ONEPT_B32", extent=1)
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        # ---------------- pass 3: compact candidates >= lo ----------------
-                        with T.SimdVF():
-                            zr = T.simd.vdup(T.int32(0), "int32")
-                            T.simd.vsts(run_ub[0], zr, dist="NORM_B32")
-                            zf = T.simd.vdup(T.float32(0.0), "float32")
-                            for zc in T.serial(cap // 64):
-                                T.simd.vsts(cv_ub[zc * 64], zf, dist="NORM_B32")
-                        for ci in T.serial(cnt_ub[0]):
-                            if n > 32768:
-                                T.copy(logits[row, ci * ch : ci * ch + ch], a_ub)
-                                T.ascend_pipe_barrier("PIPE_ALL")
-                            with T.SimdVF():
-                                runv = T.simd.alloc_var("int32")
-                                runv = T.simd.vld(run_ub[0], dist="NORM_B32")
-                                lovb = T.simd.vdupv(T.simd.vld(lo_ub[0], dist="NORM"), pos="POS_LOWEST")
-                                for c in T.serial(T.min(ch // 64, nvec_ub[0] - ci * (ch // 64))) if scan else range(ch // 64):
-                                    x = T.simd.vld(a_ub[(ci * ch if n <= 32768 else 0) + c * 64], dist="NORM")
-                                    mk = T.simd.vcmp(x, lovb, op="ge")
-                                    pos = T.simd.vusqz(mk, "int32")
-                                    offi = T.simd.vadd(pos, runv)
-                                    off = tirx.reinterpret("uint32x64", offi)
-                                    T.simd.vscatter(x, cv_ub[0], off, mk)
-                                    idx = T.simd.vci(c * 64 + ci * ch, "int32")
-                                    idxf = T.simd.vcvt(idx, "float32")
-                                    T.simd.vscatter(idxf, cif_ub[0], off, mk)
-                                    one = T.simd.vsel(T.simd.vdup(T.int32(1), "int32"), T.simd.vdup(T.int32(0), "int32"), mk)
-                                    totb = T.simd.vdupv(T.simd.vcadd(one), pos="POS_LOWEST")
-                                    runv = T.simd.vadd(runv, totb)
-                                T.simd.vsts(run_ub[0], runv, dist="NORM_B32")
-                                T.simd.mem_bar("VST_VLD")
-                            T.ascend_pipe_barrier("PIPE_ALL")
-                        cnt_ub[0] = run_ub[0]
-                        # ---------------- refinement levels (cum in register) ----------------
-                        for lev in T.serial(nl):  # noqa: B007
-                            cp = ((cnt_ub[0] + 63) >> 6) << 6
-                            with T.SimdVF():
-                                m16 = T.simd.pset(16)
-                                m8m4 = T.simd.pset(8, "PAT_M4")
-                                cum = T.simd.alloc_var("uint16")
-                                cum = T.simd.vdup(T.uint16(0), "uint16")
-                                lovb = T.simd.vdupv(T.simd.vld(lo_ub[0], dist="NORM"), pos="POS_LOWEST")
-                                for c in T.serial(cp >> 6):
-                                    x = T.simd.vld(cv_ub[c * 64], dist="NORM")
-                                    y = T.simd.vmins(
-                                        T.simd.vmaxs(T.simd.vmuls(T.simd.vsub(x, lovb), inv_ub[0]), T.float32(0.0)), T.float32(127.0)
-                                    )
-                                    s16 = T.simd.vcvt(y, "int16", round="ROUND_Z")
-                                    b8 = T.simd.vcvt(s16, "uint8")
-                                    T.simd.chistv2(cum, b8, m8m4, bin=0)
-                                T.simd.vsts(cum_ub[0], cum, m16, dist="NORM_B16")
-                            T.ascend_pipe_barrier("PIPE_ALL")
-                            with T.SimdVF():
-                                m16 = T.simd.pset(16)
-                                cum = T.simd.vld(cum_ub[0], dist="NORM_B16")
-                                nk = T.uint16(cp - k)
-                                mk = T.simd.vcmps(cum, nk, op="le")
-                                onei = T.simd.vsel(T.simd.vdup(T.int16(1), "int16"), T.simd.vdup(T.int16(0), "int16"), mk)
-                                bv = T.simd.vcvt(T.simd.vdupv(T.simd.vcadd(onei), pos="POS_LOWEST"), "float32")
-                                lov = T.simd.vdupv(T.simd.vld(lo_ub[0], dist="NORM"), pos="POS_LOWEST")
-                                iv = T.simd.vdupv(T.simd.vld(inv_ub[0], dist="NORM"), pos="POS_LOWEST")
-                                step = T.simd.vdiv(T.simd.vdup(T.float32(1.0), "float32"), iv)
-                                lon = T.simd.vadd(lov, T.simd.vmul(bv, step))
-                                hin = T.simd.vadd(lon, step)
-                                ivn = T.simd.vdiv(T.simd.vdup(T.float32(127.0), "float32"), step)
-                                T.simd.vsts(lo_ub[0], lon, dist="ONEPT_B32", extent=1)
-                                T.simd.vsts(hi_ub[0], hin, dist="ONEPT_B32", extent=1)
-                                T.simd.vsts(inv_ub[0], ivn, dist="ONEPT_B32", extent=1)
-                            T.ascend_pipe_barrier("PIPE_ALL")
-                        # ---------------- output compaction (counters in register) ----------------
-                        cp = ((cnt_ub[0] + 63) >> 6) << 6
-                        # pass A: count n_gt = #{x > lo}
-                        with T.SimdVF():
-                            ng = T.simd.alloc_var("int32")
-                            ng = T.simd.vdup(T.int32(0), "int32")
-                            lovb = T.simd.vdupv(T.simd.vld(lo_ub[0], dist="NORM"), pos="POS_LOWEST")
-                            for c in T.serial(cp >> 6):
-                                x = T.simd.vld(cv_ub[c * 64], dist="NORM")
-                                gt = T.simd.vcmp(x, lovb, op="gt")
-                                one = T.simd.vsel(T.simd.vdup(T.int32(1), "int32"), T.simd.vdup(T.int32(0), "int32"), gt)
-                                ng = T.simd.vadd(ng, T.simd.vdupv(T.simd.vcadd(one), pos="POS_LOWEST"))
-                            T.simd.vsts(ngt_ub[0], ng, dist="NORM_B32")
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        # pass B: keep all x>lo, then the first `need` of x==lo (by index)
-                        with T.SimdVF():
-                            runv = T.simd.alloc_var("int32")
-                            eqrv = T.simd.alloc_var("int32")
-                            runv = T.simd.vdup(T.int32(0), "int32")
-                            eqrv = T.simd.vdup(T.int32(0), "int32")
-                            ngtv = T.simd.vdupv(T.simd.vld(ngt_ub[0], dist="NORM_B32"), pos="POS_LOWEST")
-                            needv = T.simd.vsub(T.simd.vdup(T.int32(k), "int32"), ngtv)
-                            lovb = T.simd.vdupv(T.simd.vld(lo_ub[0], dist="NORM"), pos="POS_LOWEST")
-                            one_i = T.simd.vdup(T.int32(1), "int32")
-                            zero_i = T.simd.vdup(T.int32(0), "int32")
-                            for c in T.serial(cp >> 6):
-                                x = T.simd.vld(cv_ub[c * 64], dist="NORM")
-                                gt = T.simd.vcmp(x, lovb, op="gt")
-                                eq = T.simd.vcmp(x, lovb, op="eq")
-                                eqp = T.simd.vusqz(eq, "int32")
-                                eqtot = T.simd.vadd(eqrv, eqp)
-                                ok_eq = T.simd.vcmp(eqtot, needv, op="lt")
-                                gti = T.simd.vsel(one_i, zero_i, gt)
-                                oki = T.simd.vsel(one_i, zero_i, ok_eq)
-                                tkeep = T.simd.vsel(oki, gti, eq)
-                                keep = T.simd.vcmps(tkeep, T.int32(0), op="ne")
-                                eqk = T.simd.vsel(oki, zero_i, eq)
-                                pos2 = T.simd.vusqz(keep, "int32")
-                                offi2 = T.simd.vadd(pos2, runv)
-                                off = tirx.reinterpret("uint32x64", offi2)
-                                T.simd.vscatter(x, ov_ub[0], off, keep)
-                                idxf = T.simd.vld(cif_ub[c * 64], dist="NORM")
-                                T.simd.vscatter(idxf, oif_ub[0], off, keep)
-                                onek = T.simd.vsel(one_i, zero_i, keep)
-                                runv = T.simd.vadd(runv, T.simd.vdupv(T.simd.vcadd(onek), pos="POS_LOWEST"))
-                                tote = T.simd.vcadd(eqk)
-                                eqrv = T.simd.vadd(eqrv, T.simd.vdupv(tote, pos="POS_LOWEST"))
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        # convert float indices to int32
-                        with T.SimdVF():
-                            for c in T.serial(kpad // 64):
-                                f = T.simd.vld(oif_ub[c * 64], dist="NORM")
-                                i = T.simd.vcvt(f, "int32")
-                                T.simd.vsts(oi_ub[c * 64], i, dist="NORM_B32")
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        # slots past the row's visible length -> idx -1 / val -inf.
-                        # kept entries are written in ascending index order, so every
-                        # finite position precedes every masked (-inf) one.
-                        run_ub[0] = cl[row]
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        with T.SimdVF():
-                            full = T.simd.pset(32)
-                            ninf = T.simd.vdup(-T.infinity("float32"), "float32", full)
-                            m1 = T.simd.vdup(T.int32(-1), "int32")
-                            cntv = T.simd.vdupv(T.simd.vld(run_ub[0], dist="NORM_B32"), pos="POS_LOWEST")
-                            for c in T.serial(kpad // 64):
-                                lane = T.simd.vci(c * 64, "int32")
-                                keep = T.simd.vcmp(lane, cntv, op="lt")
-                                f = T.simd.vsel(T.simd.vld(ov_ub[c * 64], dist="NORM"), ninf, keep)
-                                T.simd.vsts(ov_ub[c * 64], f, full, dist="NORM_B32")
-                                i = T.simd.vsel(T.simd.vld(oi_ub[c * 64], dist="NORM_B32"), m1, keep)
-                                T.simd.vsts(oi_ub[c * 64], i, full, dist="NORM_B32")
-                            T.simd.mem_bar("VST_VLD")
-                        T.ascend_pipe_barrier("PIPE_ALL")
-                        T.copy(ov_ub[0:k], out_val[row, 0:k])
-                        T.copy(oi_ub[0:k], out_idx[row, 0:k])
 
     return main
 
@@ -1209,20 +873,13 @@ def _prefill_all_keys_kernel(
     blk_n: int = BLK_N,
     num_blocks: int = NUM_BLOCKS,
     qg: int = QG,
-    cap: int = CAP,
-    nl: int = NL,
     gpt: int = GPT,
     rows_per_batch: int = 2048,
 ):
     nchunk = blk_n // VL
-    ch = _chunk(n)
-    nch = n // ch  # noqa: F841
     rows_per_tile = qg * gpt
     nrt = m // rows_per_tile
     rq = qg // 2  # rows per AIV per 2-row round  # noqa: F841
-
-    scan = True  # noqa: F841
-    kpad = k  # noqa: F841
 
     @T.prim_func
     def main(
@@ -1310,11 +967,19 @@ def _prefill_all_keys_kernel(
 
 
 @T.macro
-def _pack_u32_keys(logits_ub, khi_ub, klo_ub, khi_bytes, klo_bytes, clv, n):
+def _pack_u32_keys(logits_ub, khi_ub, klo_ub, khi_bytes, klo_bytes, clv, n, base=0, col_base=0):
     """fp32 row -> uint32 order keys -> two compact u16 planes (PK_B32).
 
     `clv` is the runtime visible-length scalar expression, consumed directly
-    as a vcmps operand (scan-kernel L1491 idiom); no UB round trip.
+    as a vcmps operand (scan-kernel L1491 idiom); no UB round trip.  `base`
+    is the destination column offset inside the planes, so a wide row can be
+    packed from repeated smaller UB staging buffers (keys > 32768).
+
+    `col_base` is the column offset of the staging buffer inside the *row*.
+    The visibility predicate must compare the global column against `clv`,
+    not the chunk-local lane: a chunk that starts at or beyond `clv` has to
+    pack key 0 for every lane, otherwise out-of-range columns take part in
+    the radix select (and a chunk straddling `clv` keeps its tail lanes).
     """
     with T.SimdVF():
         m16 = T.simd.pset(16)
@@ -1323,7 +988,7 @@ def _pack_u32_keys(logits_ub, khi_ub, klo_ub, khi_bytes, klo_bytes, clv, n):
         neg_xor = T.simd.vdup(T.int32(-1), "int32", m32)
         zero32 = T.simd.vdup(T.int32(0), "int32", m32)
         for chunk in T.serial(n // 64):
-            lane = T.simd.vci(chunk * 64, "int32")
+            lane = T.simd.vci(col_base + chunk * 64, "int32")
             vis = T.simd.vcmps(lane, clv, m32, "lt")
             v = T.simd.vld(logits_ub[0, chunk * 64], "NORM")
             bits = T.reinterpret(v, "int32x64")
@@ -1331,14 +996,14 @@ def _pack_u32_keys(logits_ub, khi_ub, klo_ub, khi_bytes, klo_bytes, clv, n):
             k = T.simd.vxor(bits, T.simd.vsel(neg_xor, pos_xor, neg), m32)
             k = T.simd.vsel(k, zero32, vis)
             khi_words = T.reinterpret(T.simd.vshrs(k, 16, m32), "uint16x128")
-            T.simd.vsts(khi_ub[0, chunk * 64], khi_words, m16, "PK_B32")
+            T.simd.vsts(khi_ub[0, base + chunk * 64], khi_words, m16, "PK_B32")
             klo_words = T.reinterpret(k, "uint16x128")
-            T.simd.vsts(klo_ub[0, chunk * 64], klo_words, m16, "PK_B32")
+            T.simd.vsts(klo_ub[0, base + chunk * 64], klo_words, m16, "PK_B32")
         T.simd.mem_bar("VST_VLD")
 
 
 @T.macro
-def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub):
+def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub, base=0):
     # One SimdVF region: radix + scatter + VST_VLD barrier + reload/decode.
     # The scatter -> reload edge must be ordered by an *in-region* explicit
     # instruction: the compiler's sync pass models MTE/S/MTE3 pipes and
@@ -1350,12 +1015,24 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, 
     # reloads. Output planes are written in place (no UB->UB staging copies:
     # the compiler can emit the V->MTE3 event *before* the staging loops,
     # which let the GM copies read unstaged planes).
+    #
+    # `base` is the row offset of the caller's plane slice, so the planes can
+    # live either in UB as (1, n) buffers (fused decode kernels, base=0) or in
+    # a shared GM plane laid out as (1, m*n) with base = row * n (the f32
+    # select kernel: n=65536 rows do not fit the AIV UB window).
     with T.SimdVF():
         m8 = T.simd.pset(8)
         m16 = T.simd.pset(16)
         m32 = T.simd.pset(32)
         mask = m16
-        length = T.simd.vdup(T.uint16(n), "uint16", mask)
+        # n can be 65536, which does not fit uint16.  Use 0 for that case and
+        # rely on the mod-65536 wraparound of the unsigned subtract: with
+        # left >= 1 throughout (the selected bin's cdf always covers the
+        # outstanding rank) 0 - left == 65536 - left == n - left, and
+        # 0 - count == 65536 - count == n - count for every count <= n.
+        # The 0-based rank (`n - left`) and a strict "gt" compare replace the
+        # 1-based rank and "ge" bit-for-bit for every n <= 65535.
+        length = T.simd.vdup(T.uint16(0) if n == 65536 else T.uint16(n), "uint16", mask)
         left = T.simd.alloc_var("uint16")
         pfx_hi = T.simd.alloc_var("uint16")
         pfx_lo = T.simd.alloc_var("uint16")
@@ -1376,7 +1053,7 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, 
             hi_raw = T.reinterpret(T.simd.vshrs(pfx_hi, 8, mask), "uint8x256")
             hi_byte = T.simd.vdupv(hi_raw, m8)
             for chunk in T.serial(n // 256):
-                low, high = T.simd.vld2(khi_bytes[0, chunk * 512], "DINTLV_B8")
+                low, high = T.simd.vld2(khi_bytes[0, base + chunk * 512], "DINTLV_B8")
                 if digit == 0:
                     T.simd.chistv2(first, high, m8, bin=0)
                     T.simd.chistv2(second, high, m8, bin=1)
@@ -1385,9 +1062,9 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, 
                     data = T.simd.vsel(low, zero8, matched)
                     T.simd.chistv2(first, data, m8, bin=0)
                     T.simd.chistv2(second, data, m8, bin=1)
-            rank = T.simd.vadds(T.simd.vsub(length, left, mask), T.uint16(1), mask)
-            k_lo = T.simd.vcmp(first, rank, mask, "ge")
-            k_hi = T.simd.vcmp(second, rank, mask, "ge")
+            rank = T.simd.vsub(length, left, mask)
+            k_lo = T.simd.vcmp(first, rank, mask, "gt")
+            k_hi = T.simd.vcmp(second, rank, mask, "gt")
             bins = T.simd.vsel(lo_bins, T.simd.vsel(hi_bins, missing, k_hi), k_lo)
             cdf = T.simd.vsel(first, T.simd.vsel(second, missing, k_hi), k_lo)
             bucket = T.simd.vdupv(T.simd.vcmin(bins, mask), mask)
@@ -1407,8 +1084,8 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, 
             # digit 0 does not consume it, digit 1 sees the b1 found by digit 0
             b1_vec = T.simd.vdupv(T.reinterpret(T.simd.vshrs(pfx_lo, 8, mask), "uint8x256"), m8)
             for chunk in T.serial(n // 256):
-                hlo, hhi = T.simd.vld2(khi_bytes[0, chunk * 512], "DINTLV_B8")
-                llo, lhi = T.simd.vld2(klo_bytes[0, chunk * 512], "DINTLV_B8")
+                hlo, hhi = T.simd.vld2(khi_bytes[0, base + chunk * 512], "DINTLV_B8")
+                llo, lhi = T.simd.vld2(klo_bytes[0, base + chunk * 512], "DINTLV_B8")
                 gate2 = T.simd.pand(T.simd.vcmp(hhi, b3_vec, m8, "eq"), T.simd.vcmp(hlo, b2_vec, m8, "eq"), m8)
                 if digit == 0:
                     data = T.simd.vsel(lhi, zero8, gate2)
@@ -1419,9 +1096,9 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, 
                     data = T.simd.vsel(llo, zero8, gate3)
                     T.simd.chistv2(first, data, m8, bin=0)
                     T.simd.chistv2(second, data, m8, bin=1)
-            rank = T.simd.vadds(T.simd.vsub(length, left, mask), T.uint16(1), mask)
-            k_lo = T.simd.vcmp(first, rank, mask, "ge")
-            k_hi = T.simd.vcmp(second, rank, mask, "ge")
+            rank = T.simd.vsub(length, left, mask)
+            k_lo = T.simd.vcmp(first, rank, mask, "gt")
+            k_hi = T.simd.vcmp(second, rank, mask, "gt")
             bins = T.simd.vsel(lo_bins, T.simd.vsel(hi_bins, missing, k_hi), k_lo)
             cdf = T.simd.vsel(first, T.simd.vsel(second, missing, k_hi), k_lo)
             bucket = T.simd.vdupv(T.simd.vcmin(bins, mask), mask)
@@ -1435,8 +1112,8 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, 
         gpos = T.simd.vdup(T.uint16(0), "uint16", mask)
         epos = T.simd.vsub(T.simd.vdup(T.uint16(top), "uint16", mask), left, mask)
         for chunk in T.serial(T.min(n // 128, T.ceildiv(clv_ub[0], 128))):
-            khi_v = T.simd.vld(khi_ub[0, chunk * 128], "NORM")
-            klo_v = T.simd.vld(klo_ub[0, chunk * 128], "NORM")
+            khi_v = T.simd.vld(khi_ub[0, base + chunk * 128], "NORM")
+            klo_v = T.simd.vld(klo_ub[0, base + chunk * 128], "NORM")
             ids = T.reinterpret(T.simd.vci(chunk * 128, "int16"), "uint16x128")
             gt_hi = T.simd.vcmp(khi_v, pfx_hi, mask, "gt")
             eq_hi = T.simd.vcmp(khi_v, pfx_hi, mask, "eq")
@@ -1491,6 +1168,386 @@ def _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, clv, n, top, 
 
 
 @T.macro
+def _vf_common(top, n):
+    """Rebuild the shared radix constants inside the *caller's* SimdVF block.
+
+    A macro body is emitted at the call site, so every block that needs these
+    SIMD vars calls this macro instead of referencing the init block's copies
+    (local.var SIMD vars cannot escape the VF region they were created in).
+    The handful of extra vdups per block are one-cycle instructions and get
+    CSE'd/folded by the compiler; the semantic values are identical everywhere.
+    Returns (m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8).
+    """
+    m8 = T.simd.pset(8)
+    m16 = T.simd.pset(16)
+    m32 = T.simd.pset(32)
+    mask = m16
+    # n can be 65536, which does not fit uint16.  Use 0 for that case and
+    # rely on the mod-65536 wraparound of the unsigned subtract: with
+    # left >= 1 throughout (the selected bin's cdf always covers the
+    # outstanding rank) 0 - left == 65536 - left == n - left, and
+    # 0 - count == 65536 - count == n - count for every count <= n.
+    length = T.simd.vdup(T.uint16(0) if n == 65536 else T.uint16(n), "uint16", mask)
+    missing = T.simd.vdup(T.uint16(65535), "uint16", mask)
+    lo_bins = T.reinterpret(T.simd.vci(0, "int16"), "uint16x128")
+    hi_bins = T.reinterpret(T.simd.vci(128, "int16"), "uint16x128")
+    zero8 = T.simd.vdup(T.uint8(0), "uint8", m8)
+    return m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8
+
+
+def _vf_bin_select(hist_ub, nsplit, left, mask, length, missing, lo_bins, hi_bins):
+    """Pick the radix bin holding the outstanding rank; return (bucket, above).
+
+    The tallies are cumulative "items <= bin" counts stored in uint16, so the
+    classic "count > n - left" test breaks at n == 65536: a bin with nothing
+    above it has count == n, which wraps to 0, and the answer bin is silently
+    rejected.  Compare the count ABOVE each bin with `left` instead.  For
+    n == 65536 the tallies are additionally split into two half-population
+    histograms (a1, a2, <= 32768 items each) that are tested in two steps --
+    "a1 < left and a2 < left - a1" -- which is exactly "a1 + a2 < left" and
+    cannot wrap in either the sum or the difference.
+
+    The cross-lane reduction has to run over the *cumulative* tallies, not
+    over the derived "count above" plane: the qualifying bins form a suffix,
+    and "count above" decreases with the bin index, so a min-reduction would
+    always return the value at the largest qualifying bin (bin 255, i.e. 0)
+    and `left` would never advance.  The cumulative counts increase with the
+    bin index, so vcmin picks the answer bin's tally; the count above it is
+    then length - count, which stays exact even when count == n because
+    `length` is 0 for n == 65536 (so 0 - n wraps to 0, the correct answer).
+    """
+    first = T.simd.vld(hist_ub[0, 0], "NORM")
+    second = T.simd.vld(hist_ub[0, 128], "NORM")
+    if nsplit == 2:
+        first2 = T.simd.vld(hist_ub[0, 256], "NORM")
+        second2 = T.simd.vld(hist_ub[0, 384], "NORM")
+        hlen = T.simd.vdup(T.uint16(32768), "uint16", mask)
+        a1_lo = T.simd.vsub(hlen, first, mask)
+        a1_hi = T.simd.vsub(hlen, second, mask)
+        a2_lo = T.simd.vsub(hlen, first2, mask)
+        a2_hi = T.simd.vsub(hlen, second2, mask)
+        k_lo = T.simd.pand(
+            T.simd.vcmp(a1_lo, left, mask, "lt"),
+            T.simd.vcmp(a2_lo, T.simd.vsub(left, a1_lo, mask), mask, "lt"),
+            mask,
+        )
+        k_hi = T.simd.pand(
+            T.simd.vcmp(a1_hi, left, mask, "lt"),
+            T.simd.vcmp(a2_hi, T.simd.vsub(left, a1_hi, mask), mask, "lt"),
+            mask,
+        )
+        cnt = T.simd.vadd(
+            T.simd.vcmin(T.simd.vsel(first, T.simd.vsel(second, missing, k_hi), k_lo), mask),
+            T.simd.vcmin(T.simd.vsel(first2, T.simd.vsel(second2, missing, k_hi), k_lo), mask),
+            mask,
+        )
+        amin = T.simd.vsub(length, T.simd.vdupv(cnt, mask), mask)
+    else:
+        above_lo = T.simd.vsub(length, first, mask)
+        above_hi = T.simd.vsub(length, second, mask)
+        k_lo = T.simd.vcmp(above_lo, left, mask, "lt")
+        k_hi = T.simd.vcmp(above_hi, left, mask, "lt")
+        cnt = T.simd.vcmin(T.simd.vsel(first, T.simd.vsel(second, missing, k_hi), k_lo), mask)
+        amin = T.simd.vsub(length, T.simd.vdupv(cnt, mask), mask)
+    bins = T.simd.vsel(lo_bins, T.simd.vsel(hi_bins, missing, k_hi), k_lo)
+    bucket = T.simd.vdupv(T.simd.vcmin(bins, mask), mask)
+    return bucket, amin
+
+
+@T.macro
+def _select_topk_u32_gm(
+    khi_gm,
+    klo_gm,
+    row_base,
+    clv_ub,
+    clv,
+    n,
+    top,
+    ch,
+    ids16_ub,
+    khi16_ub,
+    klo16_ub,
+    oi_ub,
+    ov_ub,
+    khi_chunk,
+    khi_cb,
+    klo_chunk,
+    klo_cb,
+    state_ub,
+    hist_ub,
+    gpos_ub,
+):
+    """_select_topk_u32 over GM-resident planes (identical SIMD algorithm).
+
+    tilelang's vf_checker rejects *any* global access inside a SIMD_VF block
+    (loads, stores, and T.copy alike), so the GM planes are consumed through
+    a chunk-sized UB mirror: every scan chunk is T.copy'ed outside the block
+    (MTE2, PIPE_ALL barrier), and the following block reads the mirror.
+    State that must survive the copy/block alternation -- the radix prefix
+    pair, the two histogram accumulators, the scatter cursors -- is parked
+    in small UB buffers (state_ub / hist_ub / gpos_ub), because local.var
+    SIMD vars cannot escape a VF block.  UB footprint is ch * 4 B plus about
+    2.5 KB of state, independent of n.  row_base is the caller's row offset
+    (row * n) into the flat (1, m*n) planes; every other semantic (the
+    n == 65536 wraparound, 0-based rank, strict "gt", ascending-index
+    output, (-1, -inf) tail) matches the UB variant exactly.
+    """
+    with T.SimdVF():
+        # pass 0: constants + radix state parked in state_ub
+        m8 = T.simd.pset(8)
+        m16 = T.simd.pset(16)
+        m32 = T.simd.pset(32)
+        mask = m16
+        length = T.simd.vdup(T.uint16(0) if n == 65536 else T.uint16(n), "uint16", mask)
+        missing = T.simd.vdup(T.uint16(65535), "uint16", mask)
+        lo_bins = T.reinterpret(T.simd.vci(0, "int16"), "uint16x128")
+        hi_bins = T.reinterpret(T.simd.vci(128, "int16"), "uint16x128")
+        zero8 = T.simd.vdup(T.uint8(0), "uint8", m8)
+        left = T.simd.vdup(T.uint16(top), "uint16", mask)
+        pfx_hi = T.simd.vdup(T.uint16(0), "uint16", mask)
+        pfx_lo = T.simd.vdup(T.uint16(0), "uint16", mask)
+        T.simd.vsts(state_ub[0, 0], left, mask, "NORM_B16")
+        T.simd.vsts(state_ub[0, 128], pfx_hi, mask, "NORM_B16")
+        T.simd.vsts(state_ub[0, 256], pfx_lo, mask, "NORM_B16")
+
+    # Cumulative tallies are uint16.  At n == 65536 a bin with no key above it
+    # tallies exactly 65536 and wraps to 0 -- true for every digit whose bin
+    # holds the maximum byte of the population, which is the normal case for the
+    # gated digits (few items) and for clustered data.  Two changes make the
+    # select exact over the whole domain: the test becomes "count ABOVE the bin
+    # < left" (never wraps) and, at n == 65536, the population is tallied in two
+    # half histograms of <= 32768 columns so each half is exact and the halves
+    # are compared in two steps that cannot overflow either.
+    nsplit = 2 if n == 65536 else 1
+    nblk = (n // ch) // nsplit
+    assert nblk * nsplit * ch == n, "half split must tile the row exactly"
+
+    # ---- pass 1: hi16 plane (bytes b3/b2), chunked mirror ----
+    for digit in T.Unroll(2, explicit=True):
+        with T.SimdVF():  # zero the histogram accumulators
+            m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+            z16 = T.simd.vdup(T.uint16(0), "uint16", mask)
+            T.simd.vsts(hist_ub[0, 0], z16, mask, "NORM_B16")
+            T.simd.vsts(hist_ub[0, 128], z16, mask, "NORM_B16")
+            if nsplit == 2:
+                T.simd.vsts(hist_ub[0, 256], z16, mask, "NORM_B16")
+                T.simd.vsts(hist_ub[0, 384], z16, mask, "NORM_B16")
+        for half in T.Unroll(nsplit, explicit=True):
+            hoff = half * 256
+            for cblk in T.serial(nblk):
+                cbase = (half * nblk + cblk) * ch
+                cols = T.min(ch, n - cbase)
+                T.copy(khi_gm[0, row_base + cbase : row_base + cbase + cols], khi_chunk)
+                T.ascend_pipe_barrier("PIPE_ALL")
+                with T.SimdVF():
+                    m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+                    first = T.simd.alloc_var("uint16")
+                    second = T.simd.alloc_var("uint16")
+                    first = T.simd.vld(hist_ub[0, hoff], "NORM")
+                    second = T.simd.vld(hist_ub[0, hoff + 128], "NORM")
+                    if digit == 0:
+                        for chunk in T.serial(cols // 256):
+                            low, high = T.simd.vld2(khi_cb[0, chunk * 512], "DINTLV_B8")
+                            T.simd.chistv2(first, high, m8, bin=0)
+                            T.simd.chistv2(second, high, m8, bin=1)
+                    else:
+                        pfx_cur = T.simd.vld(state_ub[0, 128], "NORM")
+                        hi_byte = T.simd.vdupv(T.reinterpret(T.simd.vshrs(pfx_cur, 8, mask), "uint8x256"), m8)
+                        for chunk in T.serial(cols // 256):
+                            low, high = T.simd.vld2(khi_cb[0, chunk * 512], "DINTLV_B8")
+                            matched = T.simd.vcmp(high, hi_byte, m8, "eq")
+                            data = T.simd.vsel(low, zero8, matched)
+                            T.simd.chistv2(first, data, m8, bin=0)
+                            T.simd.chistv2(second, data, m8, bin=1)
+                    T.simd.vsts(hist_ub[0, hoff], first, mask, "NORM_B16")
+                    T.simd.vsts(hist_ub[0, hoff + 128], second, mask, "NORM_B16")
+        with T.SimdVF():  # bin select on the completed histogram
+            m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+            left = T.simd.vld(state_ub[0, 0], "NORM")
+            pfx_hi = T.simd.vld(state_ub[0, 128], "NORM")
+            bucket, above = _vf_bin_select(hist_ub, nsplit, left, mask, length, missing, lo_bins, hi_bins)
+            pfx_hi = T.simd.vor(pfx_hi, T.simd.vshls(bucket, (1 - digit) * 8, mask), mask)
+            left = T.simd.vsub(left, above, mask)
+            T.simd.vsts(state_ub[0, 0], left, mask, "NORM_B16")
+            T.simd.vsts(state_ub[0, 128], pfx_hi, mask, "NORM_B16")
+
+    # ---- pass 2: lo16 planes gated on exact hi16 match (bytes b1/b0) ----
+    for digit in T.Unroll(2, explicit=True):
+        with T.SimdVF():  # zero the histogram accumulators
+            m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+            z16 = T.simd.vdup(T.uint16(0), "uint16", mask)
+            T.simd.vsts(hist_ub[0, 0], z16, mask, "NORM_B16")
+            T.simd.vsts(hist_ub[0, 128], z16, mask, "NORM_B16")
+            if nsplit == 2:
+                T.simd.vsts(hist_ub[0, 256], z16, mask, "NORM_B16")
+                T.simd.vsts(hist_ub[0, 384], z16, mask, "NORM_B16")
+        for half in T.Unroll(nsplit, explicit=True):
+            hoff = half * 256
+            for cblk in T.serial(nblk):
+                cbase = (half * nblk + cblk) * ch
+                cols = T.min(ch, n - cbase)
+                T.copy(khi_gm[0, row_base + cbase : row_base + cbase + cols], khi_chunk)
+                T.copy(klo_gm[0, row_base + cbase : row_base + cbase + cols], klo_chunk)
+                T.ascend_pipe_barrier("PIPE_ALL")
+                with T.SimdVF():
+                    m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+                    first = T.simd.alloc_var("uint16")
+                    second = T.simd.alloc_var("uint16")
+                    first = T.simd.vld(hist_ub[0, hoff], "NORM")
+                    second = T.simd.vld(hist_ub[0, hoff + 128], "NORM")
+                    hi_cur = T.simd.vld(state_ub[0, 128], "NORM")
+                    lo_cur = T.simd.vld(state_ub[0, 256], "NORM")
+                    b3_vec = T.simd.vdupv(T.reinterpret(T.simd.vshrs(hi_cur, 8, mask), "uint8x256"), m8)
+                    b2_vec = T.simd.vdupv(T.reinterpret(hi_cur, "uint8x256"), m8)
+                    if digit == 0:
+                        for chunk in T.serial(cols // 256):
+                            hlo, hhi = T.simd.vld2(khi_cb[0, chunk * 512], "DINTLV_B8")
+                            _llo, lhi = T.simd.vld2(klo_cb[0, chunk * 512], "DINTLV_B8")
+                            gate2 = T.simd.pand(
+                                T.simd.vcmp(hhi, b3_vec, m8, "eq"),
+                                T.simd.vcmp(hlo, b2_vec, m8, "eq"),
+                                m8,
+                            )
+                            data = T.simd.vsel(lhi, zero8, gate2)
+                            T.simd.chistv2(first, data, m8, bin=0)
+                            T.simd.chistv2(second, data, m8, bin=1)
+                    else:
+                        b1_vec = T.simd.vdupv(T.reinterpret(T.simd.vshrs(lo_cur, 8, mask), "uint8x256"), m8)
+                        for chunk in T.serial(cols // 256):
+                            hlo, hhi = T.simd.vld2(khi_cb[0, chunk * 512], "DINTLV_B8")
+                            llo, lhi = T.simd.vld2(klo_cb[0, chunk * 512], "DINTLV_B8")
+                            gate2 = T.simd.pand(
+                                T.simd.vcmp(hhi, b3_vec, m8, "eq"),
+                                T.simd.vcmp(hlo, b2_vec, m8, "eq"),
+                                m8,
+                            )
+                            gate3 = T.simd.pand(gate2, T.simd.vcmp(lhi, b1_vec, m8, "eq"), m8)
+                            data = T.simd.vsel(llo, zero8, gate3)
+                            T.simd.chistv2(first, data, m8, bin=0)
+                            T.simd.chistv2(second, data, m8, bin=1)
+                    T.simd.vsts(hist_ub[0, hoff], first, mask, "NORM_B16")
+                    T.simd.vsts(hist_ub[0, hoff + 128], second, mask, "NORM_B16")
+        with T.SimdVF():  # bin select on the completed histogram
+            m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+            left = T.simd.vld(state_ub[0, 0], "NORM")
+            pfx_lo = T.simd.vld(state_ub[0, 256], "NORM")
+            bucket, above = _vf_bin_select(hist_ub, nsplit, left, mask, length, missing, lo_bins, hi_bins)
+            pfx_lo = T.simd.vor(pfx_lo, T.simd.vshls(bucket, (1 - digit) * 8, mask), mask)
+            left = T.simd.vsub(left, above, mask)
+            T.simd.vsts(state_ub[0, 0], left, mask, "NORM_B16")
+            T.simd.vsts(state_ub[0, 256], pfx_lo, mask, "NORM_B16")
+
+    # ---- scatter: gt/eq on both planes, vusqz compaction (chunked mirror) ----
+    with T.SimdVF():  # scatter cursors, parked in gpos_ub
+        m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+        left = T.simd.vld(state_ub[0, 0], "NORM")
+        gpos = T.simd.vdup(T.uint16(0), "uint16", mask)
+        epos = T.simd.vsub(T.simd.vdup(T.uint16(top), "uint16", mask), left, mask)
+        T.simd.vsts(gpos_ub[0, 0], gpos, mask, "NORM_B16")
+        T.simd.vsts(gpos_ub[0, 128], epos, mask, "NORM_B16")
+        # Explicit vsts defs for the scatter-only planes: the buffer liveness
+        # pass does not credit vscatter as a write, so planes written purely
+        # by vscatter read as dead and their UB addresses get reused by the
+        # chunk mirrors - the tail then decodes khi-plane garbage as indices.
+        lane0 = T.reinterpret(T.simd.vci(0, "int16"), "uint16x128")
+        T.simd.vsts(ids16_ub[0], lane0, mask, "NORM_B16")
+        T.simd.vsts(khi16_ub[0], lane0, mask, "NORM_B16")
+        T.simd.vsts(klo16_ub[0], lane0, mask, "NORM_B16")
+    # MTE2 cannot plan a GM->UB copy with a runtime extent (PlanMTECopy needs
+    # provably equal element counts), so the scan covers the whole constexpr
+    # row and lanes at/above the visible count are masked out of gt/eq by a
+    # lane<limit predicate before any scatter or cursor update.
+    for cblk in T.serial(T.ceildiv(n, ch)):
+        cols = T.min(ch, n - cblk * ch)
+        T.copy(khi_gm[0, row_base + cblk * ch : row_base + cblk * ch + cols], khi_chunk)
+        T.copy(klo_gm[0, row_base + cblk * ch : row_base + cblk * ch + cols], klo_chunk)
+        T.ascend_pipe_barrier("PIPE_ALL")
+        with T.SimdVF():
+            m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+            # The scatter cursors must be mutable SIMD vars, not plain Python
+            # names bound by a vld: a `for chunk in T.serial(...)` body is traced
+            # once, so only a real var assignment becomes loop-carried - with a
+            # bare vld every chunk restarts from the pre-loop cursor and the
+            # last chunk wins (G/E collapse to one chunk's worth).
+            gpos = T.simd.alloc_var("uint16")
+            epos = T.simd.alloc_var("uint16")
+            gpos = T.simd.vld(gpos_ub[0, 0], "NORM")
+            epos = T.simd.vld(gpos_ub[0, 128], "NORM")
+            # inrange must be a 128-lane 16-bit compare: an int32 vci/vcmps pair
+            # yields a 64-lane bool which, consumed as the 128-lane mask, is true
+            # on every other lane only (G/E halve).  Compare the lane id against
+            # how many of this chunk's lanes are still visible instead; the
+            # limit saturates at 128 so the =65536 boundary stays exact.
+            lane16 = T.reinterpret(T.simd.vci(0, "int16"), "uint16x128")
+            pfx_hi_v = T.simd.vld(state_ub[0, 128], "NORM")
+            pfx_lo_v = T.simd.vld(state_ub[0, 256], "NORM")
+            for chunk in T.serial(cols // 128):
+                khi_v = T.simd.vld(khi_chunk[0, chunk * 128], "NORM")
+                klo_v = T.simd.vld(klo_chunk[0, chunk * 128], "NORM")
+                ids = T.reinterpret(T.simd.vci(cblk * ch + chunk * 128, "int16"), "uint16x128")
+                lim = T.Cast(
+                    "uint16",
+                    T.max(T.min(clv - (cblk * ch + chunk * 128), 128), 0),
+                )
+                gt_hi = T.simd.vcmp(khi_v, pfx_hi_v, mask, "gt")
+                eq_hi = T.simd.vcmp(khi_v, pfx_hi_v, mask, "eq")
+                gt_lo = T.simd.vcmp(klo_v, pfx_lo_v, mask, "gt")
+                eq_lo = T.simd.vcmp(klo_v, pfx_lo_v, mask, "eq")
+                inrange = T.simd.vcmps(lane16, lim, mask, "lt")
+                gt = T.simd.pand(T.simd.por(gt_hi, T.simd.pand(eq_hi, gt_lo, mask), mask), inrange, mask)
+                eq = T.simd.pand(T.simd.pand(eq_hi, eq_lo, mask), inrange, mask)
+                gr = T.reinterpret(T.simd.vusqz(gt, "int16"), "uint16x128")
+                er = T.reinterpret(T.simd.vusqz(eq, "int16"), "uint16x128")
+                gs = T.simd.vadd(gpos, gr, mask)
+                es = T.simd.vadd(epos, er, mask)
+                keep = T.simd.pand(eq, T.simd.vcmps(es, T.Cast("uint16", top), mask, "lt"), mask)
+                T.simd.vscatter(ids, ids16_ub[0], gs, gt)
+                T.simd.vscatter(ids, ids16_ub[0], es, keep)
+                T.simd.vscatter(khi_v, khi16_ub[0], gs, gt)
+                T.simd.vscatter(khi_v, khi16_ub[0], es, keep)
+                T.simd.vscatter(klo_v, klo16_ub[0], gs, gt)
+                T.simd.vscatter(klo_v, klo16_ub[0], es, keep)
+                gt_cnt = T.simd.vcmax(T.simd.vadds(gr, T.uint16(1), gt), mask)
+                eq_cnt = T.simd.vcmax(T.simd.vadds(er, T.uint16(1), eq), mask)
+                gpos = T.simd.vadd(gpos, T.simd.vdupv(gt_cnt, mask), mask)
+                epos = T.simd.vadd(epos, T.simd.vdupv(eq_cnt, mask), mask)
+                # The vsts must stay inside the chunk loop: a SIMD var
+                # rebound inside an inner region (T.serial body) cannot be
+                # referenced after that region, so the cursors are parked
+                # to UB on every chunk instead of once per block.
+                T.simd.vsts(gpos_ub[0, 0], gpos, mask, "NORM_B16")
+                T.simd.vsts(gpos_ub[0, 128], epos, mask, "NORM_B16")
+
+    # ---- tail: VST_VLD bar, reload parked planes, decode to oi/ov ----
+    # The scatters live in earlier SimdVF blocks now (the chunked mirror
+    # forces copy/block alternation); the in-region VST_VLD bar still
+    # orders them: it is a pipeline instruction covering every previously
+    # emitted VST, and region boundaries are code layout only.
+    with T.SimdVF():
+        m8, m16, m32, mask, length, missing, lo_bins, hi_bins, zero8 = _vf_common(top, n)
+        T.simd.mem_bar("VST_VLD")
+        minus1 = T.simd.vdup(T.int32(-1), "int32", m32)
+        ninf = T.simd.vdup(-T.infinity("float32"), "float32", m32)
+        pos_xor = T.simd.vdup(T.int32(-2147483648), "int32", m32)
+        neg_xor = T.simd.vdup(T.int32(-1), "int32", m32)
+        for chunk in T.Unroll((top + 63) // 64, explicit=True):
+            ids16 = T.simd.vld(ids16_ub[chunk * 64], "UNPK_B16")
+            ids32 = T.reinterpret(ids16, "int32x64")
+            lane = T.simd.vci(chunk * 64, "int32")
+            pred = T.simd.vcmps(lane, clv, m32, "lt")
+            ids32 = T.simd.vsel(ids32, minus1, pred)
+            T.simd.vsts(oi_ub[0, chunk * 64], ids32, m32, "NORM_B32")
+            khi32 = T.reinterpret(T.simd.vld(khi16_ub[chunk * 64], "UNPK_B16"), "int32x64")
+            klo32 = T.reinterpret(T.simd.vld(klo16_ub[chunk * 64], "UNPK_B16"), "int32x64")
+            k32 = T.simd.vor(T.simd.vshls(khi32, 16, m32), klo32, m32)
+            negm = T.simd.vcmps(k32, T.int32(0), m32, "lt")
+            bits = T.simd.vxor(k32, T.simd.vsel(pos_xor, neg_xor, negm), m32)
+            vv = T.reinterpret(bits, "float32x64")
+            vv = T.simd.vsel(vv, ninf, pred)
+            T.simd.vsts(ov_ub[0, chunk * 64], vv, m32, "NORM_B32")
+
+
+@T.macro
 def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
     """Select exact FP32 top-k and write scores in ascending index order."""
     nvec = T.ceildiv(visible, 64)
@@ -1521,7 +1578,7 @@ def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
         khi16_ub = T.alloc_shared((top,), "uint16")
         klo16_ub = T.alloc_shared((top,), "uint16")
         clv_ub[0] = visible
-        _pack_u32_keys(packed, khi_ub, klo_ub, khi_bytes, klo_bytes, visible, keys)
+        _pack_u32_keys(packed, khi_ub, klo_ub, khi_bytes, klo_bytes, visible, keys, 0)
         _select_topk_u32(khi_ub, klo_ub, khi_bytes, klo_bytes, clv_ub, visible, keys, top, ids16_ub, khi16_ub, klo16_ub, oi_ub, ov_ub)
     # The select's tail writes oi_ub/ov_ub with in-band V-pipe stores; the
     # compiler emits the V->MTE3 handshake before these GM copies (verified
@@ -1530,6 +1587,170 @@ def _select_short_decode_topk(packed, visible, oi, ov, row, keys, top):
     # staging loops, letting the GM copies read unstaged planes.
     T.copy(oi_ub[0, 0:top], oi[row, 0:top])
     T.copy(ov_ub[0, 0:top], ov[row, 0:top])
+
+
+def _pack_f32_kernel(m, n, k, kpad):
+    """Stage 1 of the standalone fallback select: rows of raw fp32 logits into
+    sortable-u32 GM planes.
+
+    Runs as its own launch so the planes can live in GM -- two (m, n) uint16
+    planes = n * 4 B per row, which does not fit the AIV UB window for
+    n = 65536 -- and so the select launch never needs the logits matrix.
+    Rows whose visible count is <= k take the fill fast path here (ascending
+    slot ids plus raw fp32 values, tail (-1, -inf)) and skip plane packing
+    entirely: the select launch only reads planes for rows with visible > k,
+    so those GM slots stay untouched (the host allocates them empty).
+    n must be a multiple of 256 (host pads otherwise; pad columns sit beyond
+    clv and are neutralized by the packer).  Rows wider than 8192 columns are
+    packed from repeated UB staging buffers, one chunk per pack round.
+    """
+    blocks = min(NUM_BLOCKS, m)
+    pack_cols = min(n, 8192)
+
+    @T.prim_func
+    def main(
+        logits: T.Tensor((m, n), "float32"),
+        cl: T.Tensor((m,), "int32"),
+        khi_w: T.Tensor((1, m * n), "uint16"),
+        klo_w: T.Tensor((1, m * n), "uint16"),
+        oi: T.Tensor((m, kpad), "int32"),
+        ov: T.Tensor((m, kpad), "float32"),
+    ):
+        with T.MixedKernel(blocks) as (block, sid):
+            for row in T.serial(block * 2 + sid, m, 2 * blocks):
+                visible = T.min(n, T.max(0, cl[row]))
+                if visible <= k:
+                    # Fast path: fewer visible columns than slots -- no radix,
+                    # no planes; fill ascending ids/values and pad the tail.
+                    packed = T.alloc_shared((1, kpad), "float32")
+                    oi_ub = T.alloc_shared((1, kpad), "int32")
+                    ov_ub = T.alloc_shared((1, kpad), "float32")
+                    T.copy(logits[row, 0:kpad], packed)
+                    T.ascend_pipe_barrier("PIPE_ALL")
+                    with T.SimdVF():
+                        full = T.simd.pset(32)
+                        miss = T.simd.vdup(T.int32(-1), "int32", full)
+                        ninf = T.simd.vdup(-T.infinity("float32"), "float32", full)
+                        for c in T.serial(kpad // 64):
+                            if c * 64 < visible:
+                                ids = T.simd.vci(c * 64, "int32")
+                                keep = T.simd.vcmps(ids, visible, full, "lt")
+                                x = T.simd.vld(packed[0, c * 64], dist="NORM")
+                                T.simd.vsts(oi_ub[0, c * 64], T.simd.vsel(ids, miss, keep), full, "NORM_B32")
+                                T.simd.vsts(ov_ub[0, c * 64], T.simd.vsel(x, ninf, keep), full, "NORM_B32")
+                            else:
+                                T.simd.vsts(oi_ub[0, c * 64], miss, full, "NORM_B32")
+                                T.simd.vsts(ov_ub[0, c * 64], ninf, full, "NORM_B32")
+                    # The fill's tail writes oi_ub/ov_ub with in-band V-pipe
+                    # stores; the compiler emits the V->MTE3 handshake before
+                    # these GM copies (verified in device_kernel.asc).
+                    T.copy(oi_ub[0, 0:kpad], oi[row, 0:kpad])
+                    T.copy(ov_ub[0, 0:kpad], ov[row, 0:kpad])
+                else:
+                    khi_row = T.alloc_shared((1, pack_cols), "uint16")
+                    klo_row = T.alloc_shared((1, pack_cols), "uint16")
+                    khi_bytes = T.view(khi_row, shape=(1, pack_cols * 2), dtype="uint8")
+                    klo_bytes = T.view(klo_row, shape=(1, pack_cols * 2), dtype="uint8")
+                    packed = T.alloc_shared((1, pack_cols), "float32")
+                    for base in T.serial(n // pack_cols):
+                        T.copy(logits[row, base * pack_cols : (base + 1) * pack_cols], packed)
+                        T.ascend_pipe_barrier("PIPE_ALL")
+                        _pack_u32_keys(
+                            packed,
+                            khi_row,
+                            klo_row,
+                            khi_bytes,
+                            klo_bytes,
+                            visible,
+                            pack_cols,
+                            0,
+                            base * pack_cols,
+                        )
+                        # The pack's plane writes are in-band V-pipe stores, so
+                        # the MTE3 copies below read fully-staged tiles.
+                        T.copy(khi_row, khi_w[0, row * n + base * pack_cols : row * n + (base + 1) * pack_cols])
+                        T.copy(klo_row, klo_w[0, row * n + base * pack_cols : row * n + (base + 1) * pack_cols])
+
+    return main
+
+
+def _select_f32_kernel(m, n, k, kpad):
+    """Stage 2 of the standalone fallback select: exact top-k from GM planes.
+
+    Consumes the sortable-u32 planes produced by _pack_f32_kernel (same launch
+    boundary, so GM store->load needs no extra barrier) and runs the C1 radix
+    on them.  vf_checker forbids global access inside SIMD_VF blocks, so the
+    planes are streamed through a chunk-sized UB mirror (ch = min(n, 8192)):
+    T.copy outside the block, SIMD inside it, with the radix state parked in
+    small UB buffers across that alternation.  UB footprint stays around
+    ch * 4 B + ~10 KB for any n, so 65536-wide rows compile and run.
+    Output rows are the ascending-index top-k with (-1, -inf) tail padding;
+    rows the pack stage filled (visible <= k) are not touched here.
+    """
+    blocks = min(NUM_BLOCKS, m)
+    ch = min(n, 8192)
+
+    @T.prim_func
+    def main(
+        khi_w: T.Tensor((1, m * n), "uint16"),
+        khi_r: T.Tensor((1, m * n), "uint16"),
+        klo_w: T.Tensor((1, m * n), "uint16"),
+        klo_r: T.Tensor((1, m * n), "uint16"),
+        cl: T.Tensor((m,), "int32"),
+        oi: T.Tensor((m, kpad), "int32"),
+        ov: T.Tensor((m, kpad), "float32"),
+    ):
+        with T.MixedKernel(blocks) as (block, sid):
+            for row in T.serial(block * 2 + sid, m, 2 * blocks):
+                visible = T.min(n, T.max(0, cl[row]))
+                if visible > k:
+                    khi_chunk = T.alloc_shared((1, ch), "uint16")
+                    klo_chunk = T.alloc_shared((1, ch), "uint16")
+                    khi_cb = T.view(khi_chunk, shape=(1, ch * 2), dtype="uint8")
+                    klo_cb = T.view(klo_chunk, shape=(1, ch * 2), dtype="uint8")
+                    state_ub = T.alloc_shared((1, 384), "uint16")
+                    hist_ub = T.alloc_shared((1, 512), "uint16")
+                    gpos_ub = T.alloc_shared((1, 256), "uint16")
+                    ids16_ub = T.alloc_shared((kpad,), "uint16")
+                    # Distinct shapes: identical (kpad,) uint16 allocations get
+                    # merged by the UB allocator and the three scatter targets
+                    # overwrite each other, so reads of ids16_ub come back as
+                    # klo-plane garbage.
+                    khi16_ub = T.alloc_shared((kpad + 64,), "uint16")
+                    klo16_ub = T.alloc_shared((kpad + 128,), "uint16")
+                    oi_ub = T.alloc_shared((1, kpad), "int32")
+                    ov_ub = T.alloc_shared((1, kpad), "float32")
+                    clv_ub = T.alloc_shared((1,), "int32")
+                    clv_ub[0] = visible
+                    _select_topk_u32_gm(
+                        khi_r,
+                        klo_r,
+                        row * n,
+                        clv_ub,
+                        visible,
+                        n,
+                        k,
+                        ch,
+                        ids16_ub,
+                        khi16_ub,
+                        klo16_ub,
+                        oi_ub,
+                        ov_ub,
+                        khi_chunk,
+                        khi_cb,
+                        klo_chunk,
+                        klo_cb,
+                        state_ub,
+                        hist_ub,
+                        gpos_ub,
+                    )
+                    # The select's tail writes oi_ub/ov_ub with in-band V-pipe
+                    # stores; the compiler emits the V->MTE3 handshake before
+                    # the GM copies (verified in device_kernel.asc).
+                    T.copy(oi_ub[0, 0:k], oi[row, 0:k])
+                    T.copy(ov_ub[0, 0:k], ov[row, 0:k])
+
+    return main
 
 
 @T.macro
