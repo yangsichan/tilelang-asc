@@ -52,6 +52,36 @@ mxfp8_indices = prefill_scale_fp8_fwd(q, k, qs_e8m0, ks_e8m0, w, ratio=2)
 decode_indices = decode_fwd(q_one, k_cache, qs_one, ks_cache, w_one, ratio=2)
 ```
 
+### Correctness checks
+
+The output contains local key indices in the compressed K tensor. The kernel
+does not guarantee score order or index order. Validate membership per query
+row.
+
+1. Let `width = min(sk, 512)` and compute `visible` using the causal formula
+   above. Check that the row contains exactly `min(visible, width)` distinct
+   indices in `[0, visible)` and that every remaining entry is `-1`.
+2. When `visible <= width`, expect every visible key. This includes Decode
+   with `sk = 512` and Prefill rows with exactly 512 visible keys. Prefill
+   rows with `visible < width` use the ascending prefix followed by padding.
+3. When `visible > width`, round the reference scores to BF16 and find the
+   `width`-th largest visible score. Every key above the cutoff must be
+   present. Fill the remaining slots with keys tied at the cutoff.
+
+For FP32-scale Prefill, the 950DT regression check permits exchanges caused by
+FP8 Cube rounding at a BF16 midpoint. For each reference FP32 score, use
+`16 * ulp_fp32(score) + 2 * gamma32 * sum(abs(head_contribution))` as the
+radius, capped at `1/64` of the smaller adjacent BF16 spacing.
+`gamma32 = (32 * 2^-24) / (1 - 32 * 2^-24)` and the head contributions
+include the key scale. Round both interval endpoints to BF16. An exchange is
+valid only when the lowest upper endpoint among selected keys is at least the
+highest lower endpoint among visible excluded keys. Index bounds, uniqueness,
+counts and padding are checked exactly.
+
+Use finite FP8 data for accuracy checks. Clamp synthetic E4M3FN stress inputs
+to `[-448, 448]` before conversion. For input immutability, compare the original
+FP8 bytes using `tensor.view(torch.uint8)` so identical NaN bytes compare equal.
+
 ## Performance
 
 Published 950DT measurements used 36 AIC / 72 AIV and CANN 9.3. These are

@@ -12,7 +12,6 @@ def score_rows_f32(
     key_scale,
     packed,
     local_row,
-    key_offset,
     col,
     ratio,
     half,
@@ -27,7 +26,7 @@ def score_rows_f32(
     scales = T.simd.alloc_local((vectors,), "float32")
     accum = T.simd.alloc_local((half, vectors), "float32")
     for j in T.Unroll(vectors, explicit=True):
-        scales[j] = T.simd.vld(key_scale[key_offset + j * lane], "NORM")
+        scales[j] = T.simd.vld(key_scale[col + j * lane], "NORM")
         for q in T.Unroll(half, explicit=True):
             accum[q, j] = T.simd.vdup(T.float32(0), "float32", m32)
 
@@ -100,9 +99,6 @@ def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
         O: T.Tensor((batch, groups_per_batch, 2, half, top), "int32"),
     ):
         with T.MixedKernel(launch_blocks) as (block, sid):
-            all_scales = T.alloc_shared((batch * keys,), "float32")
-            T.copy(KS[0], all_scales)
-
             s_blk = launch_blocks - 1 - block
             if total_short > 0:
                 short_steps = (total_short + launch_blocks - 1 - s_blk) // launch_blocks
@@ -137,6 +133,10 @@ def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
                 lane0 = block % stride if split_b else block
                 n_items = active_per_batch if split_b else total_active
                 active_steps = (n_items + stride - 1 - lane0) // stride
+                key_scales = T.alloc_shared((keys,), "float32")
+                if batch == 1 or split_b:
+                    scale_batch = block // stride if split_b else 0
+                    T.copy(KS[scale_batch * keys], key_scales, l2_cache_ctrl=k_l2)
 
                 for step in T.serial(active_steps):
                     r_lane = lane0 + (step & 1) * (stride - 1 - 2 * lane0)
@@ -147,6 +147,9 @@ def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
                     local_row = local_group * group
                     first_local = local_row + sid * half
                     row = batch_id * rows + local_row
+
+                    if batch > 1 and not split_b:
+                        T.copy(KS[batch_id * keys], key_scales, l2_cache_ctrl=k_l2)
 
                     packed = T.alloc_shared((half, keys), "uint16")
                     packed_bytes = T.view(packed, shape=(half, keys * 2), dtype="uint8")
@@ -216,10 +219,9 @@ def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
                             score_rows_f32(
                                 dots,
                                 head_weight,
-                                all_scales,
+                                key_scales,
                                 packed,
                                 first_local,
-                                key_off,
                                 col,
                                 ratio,
                                 half,
