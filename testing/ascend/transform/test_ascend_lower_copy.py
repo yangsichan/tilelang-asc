@@ -3,8 +3,11 @@
 import math
 
 import pytest
+import tilelang
 from tilelang import tvm, transform as tl_transform
 from tilelang.ascend import language as T, transform
+from tilelang.backend.module import create_backend_context
+from tilelang.engine.lower import device_codegen_without_compile
 from tilelang.layout import (
     make_ascend_nz_layout,
     make_ascend_l0c_layout,
@@ -26,7 +29,7 @@ def _region(buffer, extents=None, mins=None):
     )
 
 
-def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings=None, wrap=None, normalize=False, **kwargs):
+def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings=None, wrap=None, normalize=False, clamp=False, **kwargs):
     copy = T.copy(src_region if src_region is not None else src, dst_region if dst_region is not None else dst, **kwargs)
     buffers = [src, dst]
     for buffer in layouts or {}:
@@ -52,6 +55,8 @@ def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings
         mod = tvm.IRModule({"main": func})
         if normalize:
             mod = transform.NormalizeAscendFractalStorage()(mod)
+        if clamp:
+            mod = transform.AscendInsertOOBPadding()(mod)
         return tl_transform.LowerAccessPtr()(transform.AscendLowerTileOp()(mod))
 
 
@@ -164,6 +169,211 @@ def test_packed_fp4_rows_require_whole_bytes(store, cols):
         _equal(copy.args[3:5], [4, 2])
 
 
+@pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
+def test_gm_to_ub_five_dimensional_dma_geometry(strided):
+    shape = (2, 2, 2, 2, 8)
+    src = tirx.decl_buffer(shape, "int32", name="src", strides=(256, 64, 16, 8, 1) if strided else None)
+    dst = tirx.decl_buffer(shape, "int32", name="dst", scope="shared.dyn")
+    if strided:
+        (copy,) = calls(_lower(src, dst), "tl.ascend_nddma_gm_to_ubuf")
+        _equal(copy.args[2:], [8, 2, 2, 2, 2, 1, 8, 16, 64, 256, 1, 8, 16, 32, 64, 4, 0])
+    else:
+        (copy,) = calls(_lower(src, dst), "tl.ascend_copy_gm_to_ubuf")
+        _equal([copy.args[i] for i in (3, 4, 9, 10)], [1, 512, 512, 512])
+
+
+@pytest.mark.parametrize(
+    "dtype,bytes_per_element",
+    [
+        ("int8", 1),
+        ("uint8", 1),
+        ("int16", 2),
+        ("uint16", 2),
+        ("int32", 4),
+        ("uint32", 4),
+        ("float16", 2),
+        ("bfloat16", 2),
+        ("float32", 4),
+        ("float8_e4m3fn", 1),
+        ("float8_e8m0fnu", 1),
+        ("float4_e2m1fn", 1),
+    ],
+)
+def test_nddma_storage_width_and_unused_axes(dtype, bytes_per_element):
+    src = tirx.decl_buffer((4, 4, 16), dtype, name="src")
+    dst = tirx.decl_buffer((2, 2, 8), dtype, name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, [2, 2, 8], [1, 1, 2]))
+    (copy,) = calls(after, "tl.ascend_nddma_gm_to_ubuf")
+    packing = 2 if dtype == "float4_e2m1fn" else 1
+    _equal(
+        copy.args[2:],
+        [
+            8 // packing,
+            2,
+            2,
+            1,
+            1,
+            1,
+            16 // packing,
+            64 // packing,
+            0,
+            0,
+            1,
+            8 // packing,
+            16 // packing,
+            0,
+            0,
+            bytes_per_element,
+            0,
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "shape,strides,expected",
+    [
+        ((2, 8), (32, 2), [8, 2, 1, 1, 1, 2, 32, 0, 0, 0, 1, 8, 0, 0, 0]),
+        ((2, 2, 2, 8), (128, 32, 16, 1), [8, 2, 2, 2, 1, 1, 16, 32, 128, 0, 1, 8, 16, 32, 0]),
+    ],
+    ids=["2d", "4d"],
+)
+def test_nddma_fallback_uses_physical_strides(shape, strides, expected):
+    src = tirx.decl_buffer(shape, "float32", name="src", strides=strides)
+    dst = tirx.decl_buffer(shape, "float32", name="dst", scope="shared.dyn")
+    (copy,) = calls(_lower(src, dst), "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:17], expected)
+
+
+def test_nddma_uses_clipped_extent():
+    src = tirx.decl_buffer((5, 4, 16), "float32", name="src")
+    dst = tirx.decl_buffer((4, 2, 8), "float32", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, [4, 2, 8], [3, 1, 2]), clamp=True)
+    (copy,) = calls(after, "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[2:7], [8, 2, 2, 1, 1])
+    _equal(copy.args[0].args[2:], [0, 32, 2])
+    _equal(copy.args[1].args[2:], [210, 88, 1])
+
+
+def test_nddma_skips_empty_dynamic_slice():
+    i = tirx.Var("i", "int32")
+    src = tirx.decl_buffer((1, 4, 4, 16), "float32", name="src")
+    dst = tirx.decl_buffer((2, 2, 8), "float32", name="dst", scope="shared.dyn")
+    after = _lower(
+        src,
+        dst,
+        _region(src, [1, 2, 2, 8], [i, 1, 1, 2]),
+        wrap=lambda body: tirx.For(i, 0, 2, tirx.ForKind.SERIAL, body),
+        clamp=True,
+    )
+
+    (guard,) = nodes(after, tirx.IfThenElse)
+    (copy,) = calls(after, "tl.ascend_nddma_gm_to_ubuf")
+    (guarded_copy,) = calls(guard.then_case, "tl.ascend_nddma_gm_to_ubuf")
+    assert copy.same_as(guarded_copy)
+    analyzer = tvm.arith.Analyzer()
+    for index in (0, 1):
+        condition = tirx.stmt_functor.substitute(guard.condition, {i: index})
+        assert bool(analyzer.simplify(condition)) == (index == 0)
+
+
+def test_nddma_static_geometry_with_loop_dependent_origin():
+    i = tirx.Var("i", "int32")
+    src = tirx.decl_buffer((4, 4, 16), "float32", name="src")
+    dst = tirx.decl_buffer((2, 2, 8), "float32", name="dst", scope="shared.dyn")
+    after = _lower(
+        src,
+        dst,
+        _region(src, [2, 2, 8], [i * 2, 1, 2]),
+        wrap=lambda body: tirx.For(i, 0, 2, tirx.ForKind.SERIAL, body),
+    )
+    (copy,) = calls(after, "tl.ascend_nddma_gm_to_ubuf")
+    _equal(copy.args[1].args[2:], [i * 128 + 18, 88, 1])
+
+
+@pytest.mark.parametrize(
+    "dtype,origin,match",
+    [
+        ("float8_e5m2", 0, "supported matching dtype"),
+        ("float4_e2m1fn", 1, "packed FP4 offset must be byte-aligned"),
+    ],
+)
+def test_nddma_rejects_unsupported_storage(dtype, origin, match):
+    src = tirx.decl_buffer((4, 4, 16), dtype, name="src")
+    dst = tirx.decl_buffer((2, 2, 8), dtype, name="dst", scope="shared.dyn")
+    with pytest.raises(tvm.error.InternalError, match=match):
+        _lower(src, dst, _region(src, [2, 2, 8], [0, 0, origin]))
+
+
+@pytest.mark.parametrize("context", ["stage", "pipelined"])
+def test_nddma_uses_scheduled_events_through_lower(context):
+    @T.prim_func
+    def main(src: T.Tensor((4, 4, 16), "float32"), dst: T.Tensor((2, 2, 2, 8), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((2, 2, 8), "float32")
+            if context == "stage":
+                with T.Stage(0):
+                    T.copy(src[1:3, 1:3, 2:10], ub)
+                T.copy(ub, dst[0, :, :, :])
+            else:
+                for i in T.Pipelined(2, num_stages=2):
+                    T.copy(src[i : i + 2, 1:3, 2:10], ub)
+                    T.copy(ub, dst[i, :, :, :])
+
+    artifact = tilelang.lower(main, target="ascend", enable_device_compile=False)
+    (device_func,) = artifact.device_mod.functions.values()
+    assert bool(device_func.attrs["tl.ascend_sync_inserted"])
+    source = artifact.kernel_source
+    assert "asc_ndim_copy_gm2ub(" in source
+    assert "asc_sync_notify(PIPE_MTE2, PIPE_MTE3" in source
+    assert "asc_sync_wait(PIPE_MTE2, PIPE_MTE3" in source
+    # A lost InsertSync marker would silently restore the full barriers.
+    assert "asc_sync();" not in source
+
+
+@pytest.mark.parametrize("mixed_module", [False, True], ids=["unscheduled", "mixed"])
+def test_nddma_codegen_emits_full_barriers_without_auto_schedule(mixed_module):
+    @T.prim_func
+    def main(src: T.Tensor((4, 4, 16), "float32"), dst: T.Tensor((2, 2, 8), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((2, 2, 8), "float32")
+            T.copy(src[1:3, 1:3, 2:10], ub)
+            T.copy(ub, dst)
+
+    with tvm.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE.value: False}):
+        artifact = tilelang.lower(main, target="ascend", enable_device_compile=False)
+    (device_func,) = artifact.device_mod.functions.values()
+    assert "tl.ascend_sync_inserted" not in device_func.attrs
+    if mixed_module:
+        context = create_backend_context("ascend")
+        names = ("nddma_first", "nddma_second")
+        funcs = {tvm.ir.GlobalVar(name): device_func.with_attr("global_symbol", name) for name in names}
+        first_modes = set()
+        # Emit the same two functions with the synchronization attribute swapped.
+        for scheduled_name in names:
+            mod = tvm.IRModule(
+                {
+                    gvar: func.with_attr("tl.ascend_sync_inserted", True) if gvar.name_hint == scheduled_name else func
+                    for gvar, func in funcs.items()
+                }
+            )
+            source = device_codegen_without_compile(mod, context).inspect_source()
+            entries = sorted((source.index(f"void {name}("), name) for name in names)
+            first_modes.add(entries[0][1] == scheduled_name)
+            (start, first), (boundary, second) = entries
+            for name, body in ((first, source[start:boundary]), (second, source[boundary:])):
+                before, after = body.split("asc_ndim_copy_gm2ub(")
+                assert ("asc_sync();" in before) == (name != scheduled_name)
+                assert ("asc_sync();" in after) == (name != scheduled_name)
+        assert first_modes == {False, True}
+        return
+
+    source = artifact.kernel_source
+    assert source.count("asc_ndim_copy_gm2ub(") == 1
+    assert source.count("asc_set_ndim_loop4_stride(") == 1
+    before, after = source.split("asc_ndim_copy_gm2ub(")
+    assert "asc_sync();" in before and "asc_sync();" in after
+
+
 def test_dynamic_rows_keep_the_stride_across_a_fixed_middle_axis():
     rows = tirx.Var("rows", "int32")
     src = tirx.decl_buffer((4, 2, 32), "float32", name="src")
@@ -245,13 +455,12 @@ def test_fix_nz_rejects_noncompact_logical_strides():
         _lower(src, dst, layouts={src: make_ascend_l0c_layout(src), dst: make_ascend_l0c_layout(dst)})
 
 
-@pytest.mark.parametrize("scope", ["shared.l1", "shared.dyn"])
-def test_nonrepresentable_dma_geometry_is_rejected(scope):
-    src = tirx.decl_buffer((2, 3, 4), "bfloat16", name="src", strides=(20, 5, 1) if scope == "shared.l1" else (14, 4, 1))
-    dst = tirx.decl_buffer((6, 4) if scope == "shared.l1" else (2, 3, 5), "bfloat16", name="dst", scope=scope)
-    layout = {dst: make_ascend_nz_layout(dst)} if scope == "shared.l1" else {}
+def test_nonrepresentable_dma_geometry_is_rejected():
+    src = tirx.decl_buffer((2, 3, 4), "bfloat16", name="src", strides=(20, 5, 1))
+    dst = tirx.decl_buffer((6, 4), "bfloat16", name="dst", scope="shared.l1")
+    layout = {dst: make_ascend_nz_layout(dst)}
     with pytest.raises(tvm.error.InternalError, match="[Oo]uter-loop lowering"):
-        _lower(src, dst, dst_region=_region(dst, [6, 4] if scope == "shared.l1" else [2, 3, 4]), layouts=layout)
+        _lower(src, dst, dst_region=_region(dst, [6, 4]), layouts=layout)
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["compact-default", "explicit-l0-pitch"])

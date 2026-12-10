@@ -226,6 +226,18 @@ TileLang path divides the work as follows:
 Automatic scheduling handles task order and dependencies; it does not imply
 automatic tensorization of arbitrary `T.Parallel` code into SIMD instructions.
 
+### Multidimensional GM-to-UB copies
+
+On the AscendC `dav-3510` target, `T.copy` tries ordinary DMA for the
+clipped region first. When ordinary DMA cannot express the transfer, the
+compiler can use NDDMA with up to five active axes. NDDMA requires
+compile-time transfer lengths and strides and matching supported storage types.
+
+With automatic scheduling, NDDMA uses the same pipe events as ordinary DMA
+and can overlap independent work, including in `T.Stage` and `T.Pipelined`.
+With automatic scheduling disabled, NDDMA uses full barriers around each
+transfer. This mode does not apply automatic software pipelining.
+
 ### Batched GM-to-L1 copies
 
 With the Ascend C target, `T.copy` can transfer a three-dimensional

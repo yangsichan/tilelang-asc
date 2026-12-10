@@ -3443,13 +3443,15 @@ tvm::transform::Pass InsertSync() {
   using namespace tirx::transform;
   auto pass_func = [](PrimFunc func, const IRModule &,
                       const tvm::transform::PassContext &) -> PrimFunc {
-    return RewriteTilelangKernels(
+    func = RewriteTilelangKernels(
         std::move(func), "InsertSync",
         [](const TilelangKernelContext &context) {
           ScheduledTIR scheduled_tir = DecodeScheduledTIR(
               context.root, context.outer_ctx, MakeSyncInsertionExtraInfo);
           return InsertKernelSync(context.root->body, std::move(scheduled_tir));
         });
+    return tvm::WithAttr(std::move(func), attr::kAscendSyncInserted,
+                         Bool(true));
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.InsertSync", {});
 }

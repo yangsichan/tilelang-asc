@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "../op/builtin.h"
+#include "ascend/transform/attr.h"
 #include "common/assume.h"
 #include "common/attr.h"
 #include "tir/analysis/var_use_def_analysis.h"
@@ -81,6 +82,8 @@ public:
   void SetHostFuncSignature(const tirx::PrimFunc &func) {
     host_buffer_map_ = func->buffer_map;
   }
+
+  void SetAscendSyncInserted() { ascend_sync_inserted_ = true; }
 
   void SetSourceSpan(const Span &span) { source_span_ = span; }
 
@@ -557,6 +560,9 @@ private:
     if (code_block_source_) {
       device_attrs.Set(tl::attr::kCodeBlockSource, code_block_source_.value());
     }
+    if (ascend_sync_inserted_) {
+      device_attrs.Set(tl::attr::kAscendSyncInserted, Bool(true));
+    }
     device_func = WithAttrs(std::move(device_func), device_attrs);
 
     GlobalVar kernel_symbol_global = var_supply_(kernel_name);
@@ -592,6 +598,7 @@ private:
   std::function<GlobalVar(Optional<String>)> var_supply_;
   // Source span of the host PrimFunc, carried onto split device kernels.
   Span source_span_;
+  bool ascend_sync_inserted_{false};
   // Collect assumes in host side
   Array<tirx::AttrStmt> host_assumes_;
 };
@@ -602,6 +609,9 @@ SplitHostDevice(tirx::PrimFunc func, IRModule *device_mod,
   HostDeviceSplitter splitter(device_mod, std::move(var_supply));
   splitter.SetHostFuncSignature(func);
   splitter.SetSourceSpan(func->span);
+  if (func->HasNonzeroAttr(tl::attr::kAscendSyncInserted)) {
+    splitter.SetAscendSyncInserted();
+  }
   // Propagate non-restrict parameter list from host func to device kernels
   if (auto opt =
           func->GetAttr<Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {

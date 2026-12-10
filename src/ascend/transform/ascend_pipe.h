@@ -227,6 +227,7 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
     return PipeMask(ResourcePipe::kMTE1) | PipeMask(ResourcePipe::kCube);
   }
   if (op.same_as(ascend_copy_gm_to_ubuf()) ||
+      op.same_as(ascend_nddma_gm_to_ubuf()) ||
       op.same_as(ascend_copy_gm_to_cbuf()) || op.same_as(ascend_fill_l1())) {
     return PipeMask(ResourcePipe::kMTE2);
   }

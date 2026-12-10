@@ -9,6 +9,7 @@
 
 #include "ascend/layout/ascend_layouts.h"
 #include "ascend/op/builtin.h"
+#include "ascend/target_utils.h"
 #include "ascend_mte_plan.h"
 #include "backend/common/target_utils.h"
 #include "layout/layout.h"
@@ -23,6 +24,7 @@
 #include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -96,7 +98,8 @@ DataType GetBufferStorageDType(const Buffer &buf) {
 PrimExpr NormalizeFloat4ByteViewPtr(const Buffer &buf,
                                     const PrimExpr &fallback_ptr,
                                     const PrimExpr &logical_offset,
-                                    const PrimExpr &logical_extent) {
+                                    const PrimExpr &logical_extent,
+                                    int rw_mask = 1) {
   DataType storage_dtype = GetBufferStorageDType(buf);
   if (!buf->dtype.is_float4_e2m1fn() || storage_dtype.is_float4_e2m1fn()) {
     return fallback_ptr;
@@ -109,7 +112,7 @@ PrimExpr NormalizeFloat4ByteViewPtr(const Buffer &buf,
               {TypeAnnotation(DataType::Int(8)), buf->data,
                Float4StorageBytes(logical_offset, buf->dtype),
                Float4StorageBytes(logical_extent, buf->dtype),
-               make_const(DataType::Int(32), 1)});
+               make_const(DataType::Int(32), rw_mask)});
 }
 
 // Map float32 source (L0C) + destination dtype → quant_pre hardware mode.
@@ -404,6 +407,166 @@ BufferRegion GetL1ToL0SFSourceRegion(const AscendCopyNode &op,
 
 namespace {
 
+bool IsNDDMADataType(DataType dtype) {
+  int bits = dtype.bits();
+  return dtype.lanes() == 1 &&
+         (((dtype.is_int() || dtype.is_uint()) &&
+           (bits == 8 || bits == 16 || bits == 32)) ||
+          dtype.is_float16() || dtype.is_bfloat16() ||
+          (dtype.is_float() && bits == 32) || dtype.is_float8_e4m3fn() ||
+          dtype.is_float8_e8m0fnu() || dtype.is_float4_e2m1fn());
+}
+
+struct NDDMAAxis {
+  int64_t size;
+  int64_t stride;
+};
+
+std::vector<NDDMAAxis> GetNDDMAStorageModes(const Buffer &buffer,
+                                            const Array<Range> &ranges,
+                                            const StridedLayout &layout,
+                                            bool packed,
+                                            arith::Analyzer *analyzer) {
+  auto wide = [](PrimExpr value) { return cast(DataType::Int(64), value); };
+  auto I64 = [](int64_t value) { return make_const(DataType::Int(64), value); };
+  auto constant = [&](const PrimExpr &expr, const char *field) {
+    PrimExpr simplified = analyzer->Simplify(expr);
+    const auto *value = simplified.as<IntImmNode>();
+    ICHECK(value) << "NDDMA requires a static " << field << ", got " << expr;
+    return value->value;
+  };
+  ICHECK(analyzer->CanProve(layout.offset >= I64(0),
+                            arith::ProofStrength::kSymbolicBound))
+      << "NDDMA requires a nonnegative buffer offset";
+  if (packed) {
+    ICHECK(analyzer->CanProveEqual(FloorMod(layout.offset, I64(2)), I64(0)) &&
+           analyzer->CanProveEqual(FloorMod(wide(ranges.back()->min), I64(2)),
+                                   I64(0)))
+        << "NDDMA packed FP4 offset must be byte-aligned";
+  }
+  std::vector<NDDMAAxis> modes;
+  for (const Mode &mode : layout.modes) {
+    const Range &range = ranges[mode.axis];
+    ICHECK(analyzer->CanProve(range->min >= 0 &&
+                                  wide(range->min) + wide(range->extent) <=
+                                      wide(buffer->shape[mode.axis]),
+                              arith::ProofStrength::kSymbolicBound))
+        << "NDDMA slice exceeds buffer " << buffer->name << " on axis "
+        << mode.axis;
+    bool innermost = mode.axis == static_cast<int>(ranges.size()) - 1;
+    int64_t size = constant(mode.size, "axis length");
+    if (size == 1 && (!packed || !innermost)) {
+      continue;
+    }
+    int64_t stride = constant(mode.stride, "axis stride");
+    if (packed && innermost) {
+      ICHECK(size % 2 == 0 && stride == 1)
+          << "NDDMA packed FP4 needs whole contiguous pairs on the "
+             "innermost axis";
+      size /= 2;
+    } else if (packed) {
+      ICHECK_EQ(stride % 2, 0)
+          << "NDDMA packed FP4 stride must be byte-aligned";
+      stride /= 2;
+    }
+    if (size != 1) {
+      modes.push_back({size, stride});
+    }
+  }
+  return modes;
+}
+
+Array<PrimExpr> PlanNDDMACopy(const AscendCopyNode &op,
+                              const Array<Range> &src_range,
+                              const Array<Range> &dst_range,
+                              arith::Analyzer *analyzer) {
+  auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
+  int elem_bits = op.src->dtype.bits();
+  bool packed = op.src->dtype.is_float4_e2m1fn();
+  int bytes = packed ? 1 : elem_bits / 8;
+  auto src_wide = StridedLayout::FromBufferRange(op.src, src_range, elem_bits,
+                                                 IndexWidth::k64);
+  auto dst_wide = StridedLayout::FromBufferRange(op.dst, dst_range, elem_bits,
+                                                 IndexWidth::k64);
+  auto I64 = [](int64_t value) { return make_const(DataType::Int(64), value); };
+  auto src_modes =
+      GetNDDMAStorageModes(op.src, src_range, src_wide, packed, analyzer);
+  auto dst_modes =
+      GetNDDMAStorageModes(op.dst, dst_range, dst_wide, packed, analyzer);
+  ICHECK(src_modes.size() == dst_modes.size() && src_modes.size() <= 5)
+      << "NDDMA requires matching regions with at most five active axes";
+  constexpr int64_t kCountLimit = (1LL << 20) - 1;
+  constexpr int64_t kSourceStrideLimit = (1LL << 40) - 1;
+  int64_t src_span = 1, dst_span = 1;
+  std::vector<PrimExpr> args(kNDDMACallArgCount, I64(0));
+  for (size_t axis = 0; axis < src_modes.size(); ++axis) {
+    auto [size, src_stride] = src_modes[axis];
+    auto [dst_size, dst_stride] = dst_modes[axis];
+    ICHECK(size == dst_size && size > 0 && size <= kCountLimit)
+        << "NDDMA axis " << axis << " requires matching lengths in [1, "
+        << kCountLimit << "], got " << size << " and " << dst_size;
+    ICHECK(src_stride > 0 && src_stride <= kSourceStrideLimit &&
+           dst_stride > 0 && dst_stride <= kCountLimit)
+        << "NDDMA stride exceeds the instruction range on axis " << axis;
+    ICHECK_GE(dst_stride, dst_span)
+        << "NDDMA destination axes overlap or interleave on axis " << axis;
+    src_span += (size - 1) * src_stride;
+    dst_span += (size - 1) * dst_stride;
+    args[2 + axis] = I(size);
+    args[7 + axis] = I64(src_stride);
+    args[12 + axis] = I64(dst_stride);
+  }
+  ICHECK(src_span <= (1LL << 40) / bytes && dst_span <= (1LL << 40) / bytes)
+      << "NDDMA byte span exceeds the instruction address range";
+  for (size_t axis = src_modes.size(); axis < 5; ++axis) {
+    args[2 + axis] = I(1);
+  }
+  auto endpoint = [&](const Buffer &buffer, const StridedLayout &layout,
+                      int64_t span, int mask) {
+    PrimExpr extent = I64(packed ? 2 * span : span);
+    PrimExpr ptr = Call(DataType::Handle(), builtin::tvm_access_ptr(),
+                        {TypeAnnotation(buffer->dtype), buffer->data,
+                         layout.offset, extent, I(mask)});
+    return NormalizeFloat4ByteViewPtr(buffer, ptr, layout.offset, extent, mask);
+  };
+  args[0] = endpoint(op.dst, dst_wide, dst_span, 2);
+  args[1] = endpoint(op.src, src_wide, src_span, 1);
+  args[17] = I(bytes);
+  args[18] = I(op.L2CacheCtrlOr(0));
+  return Array<PrimExpr>(args.begin(), args.end());
+}
+
+PrimExpr MakeNDDMACall(const AscendCopyNode &op, const LowerArgs &T,
+                       const Array<Range> &src_range,
+                       const Array<Range> &dst_range, const PrimExpr &has_data,
+                       const char *diagnostic, arith::Analyzer *analyzer) {
+  auto arch = T.target->GetAttr<ffi::String>("arch");
+  if (!arch || arch.value().empty()) {
+    arch = T.target->GetAttr<ffi::String>("mcpu");
+  }
+  const char *env_arch = std::getenv("ASCEND_NPU_ARCH");
+  std::string npu_arch = arch && !arch.value().empty()
+                             ? std::string(arch.value())
+                             : (env_arch && *env_arch ? env_arch : "dav-3510");
+  ICHECK_EQ(npu_arch, "dav-3510")
+      << diagnostic << " NDDMA requires the dav-3510 AscendC target.";
+  ICHECK_EQ(op.data_select, 0) << "NDDMA copy does not support row padding";
+  ICHECK_EQ(op.transpose, 0) << "NDDMA copy requires matching axis order";
+  ICHECK(IsNDDMADataType(op.src->dtype) && op.src->dtype == op.dst->dtype)
+      << "NDDMA requires a supported matching dtype, got " << op.src->dtype
+      << " and " << op.dst->dtype;
+  ICHECK(!FindLayoutForBuffer(T.layout_map, op.src).defined() &&
+         !FindLayoutForBuffer(T.layout_map, op.dst).defined())
+      << "NDDMA requires physical buffer views without layout remapping";
+
+  Array<PrimExpr> args;
+  {
+    With<arith::ConstraintContext> nonempty(analyzer, has_data);
+    args = PlanNDDMACopy(op, src_range, dst_range, analyzer);
+  }
+  return Call(DataType::Void(), ascend_nddma_gm_to_ubuf(), args);
+}
+
 Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                   arith::Analyzer *analyzer, DMAPath dma_path) {
   auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
@@ -442,107 +605,121 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       StridedLayout::FromBufferRange(op.src, src_range, elem_bits);
   StridedLayout dst_region = StridedLayout::FromBufferRange(
       op.dst, dst_range, op.dst->dtype.bits() * op.dst->dtype.lanes());
-  PrimExpr src_region_elements = region_elements(src_range);
-  PrimExpr dst_region_elements = region_elements(dst_range);
-  PrimExpr src_ptr = make_access_ptr(op.src, src_range, src_region_elements, 1);
-  PrimExpr dst_ptr = make_access_ptr(op.dst, dst_range, dst_region_elements, 2);
+  const bool use_row_dma =
+      dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM;
+  PrimExpr src_region_elements, src_ptr, dst_ptr;
+  if (!use_row_dma) {
+    src_region_elements = region_elements(src_range);
+    src_ptr = make_access_ptr(op.src, src_range, src_region_elements, 1);
+    dst_ptr = make_access_ptr(op.dst, dst_range, region_elements(dst_range), 2);
+  }
 
   PrimExpr sid = I(0);
   PrimExpr zero = I(0);
   PrimExpr l2_cache_ctrl = I(op.L2CacheCtrlOr(0));
 
   PrimExpr call;
-  if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
-    MTECopy2D plan = PlanMTECopy(src_region, dst_region, analyzer);
-
-    PrimExpr plan_row_bytes =
-        AscendMTEBytesFromElements(plan.row_elems, elem_bits);
-    PrimExpr plan_src_stride_bytes =
-        AscendMTEBytesFromElements(plan.src_stride_elems, elem_bits);
-    PrimExpr plan_dst_stride_bytes =
-        AscendMTEBytesFromElements(plan.dst_stride_elems, elem_bits);
-
-    PrimExpr plan_total_elems = plan.row_elems * plan.n_rows;
-    PrimExpr plan_src_ptr =
-        make_access_ptr(op.src, src_range, plan_total_elems, 1);
-    PrimExpr plan_dst_ptr =
-        make_access_ptr(op.dst, dst_range, plan_total_elems, 2);
-    PrimExpr plan_total_bytes = plan_row_bytes * plan.n_rows;
-
-    // Ascend GM->UB padding (data_select): an unaligned row is right-padded up
-    // to the next 32B boundary and the pad lanes are filled from the pad-value
-    // register. The register must have been set by a leading
-    // ascend_set_copy_pad_value op.
-    auto as_int_plan = [](PrimExpr e) -> int64_t {
-      if (auto *imm = e.as<IntImmNode>()) {
-        return imm->value;
-      }
-      return -1;
-    };
-    int64_t rb_plan = as_int_plan(plan_row_bytes);
-    bool data_select = dma_path == DMAPath::kGMToUB && op.data_select != 0;
-    // Padding right-pads each row up to the next 32B boundary, so it needs a
-    // statically-known row byte length to compute the pad count. A symbolic
-    // row extent would silently skip padding and read garbage tail lanes.
-    ICHECK(!data_select || rb_plan > 0)
-        << "Ascend padded GM->UB copy (pad_value / data_select) requires a "
-           "statically-known row byte length, got a symbolic row extent.";
-    int64_t right_pad_elems = 0;
-    if (data_select && rb_plan > 0 && (rb_plan % 32) != 0) {
-      int64_t aligned_bytes = (rb_plan + 31) / 32 * 32;
-      right_pad_elems = ((aligned_bytes - rb_plan) * 8) / elem_bits;
-    }
-    bool do_pad = right_pad_elems > 0;
-
-    // Collapse into a single contiguous burst only when the region is truly
-    // contiguous on both sides: one row, or each side's inter-row stride equals
-    // the row byte length (consecutive rows back-to-back). A small row
-    // (row_bytes < 32) is NOT sufficient: strided rows must still be issued as
-    // separate bursts, otherwise rows 2+ are silently dropped. The align_v2 MTE
-    // intrinsics support byte-granular bursts, so sub-32B rows are valid in the
-    // multi-row path.
-    bool plan_single_row =
-        analyzer->CanProveEqual(plan.n_rows, I(1)) ||
-        (analyzer->CanProveEqual(plan_src_stride_bytes, plan_row_bytes) &&
-         analyzer->CanProveEqual(plan_dst_stride_bytes, plan_row_bytes));
-
-    if (dma_path == DMAPath::kGMToUB) {
-      if (do_pad) {
-        // Padded copy: rightPadding fills the row tail from the pad-value
-        // register (asc_set_copy_pad_val). The destination stride is the
-        // physical UB row stride (plan_dst_stride_bytes), NOT the padded row
-        // width: the dst buffer may be over-allocated wider than align32(row),
-        // and rows must land at their real stride to avoid clobbering each
-        // other.
-        call =
-            Call(DataType::Void(), ascend_copy_gm_to_ubuf(),
-                 {plan_dst_ptr, plan_src_ptr, sid, plan.n_rows, plan_row_bytes,
-                  zero, I(right_pad_elems), I(1), l2_cache_ctrl,
-                  plan_src_stride_bytes, plan_dst_stride_bytes});
-      } else if (plan_single_row) {
-        call = Call(DataType::Void(), ascend_copy_gm_to_ubuf(),
-                    {plan_dst_ptr, plan_src_ptr, sid, I(1), plan_total_bytes,
-                     zero, zero, zero, l2_cache_ctrl, plan_total_bytes,
-                     plan_total_bytes});
-      } else {
-        call = Call(DataType::Void(), ascend_copy_gm_to_ubuf(),
-                    {plan_dst_ptr, plan_src_ptr, sid, plan.n_rows,
-                     plan_row_bytes, zero, zero, zero, l2_cache_ctrl,
-                     plan_src_stride_bytes, plan_dst_stride_bytes});
-      }
+  if (use_row_dma) {
+    auto ordinary = PlanMTECopy(src_region, dst_region, analyzer);
+    if (const auto *diagnostic = std::get_if<const char *>(&ordinary)) {
+      ICHECK(dma_path == DMAPath::kGMToUB && !TargetIsPTO(T.target))
+          << *diagnostic << " Source ranges: " << src_range
+          << ", destination ranges: " << dst_range;
+      call = MakeNDDMACall(op, T, src_range, dst_range, has_data, *diagnostic,
+                           analyzer);
     } else {
-      constexpr int kStoreDefaultL2CacheCtrl = 4;
-      PrimExpr store_l2_cache_ctrl =
-          I(op.L2CacheCtrlOr(kStoreDefaultL2CacheCtrl));
-      if (plan_single_row) {
-        call = Call(DataType::Void(), ascend_copy_ubuf_to_gm(),
-                    {plan_dst_ptr, plan_src_ptr, sid, I(1), plan_total_bytes,
-                     store_l2_cache_ctrl, plan_total_bytes, plan_total_bytes});
+      MTECopy2D plan = std::get<MTECopy2D>(ordinary);
+
+      PrimExpr plan_row_bytes =
+          AscendMTEBytesFromElements(plan.row_elems, elem_bits);
+      PrimExpr plan_src_stride_bytes =
+          AscendMTEBytesFromElements(plan.src_stride_elems, elem_bits);
+      PrimExpr plan_dst_stride_bytes =
+          AscendMTEBytesFromElements(plan.dst_stride_elems, elem_bits);
+
+      PrimExpr plan_total_elems = plan.row_elems * plan.n_rows;
+      PrimExpr plan_src_ptr =
+          make_access_ptr(op.src, src_range, plan_total_elems, 1);
+      PrimExpr plan_dst_ptr =
+          make_access_ptr(op.dst, dst_range, plan_total_elems, 2);
+      PrimExpr plan_total_bytes = plan_row_bytes * plan.n_rows;
+
+      // Ascend GM->UB padding (data_select): an unaligned row is right-padded
+      // up to the next 32B boundary and the pad lanes are filled from the
+      // pad-value register. The register must have been set by a leading
+      // ascend_set_copy_pad_value op.
+      auto as_int_plan = [](PrimExpr e) -> int64_t {
+        if (auto *imm = e.as<IntImmNode>()) {
+          return imm->value;
+        }
+        return -1;
+      };
+      int64_t rb_plan = as_int_plan(plan_row_bytes);
+      bool data_select = dma_path == DMAPath::kGMToUB && op.data_select != 0;
+      // Padding right-pads each row up to the next 32B boundary, so it needs a
+      // statically-known row byte length to compute the pad count. A symbolic
+      // row extent would silently skip padding and read garbage tail lanes.
+      ICHECK(!data_select || rb_plan > 0)
+          << "Ascend padded GM->UB copy (pad_value / data_select) requires a "
+             "statically-known row byte length, got a symbolic row extent.";
+      int64_t right_pad_elems = 0;
+      if (data_select && rb_plan > 0 && (rb_plan % 32) != 0) {
+        int64_t aligned_bytes = (rb_plan + 31) / 32 * 32;
+        right_pad_elems = ((aligned_bytes - rb_plan) * 8) / elem_bits;
+      }
+      bool do_pad = right_pad_elems > 0;
+
+      // Collapse into a single contiguous burst only when the region is truly
+      // contiguous on both sides: one row, or each side's inter-row stride
+      // equals the row byte length (consecutive rows back-to-back). A small row
+      // (row_bytes < 32) is NOT sufficient: strided rows must still be issued
+      // as separate bursts, otherwise rows 2+ are silently dropped. The
+      // align_v2 MTE intrinsics support byte-granular bursts, so sub-32B rows
+      // are valid in the multi-row path.
+      bool plan_single_row =
+          analyzer->CanProveEqual(plan.n_rows, I(1)) ||
+          (analyzer->CanProveEqual(plan_src_stride_bytes, plan_row_bytes) &&
+           analyzer->CanProveEqual(plan_dst_stride_bytes, plan_row_bytes));
+
+      if (dma_path == DMAPath::kGMToUB) {
+        if (do_pad) {
+          // Padded copy: rightPadding fills the row tail from the pad-value
+          // register (asc_set_copy_pad_val). The destination stride is the
+          // physical UB row stride (plan_dst_stride_bytes), NOT the padded row
+          // width: the dst buffer may be over-allocated wider than
+          // align32(row), and rows must land at their real stride to avoid
+          // clobbering each other.
+          call = Call(DataType::Void(), ascend_copy_gm_to_ubuf(),
+                      {plan_dst_ptr, plan_src_ptr, sid, plan.n_rows,
+                       plan_row_bytes, zero, I(right_pad_elems), I(1),
+                       l2_cache_ctrl, plan_src_stride_bytes,
+                       plan_dst_stride_bytes});
+        } else if (plan_single_row) {
+          call = Call(DataType::Void(), ascend_copy_gm_to_ubuf(),
+                      {plan_dst_ptr, plan_src_ptr, sid, I(1), plan_total_bytes,
+                       zero, zero, zero, l2_cache_ctrl, plan_total_bytes,
+                       plan_total_bytes});
+        } else {
+          call = Call(DataType::Void(), ascend_copy_gm_to_ubuf(),
+                      {plan_dst_ptr, plan_src_ptr, sid, plan.n_rows,
+                       plan_row_bytes, zero, zero, zero, l2_cache_ctrl,
+                       plan_src_stride_bytes, plan_dst_stride_bytes});
+        }
       } else {
-        call = Call(DataType::Void(), ascend_copy_ubuf_to_gm(),
-                    {plan_dst_ptr, plan_src_ptr, sid, plan.n_rows,
-                     plan_row_bytes, store_l2_cache_ctrl, plan_dst_stride_bytes,
-                     plan_src_stride_bytes});
+        constexpr int kStoreDefaultL2CacheCtrl = 4;
+        PrimExpr store_l2_cache_ctrl =
+            I(op.L2CacheCtrlOr(kStoreDefaultL2CacheCtrl));
+        if (plan_single_row) {
+          call =
+              Call(DataType::Void(), ascend_copy_ubuf_to_gm(),
+                   {plan_dst_ptr, plan_src_ptr, sid, I(1), plan_total_bytes,
+                    store_l2_cache_ctrl, plan_total_bytes, plan_total_bytes});
+        } else {
+          call = Call(DataType::Void(), ascend_copy_ubuf_to_gm(),
+                      {plan_dst_ptr, plan_src_ptr, sid, plan.n_rows,
+                       plan_row_bytes, store_l2_cache_ctrl,
+                       plan_dst_stride_bytes, plan_src_stride_bytes});
+        }
       }
     }
   } else if (dma_path == DMAPath::kGMToL1) {
