@@ -53,6 +53,9 @@ def main():
         help="Resume from this case ID (inclusive); use a new output directory",
     )
     parser.add_argument("--list-cases", action="store_true")
+    parser.add_argument(
+        "--ratios", nargs="+", type=int, choices=[2, 4, 128], default=[4, 128], help="compression ratios; r2 uses overlap c=2 and is opt-in"
+    )
 
     parser.add_argument(
         "--providers",
@@ -109,7 +112,9 @@ def main():
     if args.suite == "sweep":
         selected = []
         for h in args.hidden:
-            for dim, ratio, overlap in ((512, 128, 1), (512, 4, 2), (128, 4, 2)):
+            for dim, ratio, overlap in ((512, 128, 1), (512, 4, 2), (128, 4, 2), (512, 2, 2), (128, 2, 2)):
+                if ratio not in args.ratios:
+                    continue
                 for nt in args.tokens:
                     if not 4 <= nt <= 131072:
                         parser.error("sweep T must be in [4,131072]")
@@ -130,7 +135,7 @@ def main():
                             }
                         )
     else:
-        selected = cases(args.suite)
+        selected = cases(args.suite, args.ratios)
     for case in selected:
         case["native_cache_mode"] = args.ascendc_cache_mode
     if args.case:

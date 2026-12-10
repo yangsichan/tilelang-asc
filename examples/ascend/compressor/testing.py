@@ -65,9 +65,11 @@ def command(args):
         return {"command": args, "error": str(e)}
 
 
-def cases(suite):
+def cases(suite, ratios=(4, 128)):
     result = []
-    configs = [(h, d, r, c) for h in (4096, 7168) for d, r, c in ((512, 128, 1), (512, 4, 2), (128, 4, 2))]
+    configs = [
+        (h, d, r, c) for h in (4096, 7168) for d, r, c in ((512, 128, 1), (512, 4, 2), (128, 4, 2), (512, 2, 2), (128, 2, 2)) if r in ratios
+    ]
     for h, d, r, c in configs:
         fixtures = {
             "smoke": [("tail", [17], [r - 1])],

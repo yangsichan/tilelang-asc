@@ -18,7 +18,8 @@ It stops before RMSNorm, RoPE, rotation, and quantization.
 
 ## Contract
 
-Supported `(D,r,c)` configurations are `(512,128,1)`, `(512,4,2)`, and `(128,4,2)`;
+Supported `(D,r,c)` configurations are `(512,128,1)`, `(512,4,2)`, `(128,4,2)`,
+`(512,2,2)`, and `(128,2,2)`;
 H is 4096 or 7168. Here r is the compression ratio and c selects overlap.
 All tensors are contiguous on one NPU. Weights have shape `[cD,H]`, without a
 transpose at the API boundary.
@@ -44,7 +45,7 @@ one another. Each absolute token position uses slot `position % (c*r)`, storing
 all cD channels. Score state already includes APE; slots not written by this call
 must preserve their input bits.
 
-r4 pools the first D channels of the previous block with the second D channels
+r2 and r4 pool the first D channels of the previous block with the second D channels
 of the current block. Missing history is masked with zero KV and negative
 infinity score. r128 uses a single non-overlapping block. Packed sequences may
 have empty segments, but total T and N must be positive, with
@@ -63,9 +64,15 @@ is the allocating, one-call interface. Both submit on the current NPU stream.
 The implementation uses a state/metadata preparation kernel followed by a mixed
 Cube/Vector kernel. Projection uses M256 L1 tiles, M128 L0 tiles, split-K for
 short inputs, and double-buffered projection storage with boundary halo rows.
-For r4 split-K, partials are loaded in groups into UB and reduced in one VF,
+The separate `_fused_r2` and `_fused_r4` entries share the parameterized overlap
+implementation. For r2/r4 split-K, partials are loaded in groups into UB and reduced in one VF,
 preserving the FP32 addition order. Each KV/score group buffer is at most 32 KiB.
 Packed states are preserved with contiguous DMA rather than elementwise copies.
+For r2, each overlapping window has four tokens and the ring state has shape
+`[N,4,2D]`; bulk pooling still batches independent compressed tokens in one VF.
+The frozen official model enables overlap only for r4. The r2 CPU reference
+explicitly extends its constructor to enable overlap for r2, retaining the same
+forward/pooling code; this is an extension of that model's supported configuration.
 
 The r128 path reuses pooled blocks for complete state output, distributes residual
 state rows across AIVs, and preserves only unfinished cross-wave halo rows. Its
@@ -101,6 +108,19 @@ python examples/ascend/compressor/run_compressor.py --suite smoke \
   --providers tilelang --output /tmp/compressor-smoke
 python -m pytest examples/ascend/compressor/test_compressor.py -q
 ```
+
+Select the r2 extension explicitly (default suites retain r4/r128):
+
+```bash
+python examples/ascend/compressor/run_compressor.py --suite typical --ratios 2 \
+  --providers tilelang --no-profile --output /tmp/compressor-r2-correctness
+python examples/ascend/compressor/run_compressor.py --suite sweep --ratios 2 \
+  --tokens 4 17 128 513 2048 8192 --providers tilelang --no-profile \
+  --output /tmp/compressor-r2-sweep
+```
+
+Use `--providers tilelang ascendc` only if the installed native wheel supports
+the same r2/c2 configuration. Existing performance CSV data covers r4/r128.
 
 The default smoke suite has six short history/tail cases. A sweep covers H7168,
 three configurations, T128/512/2048/8192, and single/packed layouts (24 cases):

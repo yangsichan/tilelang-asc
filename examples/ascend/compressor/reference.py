@@ -1,7 +1,9 @@
 """Execute official DeepSeek Compressor up to its FP32 pooling boundary.
 
-Only the forward tail starting at self.norm(kv.to(dtype)) is removed by AST.
-Packed boundaries and ring-state conversion are explicit API adaptation.
+The forward tail starting at self.norm(kv.to(dtype)) is removed by AST.
+For the r2 extension only, the constructor also enables overlap; the original
+forward and overlap_transform remain unchanged. Packed boundaries and ring-state
+conversion are explicit API adaptation.
 """
 
 from pathlib import Path
@@ -15,7 +17,7 @@ SOURCE = ROOT / "reference/compressor_original.py.txt"
 SOURCE_SHA256 = "87405ec2fd549d7df6ce7ab9f18595cb483015dec4dd3f6ee3f6778760ed0fc2"
 
 
-def _load_pooling_class():
+def _load_pooling_class(*, overlap_r2=False):
     source = SOURCE.read_text()
     if hashlib.sha256(source.encode()).hexdigest() != SOURCE_SHA256:
         raise RuntimeError("official source snapshot changed")
@@ -23,6 +25,19 @@ def _load_pooling_class():
     cls = tree.body[0]
     if not isinstance(cls, ast.ClassDef) or cls.name != "Compressor":
         raise RuntimeError("unexpected upstream class")
+    if overlap_r2:
+        constructor = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+        overlap = [
+            n
+            for n in constructor.body
+            if isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Attribute)
+            and n.targets[0].attr == "overlap"
+        ]
+        if len(overlap) != 1 or ast.unparse(overlap[0].value) != "compress_ratio == 4":
+            raise RuntimeError("upstream overlap selection changed")
+        overlap[0].value = ast.parse("compress_ratio in (2, 4)", mode="eval").body
     forward = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward")
     cut = [
         i
@@ -47,13 +62,14 @@ def _load_pooling_class():
 
 
 OfficialPooling = _load_pooling_class()
+OverlappingR2Pooling = _load_pooling_class(overlap_r2=True)
 
 
 @torch.no_grad()
 def official_golden(x, w_kv, w_score, ape, cu_seqlens, processed_lens, kv_state_in, score_state_in, *, r, c, safe_capacity=False):
     """CPU-only golden; all device candidates must independently implement this API."""
-    if c != 1 + (r == 4):
-        raise ValueError("official model supports overlap only for r=4")
+    if (r, c) not in ((2, 2), (4, 2), (128, 1)):
+        raise ValueError("supported (r,c): (2,2), (4,2), (128,1)")
     from types import SimpleNamespace
 
     N, width = processed_lens.numel(), w_kv.shape[0]
@@ -63,7 +79,8 @@ def official_golden(x, w_kv, w_score, ape, cu_seqlens, processed_lens, kv_state_
     capacity = min(x.shape[0], x.shape[0] // r + N) if safe_capacity else int(out_cu[-1])
     compressed = torch.empty(capacity, D, dtype=torch.float32)
     kv_out, score_out = kv_state_in.clone(), score_state_in.clone()
-    model = OfficialPooling(SimpleNamespace(dim=x.shape[1], rope_head_dim=0, norm_eps=1e-6, max_batch_size=1), r, D, False)
+    pooling = OverlappingR2Pooling if r == 2 else OfficialPooling
+    model = pooling(SimpleNamespace(dim=x.shape[1], rope_head_dim=0, norm_eps=1e-6, max_batch_size=1), r, D, False)
     model.wkv.weight.copy_(w_kv.float())
     model.wgate.weight.copy_(w_score.float())
     model.ape.copy_(ape)

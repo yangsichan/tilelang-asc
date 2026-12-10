@@ -17,23 +17,32 @@ class Config:
     dynamic_tokens: bool = False  # runtime compiles length-independent schedules
 
     def __post_init__(self):
-        if self.hidden not in (4096, 7168) or (self.dim, self.ratio, self.overlap) not in ((512, 128, 1), (512, 4, 2), (128, 4, 2)):
+        if self.hidden not in (4096, 7168) or (self.dim, self.ratio, self.overlap) not in (
+            (512, 128, 1),
+            (512, 4, 2),
+            (128, 4, 2),
+            (512, 2, 2),
+            (128, 2, 2),
+        ):
             raise ValueError("unsupported compressor shape")
         if not (1 <= self.sequences <= min(self.tokens, 4096) and self.tokens <= 131072) or not self.dtiles <= self.blocks <= 128:
             raise ValueError("invalid packed shape/core count")
 
     @property
     def vector_dbase(self):
-        if self.ratio != 4:
+        if self.ratio not in (2, 4):
             return 64
         tc = max(1, min(self.capacity, (self.span + self.ratio - 1) // self.ratio + self.sequences))
         aiv = 2 * self.blocks
         groupsize = min(1 << (aiv.bit_length() - 1), 1 << (((aiv + tc - 1) // tc - 1).bit_length()))
-        return max(64, self.dim // groupsize)
+        # r2's four-row window is fully unrolled by Bisheng. Limit it to four
+        # D64 accumulator chains to avoid spilling the eight-chain D512 VF.
+        limit = 256 if self.ratio == 2 else 512
+        return min(limit, max(64, self.dim // groupsize))
 
     @property
     def vector_batch(self):
-        if self.ratio != 4:
+        if self.ratio not in (2, 4):
             return 1
         tc = max(1, min(self.capacity, (self.span + self.ratio - 1) // self.ratio + self.sequences))
         dg = self.dim // self.vector_dbase
@@ -149,7 +158,17 @@ def _prepare_r4(cfg):
     return initialize
 
 
+def _fused_r2(cfg):
+    """Overlapping r2 pooling: two rows per block, four rows per window."""
+    return _fused_overlap(cfg)
+
+
 def _fused_r4(cfg):
+    return _fused_overlap(cfg)
+
+
+def _fused_overlap(cfg):
+    """Shared r2/r4 projection, grouped split-K reduction and bulk SIMD pooling."""
     nt, ns, h, d, r, c = cfg.tokens, cfg.sequences, cfg.hidden, cfg.dim, cfg.ratio, cfg.overlap
     nt = T.dynamic("total_token") if cfg.dynamic_tokens else nt
     capacity = T.dynamic("output_capacity") if cfg.dynamic_tokens else cfg.capacity
@@ -160,14 +179,14 @@ def _fused_r4(cfg):
     waves = T.ceildiv(nt, span) if cfg.dynamic_tokens else waves
     nvec = (2 * cores // (d // 64)) * (d // 64)
     vtiles = d // 64
-    bulk = r == 4
+    bulk = r in (2, 4)
     batch = cfg.vector_batch
     vd = cfg.vector_dbase
     fvt = d // vd
     fast_workers = (2 * cores // fvt) * fvt
     bulk_rows = batch * r if bulk else 1
     bulk_dim = vd if bulk else 64
-    grouped = r == 4 and ks > 1
+    grouped = r in (2, 4) and ks > 1
     gr = max(slots, bulk_rows) if grouped else 1
     gd = max(64, bulk_dim) if grouped else 64
     gs = min(ks, max(1, 32768 // (gr * gd * 4))) if grouped else 1
@@ -827,6 +846,8 @@ def prepare(cfg):
 
 
 def fused(cfg):
+    if cfg.ratio == 2:
+        return _fused_r2(cfg)
     if cfg.ratio != 128:
         return _fused_r4(cfg)
     nt, ns, h, d, r, c = cfg.tokens, cfg.sequences, cfg.hidden, cfg.dim, cfg.ratio, cfg.overlap

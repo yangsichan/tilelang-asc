@@ -16,6 +16,12 @@ overlap transform, pooling and state logic, substituting the nonquantized
 FP32 `nn.Linear` path for upstream Linear. Norm, RoPE, rotation and quantization
 are outside this example's contract.
 
+For the additional r2/c2 configuration, `reference.py` also changes the
+constructor's overlap selection to include r2. This explicitly extends the
+official model's supported configurations; its forward, overlap transform and
+pooling code are retained. CPU tests cross-check r2 against independent explicit
+four-token windows. The frozen source snapshot remains unchanged.
+
 Packed sequence iteration, absolute ring-state conversion, output state capture,
 OutCu and processed-length metadata are explicit API adaptation, not outputs
 returned directly by the original model. Incremental history is replayed through
