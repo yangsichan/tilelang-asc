@@ -83,13 +83,30 @@ and `dim=8192`.
 
 ## Profiling
 
-Use the single-shape driver for `msprof op` or synchronized launcher timings.
+Run the single-shape driver from the TileLang repository root. After checking
+accuracy, it uses `tilelang.profiler.do_bench` with `backend="msprof"` and
+reports the mean device time per call in microseconds. The defaults are
+30 warmup iterations and 50 timed iterations per direction.
 
 ```bash
-python -m examples.ascend.rmsnorm.run_rmsnorm --rows 64 --dim 1792 --aiv-cores 56 --no-bench
+python -m examples.ascend.rmsnorm.run_rmsnorm \
+  --rows 65536 --dim 1792 --aiv-cores 56
 ```
 
-Add `--fwd-only` for forward validation. Omit `--no-bench` for launcher
-timings, which include output allocation and the final Gamma reduction.
-In `msprof op`, `rms_norm_fwd_kernel` and `rms_norm_bwd_kernel` identify
-the device kernels. The backward kernel duration covers `DX` and `DG_PARTIAL`.
+Use `--warmup` and `--iters` to change the sample counts, or add `--fwd-only`
+to validate and time only forward. The driver prepares `RSTD` before timing
+backward. The backward device time includes the Gamma-gradient reduction and
+cast.
+
+Use `--no-bench` with external `msprof op` to collect per-kernel statistics.
+For example, the following command reports `Task Duration` for the backward
+kernel that writes `DX` and `DG_PARTIAL`.
+
+```bash
+msprof op --aic-metrics=Default,Roofline --kernel-name=rms_norm_bwd_kernel \
+  python -m examples.ascend.rmsnorm.run_rmsnorm \
+  --rows 65536 --dim 1792 --aiv-cores 56 --no-bench
+```
+
+For forward kernel statistics, use `--kernel-name=rms_norm_fwd_kernel` and
+add `--fwd-only` to the driver arguments.

@@ -1,9 +1,7 @@
 """Run a single RMSNorm shape for diagnostics and profiling."""
 
 import argparse
-import statistics
-import time
-from collections.abc import Callable
+from functools import partial
 
 import torch
 
@@ -11,24 +9,8 @@ from .reference import forward_backward_ref, torch_ref
 from .rmsnorm import _AIV_CORES, rms_norm_bwd, rms_norm_fwd
 
 
-def bench(fn: Callable[[], object], device: torch.device, iters: int, warmup: int) -> float:
-    """Return the median synchronized launcher time in milliseconds."""
-    for _ in range(warmup):
-        fn()
-    samples = []
-    for _ in range(iters):
-        if device.type == "npu":
-            torch.npu.synchronize(device)
-        t0 = time.perf_counter()
-        fn()
-        if device.type == "npu":
-            torch.npu.synchronize(device)
-        samples.append((time.perf_counter() - t0) * 1e3)
-    return statistics.median(samples)
-
-
 def main() -> None:
-    """Validate one shape and optionally time its launchers."""
+    """Validate one shape and optionally benchmark its device kernels."""
     import torch_npu  # noqa: F401 (register the NPU device)
     import tilelang
 
@@ -36,7 +18,8 @@ def main() -> None:
     ap.add_argument("--rows", type=int, default=600_000, help="number of normalized rows")
     ap.add_argument("--dim", type=int, default=1792, help="normalized dimension")
     ap.add_argument("--fwd-only", action="store_true", help="validate and time forward only")
-    ap.add_argument("--iters", type=int, default=50)
+    ap.add_argument("--warmup", type=int, default=30, help="warmup iterations per direction")
+    ap.add_argument("--iters", type=int, default=50, help="timed iterations per direction")
     ap.add_argument("--no-bench", action="store_true", help="keep accuracy checks; let external msopprof measure performance")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--device", default=None)
@@ -58,6 +41,8 @@ def main() -> None:
         ap.error("--rows must be a positive integer")
     if args.aiv_cores <= 0:
         ap.error("--aiv-cores must be a positive integer")
+    if not args.no_bench and (args.warmup <= 0 or args.iters <= 0):
+        ap.error("--warmup and --iters must be positive integers")
 
     if args.device is not None:
         device = torch.device(args.device)
@@ -133,6 +118,7 @@ def main() -> None:
         dx_ok = report("backward dx", dx_dev, dx_ref)
         dg_ok = report("backward dg", dgamma_dev, dgamma_ref)
         ok = ok and dx_ok and dg_ok
+        del dx_dev, dgamma_dev
     print(f"ACCURACY: {'PASS' if ok else 'FAIL'}")
 
     if not ok:
@@ -140,12 +126,15 @@ def main() -> None:
     if args.no_bench:
         return
 
-    fwd_ms = bench(lambda: rms_norm_fwd(xd, args.dim, gd, **fwd_options), device, args.iters, 10)
-    print(f"[forward launcher ] {fwd_ms:.4f} ms")
+    from tilelang.profiler import do_bench
+
+    bench = partial(do_bench, backend="msprof", device=device, _n_warmup=args.warmup, _n_repeat=args.iters)
+    fwd_ms = bench(lambda: rms_norm_fwd(xd, args.dim, gd, **fwd_options))
+    print(f"[forward device ] {fwd_ms * 1e3:.3f} us")
     if args.fwd_only:
         return
-    bwd_ms = bench(lambda: rms_norm_bwd(dyd, xd, args.dim, gd, rstd_dev, **bwd_options), device, args.iters, 10)
-    print(f"[backward launcher] {bwd_ms:.4f} ms")
+    bwd_ms = bench(lambda: rms_norm_bwd(dyd, xd, args.dim, gd, rstd_dev, **bwd_options))
+    print(f"[backward device] {bwd_ms * 1e3:.3f} us")
 
 
 if __name__ == "__main__":
