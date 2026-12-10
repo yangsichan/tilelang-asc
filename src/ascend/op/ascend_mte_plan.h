@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tvm {
@@ -74,6 +75,8 @@ struct Mode {
   int axis;        ///< Original buffer axis, or -1 for a synthetic mode
 };
 
+enum class IndexWidth { k32, k64 };
+
 /// A simplified layout description: an ordered list of modes (innermost first)
 /// plus a base offset in elements.
 struct StridedLayout {
@@ -92,9 +95,14 @@ struct StridedLayout {
   /// Modes are stored innermost-first (i.e. modes[0] = last dimension).
   static StridedLayout FromBufferRange(const Buffer &buf,
                                        const ffi::Array<Range> &range,
-                                       int elem_bits) {
+                                       int elem_bits,
+                                       IndexWidth width = IndexWidth::k32) {
     int ndim = static_cast<int>(range.size());
-    auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
+    const bool wide = width == IndexWidth::k64;
+    auto index_dtype = DataType::Int(wide ? 64 : 32);
+    auto index = [&](const PrimExpr &v) {
+      return wide ? cast(index_dtype, v) : v;
+    };
 
     ICHECK_EQ(range.size(), buf->shape.size())
         << "Expected one access range per buffer axis, got ranges " << range
@@ -111,19 +119,19 @@ struct StridedLayout {
           << buf->strides << " for buffer " << buf->name << " shape "
           << buf->shape;
       for (int i = 0; i < ndim; ++i) {
-        strides[i] = buf->strides[i];
+        strides[i] = index(buf->strides[i]);
       }
     } else {
-      strides[ndim - 1] = I(1);
+      strides[ndim - 1] = make_const(index_dtype, 1);
       for (int i = ndim - 2; i >= 0; --i) {
-        strides[i] = strides[i + 1] * buf->shape[i + 1];
+        strides[i] = strides[i + 1] * index(buf->shape[i + 1]);
       }
     }
 
     // Offsets are relative to buf->data, including any buffer view offset.
-    PrimExpr offset = buf->elem_offset;
+    PrimExpr offset = index(buf->elem_offset);
     for (int i = 0; i < ndim; ++i) {
-      offset = offset + range[i]->min * strides[i];
+      offset = offset + index(range[i]->min) * strides[i];
     }
 
     // Build modes: innermost first
@@ -356,30 +364,19 @@ struct MTECopy2D {
 /// sides must expose both the same innermost row boundary and the same row
 /// count; otherwise one 2D MTE descriptor cannot represent both address
 /// sequences with constant row strides.
-inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
-                             const StridedLayout &dst_raw,
-                             arith::Analyzer *analyzer) {
+/// A diagnostic result means the address sequence needs another lowering.
+inline std::variant<MTECopy2D, const char *>
+PlanMTECopy(const StridedLayout &src_raw, const StridedLayout &dst_raw,
+            arith::Analyzer *analyzer) {
   auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
 
-  // 1. Coalesce both sides independently
+  // Coalesce both sides independently.
   StridedLayout src = src_raw.Coalesce(analyzer);
   StridedLayout dst = dst_raw.Coalesce(analyzer);
 
-  // 2. A single MTE descriptor supports one contiguous row and one constant
-  // inter-row stride on each side. Keep unsupported higher-dimensional
-  // layouts out of the structural cases below.
+  // Validate the element counts before reporting unsupported geometry.
   ICHECK(!src.modes.empty() && !dst.modes.empty())
       << "PlanMTECopy: empty coalesced layout.";
-  ICHECK(src.modes.size() <= 2 && dst.modes.size() <= 2)
-      << "PlanMTECopy: >2D strided copy not yet supported. " << "src has "
-      << src.modes.size() << " modes, " << "dst has " << dst.modes.size()
-      << " modes after coalesce.";
-  ICHECK(analyzer->CanProveEqual(src.modes[0].stride, I(1)) &&
-         analyzer->CanProveEqual(dst.modes[0].stride, I(1)))
-      << "PlanMTECopy: innermost MTE modes must be contiguous, got src stride "
-      << src.modes[0].stride << " and dst stride " << dst.modes[0].stride
-      << ".";
-
   auto total_elems = [&](const StridedLayout &layout) -> PrimExpr {
     PrimExpr total = I(1);
     for (const auto &mode : layout.modes) {
@@ -394,7 +391,17 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
          "number of elements, got src="
       << src_total << " and dst=" << dst_total << ".";
 
-  // 3. Select the row boundary from layout structure rather than symbolic
+  // A single MTE descriptor supports one contiguous row and one constant
+  // inter-row stride on each side.
+  if (src.modes.size() > 2 || dst.modes.size() > 2) {
+    return "PlanMTECopy: >2D strided copy not yet supported.";
+  }
+  if (!analyzer->CanProveEqual(src.modes[0].stride, I(1)) ||
+      !analyzer->CanProveEqual(dst.modes[0].stride, I(1))) {
+    return "PlanMTECopy: innermost MTE modes must be contiguous.";
+  }
+
+  // Select the row boundary from layout structure rather than symbolic
   // size ordering. A one-mode side is fully contiguous and can be split to
   // match a two-mode side. If both sides are strided, their physical row
   // boundaries and row counts must match exactly.
@@ -421,13 +428,11 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
     src_stride_elems = row_elems;
     dst_stride_elems = dst.modes[1].stride;
   } else {
-    ICHECK(analyzer->CanProveEqual(src.modes[0].size, dst.modes[0].size))
-        << "PlanMTECopy: incompatible 2D row boundaries require outer-loop "
-           "lowering, got src inner="
-        << src.modes[0].size << " and dst inner=" << dst.modes[0].size << ".";
-    ICHECK(analyzer->CanProveEqual(src.modes[1].size, dst.modes[1].size))
-        << "PlanMTECopy: source and destination row counts differ, got src="
-        << src.modes[1].size << " and dst=" << dst.modes[1].size << ".";
+    if (!analyzer->CanProveEqual(src.modes[0].size, dst.modes[0].size) ||
+        !analyzer->CanProveEqual(src.modes[1].size, dst.modes[1].size)) {
+      return "PlanMTECopy: incompatible 2D row boundaries require outer-loop "
+             "lowering.";
+    }
     row_elems = analyzer->Simplify(src.modes[0].size);
     n_rows = analyzer->Simplify(src.modes[1].size);
     src_stride_elems = src.modes[1].stride;

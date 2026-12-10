@@ -21,6 +21,7 @@
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
+#include "ascend/transform/attr.h"
 #include "backend/common/target_utils.h"
 #include "transform/common/attr.h"
 
@@ -561,6 +562,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   ICHECK(IsOutsideVF())
       << "Ascend VF mode leaked across PrimFunc code generation";
   this->InitFuncState(f);
+  ascend_sync_inserted_ = f->HasNonzeroAttr(tl::attr::kAscendSyncInserted);
   has_gemm_l0_ = false;
   has_gemm_l1_ = false;
   has_philox_rng_ = false;
@@ -1771,8 +1773,51 @@ void CodeGenTileLangAscend::EmitBlockscaledGemmL1_(const CallNode *op) {
                  {op->args[17]}});
 }
 
+void CodeGenTileLangAscend::EmitNDDMACopy_(const CallNode *op) {
+  constexpr const char *intrinsic = "tl.ascend_nddma_gm_to_ubuf";
+  ICHECK_EQ(op->args.size(), tl::kNDDMACallArgCount)
+      << intrinsic << " expects " << tl::kNDDMACallArgCount << " arguments";
+  const int64_t bytes = GetIntImmArg(op, 17, intrinsic, "storage width");
+  ICHECK(bytes == 1 || bytes == 2 || bytes == 4)
+      << "NDDMA storage width must be 1, 2, or 4 bytes, got " << bytes;
+  std::string element_type = "uint" + std::to_string(bytes * 8) + "_t";
+  PrintIndent();
+  stream << "{\n";
+  if (!ascend_sync_inserted_) {
+    EmitCApiCall_("asc_sync", {});
+  }
+  // Keep each transfer's stride and padding setup immediately before its
+  // DCI and copy. Scheduled pipe events order access to the UB buffers.
+  for (int axis = 0; axis < 5; ++axis) {
+    EmitCApiCall_("asc_set_ndim_loop" + std::to_string(axis) + "_stride",
+                  {{op->args[12 + axis]}, {op->args[7 + axis]}});
+  }
+  const std::string pad = name_supply_->FreshName("__asc_nddma_pad");
+  PrintIndent();
+  stream << "asc_ndim_pad_count_config " << pad << "{};\n";
+  PrintIndent();
+  stream << "asc_set_ndim_pad_count(" << pad << ");\n";
+  EmitCApiCall_("asc_ndim_copy_dci", {});
+  PrintIndent();
+  stream << "asc_ndim_copy_gm2ub((__ubuf__ " << element_type << "*)("
+         << PrintExpr(op->args[0]) << "), (__gm__ " << element_type << "*)("
+         << PrintExpr(op->args[1]) << ")";
+  for (int axis = 0; axis < 5; ++axis) {
+    stream << ", " << PrintExpr(op->args[2 + axis]);
+  }
+  stream << ", 0, 0, true, static_cast<asc_load_l2_cache_mode>("
+         << PrintExpr(op->args[18]) << "));\n";
+  if (!ascend_sync_inserted_) {
+    EmitCApiCall_("asc_sync", {});
+  }
+  PrintIndent();
+  stream << "}\n";
+}
+
 bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
-  if (op->op.same_as(tl::ascend_copy_gm_to_ubuf())) {
+  if (op->op.same_as(tl::ascend_nddma_gm_to_ubuf())) {
+    EmitNDDMACopy_(op);
+  } else if (op->op.same_as(tl::ascend_copy_gm_to_ubuf())) {
     EmitGmToUbufCopy_(op);
   } else if (op->op.same_as(tl::ascend_set_copy_pad_value())) {
     EmitSetCopyPadValue_(op);

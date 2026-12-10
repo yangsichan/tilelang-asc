@@ -145,6 +145,7 @@ private:
   void EmitHardEventSync_(const CallNode *op, bool notify);
   void EmitCrossCoreSync_(const CallNode *op, bool arrive);
   void EmitSetCopyPadValue_(const CallNode *op);
+  void EmitNDDMACopy_(const CallNode *op);
   void EmitGmToUbufCopy_(const CallNode *op);
   void EmitUbufToGmCopy_(const CallNode *op);
   void EmitGmToL1Copy_(const CallNode *op);
@@ -168,6 +169,7 @@ private:
   int mix_aiv_count_{2};
   bool enable_fast_math_{false};
   bool require_batch_mode_{false};
+  bool ascend_sync_inserted_{false};
 
   // Accumulates constraints along the traversal
   arith::Analyzer analyzer_;
