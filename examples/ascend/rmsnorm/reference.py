@@ -16,6 +16,19 @@ def torch_ref(x: torch.Tensor, dim: int, gamma: torch.Tensor | None) -> tuple[to
     return y.to(out_dtype), rstd.reshape(x.shape[:-1]).to(torch.float32)
 
 
+def gamma_grad_ref(dy: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor, *, chunk_rows: int = 1024) -> torch.Tensor:
+    """Return a chunked CPU FP32 Gamma gradient using the supplied inverse RMS."""
+    rstd_cpu = rstd.detach().reshape(-1, 1).cpu()
+    grad = torch.zeros(x.size(1), dtype=torch.float64, device="cpu")
+    for start in range(0, x.size(0), chunk_rows):
+        rows = slice(start, start + chunk_rows)
+        normalized = x[rows].detach().cpu().float() * rstd_cpu[rows]
+        normalized.mul_(dy[rows].detach().cpu().float())
+        # Accumulate in FP64 to limit reduction error across chunks.
+        grad.add_(normalized.sum(dim=0, dtype=torch.float64))
+    return grad.float()
+
+
 def forward_backward_ref(
     dy: torch.Tensor,
     x: torch.Tensor,
@@ -25,7 +38,8 @@ def forward_backward_ref(
     """Return ``Y``, ``RSTD``, ``DX`` and optional ``DG`` using PyTorch autograd."""
     with torch.enable_grad():
         x_req = x.detach().clone().requires_grad_(True)
-        gamma_req = gamma.detach().clone().requires_grad_(True) if gamma is not None else None
+        # Autograd returns the gradient in the dtype of the Gamma leaf.
+        gamma_req = gamma.detach().to(torch.float32).requires_grad_(True) if gamma is not None else None
         y, rstd = torch_ref(x_req, dim, gamma_req)
         inputs = (x_req,) if gamma_req is None else (x_req, gamma_req)
         gradients = torch.autograd.grad(y, inputs, dy)

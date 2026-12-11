@@ -6,7 +6,7 @@ from functools import partial
 import torch
 
 from .reference import forward_backward_ref, torch_ref
-from .rmsnorm import _AIV_CORES, rms_norm_bwd, rms_norm_fwd
+from .rmsnorm import _AIV_CORES, _format_fwd_config, rms_norm_bwd, rms_norm_fwd
 
 
 def main() -> None:
@@ -52,7 +52,7 @@ def main() -> None:
         raise SystemExit("No Ascend NPU available — TileLang kernels require an NPU.")
     torch.npu.set_device(device)
 
-    from .kernel import _EPSILON, _LANES, _MAX_DIM, _bwd_config, _fwd_config, _fwd_gamma_vectors, _fwd_y_cache_ctrl
+    from .kernel import _EPSILON, _LANES, _MAX_DIM, _bwd_config
 
     if args.dim <= 0 or args.dim > _MAX_DIM or args.dim % _LANES:
         raise SystemExit(f"keep dim a positive multiple of 64 and <= {_MAX_DIM}")
@@ -82,14 +82,7 @@ def main() -> None:
     xd = x.to(device)
     gd = gamma.to(device)
     fwd_options = {"aiv_cores": args.aiv_cores, "fwd_tile_rows": args.fwd_tile_rows}
-    blocks, fwd_rows, _, waves, balanced = _fwd_config(args.rows, args.dim, args.aiv_cores, args.fwd_tile_rows)
-    print(
-        f"[forward config] blocks={blocks} dma_rows={fwd_rows} waves={waves} y_slots={2 if waves > 1 else 1} "
-        f"partition={'balanced-rows' if balanced else 'contiguous-rows'} "
-        f"y_cache_ctrl={_fwd_y_cache_ctrl(args.rows, args.dim)} "
-        f"gamma_regs={_fwd_gamma_vectors(args.dim, fwd_rows, True)}",
-        flush=True,
-    )
+    print(_format_fwd_config(args.rows, args.dim, args.aiv_cores, has_gamma=True, fwd_tile_rows=args.fwd_tile_rows), flush=True)
     y_dev, rstd_dev = rms_norm_fwd(xd, args.dim, gd, **fwd_options)
 
     def rel_l2(dev_t: torch.Tensor, ref_t: torch.Tensor) -> float:
@@ -109,7 +102,7 @@ def main() -> None:
     if not args.fwd_only:
         _, dma_rows, cache, column_first = _bwd_config(args.rows, args.dim, True, args.aiv_cores, args.bwd_dma_rows)
         strategy = "column-first" if column_first else "register-cache" if cache else "row-first"
-        print(f"[backward config] blocks={args.aiv_cores} dma_rows={dma_rows} strategy={strategy} dg=per-core", flush=True)
+        print(f"[backward config] aiv_cores={args.aiv_cores} dma_rows={dma_rows} strategy={strategy} dg=in-kernel-fp32", flush=True)
         if args.no_bench:
             # Release cached forward output memory before profiler replay.
             torch.npu.empty_cache()

@@ -36,6 +36,12 @@ For each row `i`, `RSTD[i] = 1 / sqrt(mean(X[i, :] ** 2) + epsilon)`.
 Forward computes `Y[i, j] = X[i, j] * RSTD[i]` and multiplies by `G[j]`
 when Gamma is present.
 
+Forward sizes its tiles from the row width and UB budget. Large inputs above
+the 128 MiB L2 threshold distribute full tiles cyclically across AIVs and
+balance the rows of the final partial wave. The multi-wave kernel uses
+separate double buffers for `X` and `Y`. Stores of `Y` use `NOTALLOC_CI`
+when the output exceeds 512 MiB.
+
 ### Backward inputs
 
 | Input | Shape | Dtype | Meaning |
@@ -50,11 +56,12 @@ when Gamma is present.
 | Output | Shape | Dtype | Meaning |
 | --- | --- | --- | --- |
 | `DX` | `[M, D]` | BF16 | Gradient of `X`. |
-| `DG` | `[D]` | BF16 | Gradient of Gamma when present. |
+| `DG` | `[D]` | FP32 | Gradient of Gamma when present. |
 
-With Gamma enabled, the backward device kernel writes `DG_PARTIAL` with
-shape `[aiv_cores, D]` and dtype FP32. The host launcher sums the partials
-across cores in FP32 and casts the result to the dtype of Gamma.
+With Gamma enabled, each AIV writes an FP32 partial gradient to workspace.
+After a cross-core barrier, the AIVs reduce disjoint column ranges and write
+the final FP32 `DG` in the same kernel launch. The launcher groups two AIVs
+per block to enable the hardware barrier.
 
 ## Usage
 
@@ -79,7 +86,9 @@ python -m pytest --confcutdir=examples/ascend/rmsnorm -q -rs examples/ascend/rms
 
 The tests compare `Y`, `RSTD`, `DX` and `DG` with the CPU reference using
 `atol=rtol=1e-2`. Cases cover Gamma on and off, short inputs, partial tiles,
-and `dim=8192`.
+grouped Gamma reduction under a tight UB budget, and `dim=8192`. The
+forward-only `[8193, 8192]` case crosses the L2 threshold and checks `Y` and
+`RSTD` for a partial final wave.
 
 ## Profiling
 
@@ -95,12 +104,12 @@ python -m examples.ascend.rmsnorm.run_rmsnorm \
 
 Use `--warmup` and `--iters` to change the sample counts, or add `--fwd-only`
 to validate and time only forward. The driver prepares `RSTD` before timing
-backward. The backward device time includes the Gamma-gradient reduction and
-cast.
+backward. The backward device time includes the in-kernel Gamma-gradient
+reduction and the write of the final FP32 gradient.
 
 Use `--no-bench` with external `msprof op` to collect per-kernel statistics.
 For example, the following command reports `Task Duration` for the backward
-kernel that writes `DX` and `DG_PARTIAL`.
+kernel that writes `DX` and the final `DG`.
 
 ```bash
 msprof op --aic-metrics=Default,Roofline --kernel-name=rms_norm_bwd_kernel \
@@ -110,3 +119,17 @@ msprof op --aic-metrics=Default,Roofline --kernel-name=rms_norm_bwd_kernel \
 
 For forward kernel statistics, use `--kernel-name=rms_norm_fwd_kernel` and
 add `--fwd-only` to the driver arguments.
+
+### Comparison with CANN
+
+Run the test module as a CLI to check outputs against CANN and time both
+implementations with `do_bench(backend="msprof")`. It prints the selected
+forward partition and cache policies. Each round uses 30 warmups and 50
+timed calls per implementation. With multiple rounds, the script alternates
+measurement order and reports median device times. Speedup is CANN time
+divided by TileLang time.
+
+```bash
+python -m examples.ascend.rmsnorm.test_rmsnorm_bf16 \
+  --direction fwd --rows 242144 --dim 1792 --aiv-cores 56 --rounds 3
+```
