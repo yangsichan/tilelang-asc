@@ -5,24 +5,26 @@ Q and K are FP8 E4M3FN in BSND layout, with 32 query heads, one shared key head,
 and head dimension 128. The kernel applies ReLU to QK scores, reduces across
 heads with FP32 input weights, and selects indices using BF16 ranking scores.
 
-## Test specification
+## Supported shapes
 
-`B` is the batch size, `sq` is the query length (`S` in the performance table),
-`sk` is the compressed key length (`C`), and `r` is the KV compression ratio (`ratio`).
+`B` is the batch size, `sq` counts query tokens in this call, and `sk` counts
+key positions supplied to the kernel after KV compression. `ratio` is the
+number of original token positions per key position. Use `ratio = 1` for
+uncompressed keys or `ratio = 2` for 2× compression.
+
+| Entry point | Scale format | Query length `sq` | Key length `sk` |
+| --- | --- | --- | --- |
+| `prefill_fwd` | FP32 per token and head | `sq = sk * ratio`, so 256–2048 at ratio 1 or 512–4096 at ratio 2 | 256–2048, in multiples of 256 |
+| `prefill_scale_fp8_fwd` | E8M0 per 32 head elements | `sq = sk * ratio`, so 256–2048 at ratio 1 or 512–4096 at ratio 2 | 256–2048, in multiples of 256 |
+| `decode_fwd` | FP32 per token and head | `sq = 1` | 512–32768, in multiples of 512 |
 
 | Attribute | Value or constraint |
 | --- | --- |
-| Query heads / KV heads / head dimension | `32 / 1 / 128` |
-| Top-K | Up to `512`, with output width `min(sk, 512)` |
-| KV compression ratio | `r = 1` or `2` |
-| Causal mask | Right-aligned. For zero-based query row `q`, the visible key count is `clamp((sk * r - sq + q + 1) // r, 0, sk)`. |
-| Batch size | `B >= 1`. The kernels specialize on the input shapes. |
-
-| Entry point | Scale format | Supported sequence lengths |
-| --- | --- | --- |
-| `prefill_fwd` | FP32 per token and head | `sq = sk * r`, `256 <= sk <= 2048`, `sk % 256 == 0` |
-| `prefill_scale_fp8_fwd` | E8M0 per 32 head elements | `sq = sk * r`, `256 <= sk <= 2048`, `sk % 256 == 0` |
-| `decode_fwd` | FP32 per token and head | `sq = 1`, `512 <= sk <= 32768`, `sk % 512 == 0` |
+| Query heads / KV heads / head dimension | Fixed at `32 / 1 / 128` |
+| Top-K | Fixed cap of `512`. Output width is `min(sk, 512)`. |
+| KV compression ratio | `ratio = 1` or `2` for every entry point |
+| Causal mask | Always right-aligned. For zero-based query row `q`, the visible key count is `clamp((sk * ratio - sq + q + 1) // ratio, 0, sk)`. This gives `(q + 1) // ratio` in Prefill and `sk` in Decode. |
+| Batch size | Positive `B`. The entry points specialize on input shapes and set no explicit batch limit. |
 
 | Parameter | Definition | Shape | dtype |
 | --- | --- | --- | --- |
@@ -88,7 +90,7 @@ Published 950DT measurements used 36 AIC / 72 AIV and CANN 9.3. These are
 steady-state device Task Durations from the source implementation. The strict
 paths passed CPU Top-K checks on the listed fixtures. [Delivery report](https://github.com/dangyw18/Private-ascend/blob/069d6e01a5a3b78f0d3cc24a24e7f0ebe5b0e102/indexer/indexer_fwd/Report.md#L251)
 
-| Case | B / S / C / r | Path | Task (µs) | MFU / BWU |
+| Case | B / sq / sk / ratio | Path | Task (µs) | MFU / BWU |
 | --- | --- | --- | ---: | ---: |
 | P1 | 1 / 512 / 256 / 2 | FP32-scale prefill | 1.28 | — (short prefix) |
 | P1 | 1 / 512 / 256 / 2 | MXFP8 prefill (R14) | 3.60 | — (short prefix) |
@@ -120,3 +122,12 @@ and R15. Use these rows for speedup comparisons. [R14/R15 paired results](https:
 
 MXFP8 figures are from the strict FP32 accumulation path measured in R14.
 All three MXFP8 cases passed the CPU Top-K check. [R14 MXFP8 results](https://github.com/dangyw18/Private-ascend/blob/069d6e01a5a3b78f0d3cc24a24e7f0ebe5b0e102/indexer/reports/2026-12-03-950dt-r14.md#L4-L8)
+
+## Extension targets
+
+- Long-context Prefill with `sq = 65536`. A full Prefill at that length
+  requires `sk = 65536` at `ratio = 1` or `sk = 32768` at `ratio = 2`.
+  For chunked Prefill, `sq` is the chunk length and `sk` includes the
+  available key history. Longer key lengths, such as `sk = 131072`, are
+  additional validation targets for long-context Decode and chunked Prefill.
+- The 64-query-head, Top-K 2048 configuration. [DeepSeek-V3.2 configuration](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json)
