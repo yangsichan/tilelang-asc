@@ -78,6 +78,19 @@ bool IsSimdMergingCall(const CallNode *op,
   return true;
 }
 
+bool IsNonSaturatingVcvt(const CallNode *call) {
+  if (!call->op.same_as(tl::simd_vcvt())) {
+    return false;
+  }
+  for (size_t i = 2; i < call->args.size(); ++i) {
+    const auto *arg = call->args[i].as<StringImmNode>();
+    if (arg && arg->value == "RS_DISABLE") {
+      return true;
+    }
+  }
+  return false;
+}
+
 // CCE merging overloads validated on dav-3510. Keep the existing C API path
 // for other element types, including FP8 and 64-bit vector representations.
 bool SupportsNativeSimdMerging(const std::string &name, DataType dtype) {
@@ -337,10 +350,12 @@ CodeGenTileLangAscend::VFModeScope::VFModeScope(CodeGenTileLangAscend *codegen,
                << codegen_->VFModeName(previous_mode_);
   }
   codegen_->vf_mode_ = mode;
+  codegen_->vf_uses_non_saturating_vcvt_ = false;
 }
 
 CodeGenTileLangAscend::VFModeScope::~VFModeScope() {
   codegen_->vf_mode_ = previous_mode_;
+  codegen_->vf_uses_non_saturating_vcvt_ = false;
 }
 
 void CodeGenTileLangAscend::Init(bool output_ssa) {
@@ -793,7 +808,7 @@ CodeGenTileLangAscend::CollectVFCaptures(const SBlockNode *op) const {
   return captures;
 }
 
-void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
+bool CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
                                            const ffi::Array<Var> &captures,
                                            const std::string &helper_name,
                                            const std::string &func_attrs,
@@ -839,12 +854,14 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
   std::ostringstream saved_main_stream;
   stream.swap(saved_main_stream);
   std::string helper_body;
+  bool uses_non_saturating_vcvt;
   {
     // VF mode governs only helper-body expression lowering. Capture setup and
     // the helper signature use the surrounding kernel ABI, so keeping them in
     // VF mode can change scalar capture types (for example fp8_e4_t).
     VFModeScope vf_mode_scope(this, vf_mode);
     this->VisitStmt(op->body);
+    uses_non_saturating_vcvt = vf_uses_non_saturating_vcvt_;
     helper_body = FixIndent(stream.str());
   }
   stream.str("");
@@ -906,6 +923,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
     }
   }
   decl_stream << ") {\n" << helper_body << "}\n\n";
+  return uses_non_saturating_vcvt;
 }
 
 void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
@@ -965,8 +983,20 @@ void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
     // Unrolling can clone a VF region while preserving its source index.
     std::string helper_name = name_supply_->FreshName(
         current_function_name_ + "_simd_vf_" + std::to_string(vf_idx));
-    EmitVFFunction(op, captures, helper_name, "__simd_vf__ inline void",
-                   VFMode::kSimd);
+    const bool uses_non_saturating_vcvt =
+        EmitVFFunction(op, captures, helper_name, "__simd_vf__ inline void",
+                       VFMode::kSimd);
+    std::string saved_ctrl;
+    if (uses_non_saturating_vcvt) {
+      // The hardware policy is shared by every instruction in this VF call.
+      saved_ctrl = name_supply_->FreshName("__tl_vcvt_saved_ctrl");
+      PrintIndent();
+      stream << "asc_sync();\n";
+      PrintIndent();
+      stream << "const auto " << saved_ctrl << " = get_ctrl();\n";
+      PrintIndent();
+      stream << "set_ctrl(sbitset0(" << saved_ctrl << ", 60));\n";
+    }
 
     PrintIndent();
     stream << helper_name << "(";
@@ -978,6 +1008,12 @@ void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
                                         : std::string(captures[i]->name_hint));
     }
     stream << ");\n";
+    if (!saved_ctrl.empty()) {
+      PrintIndent();
+      stream << "asc_sync();\n";
+      PrintIndent();
+      stream << "set_ctrl(" << saved_ctrl << ");\n";
+    }
     return;
   }
   if (op->name_hint == "SIMT_VF") {
@@ -1816,6 +1852,10 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   if (IsSimdOp(op, &simd_op_name)) {
     if (!IsInsideSimdVF()) {
       LOG(FATAL) << simd_op_name << " can only be emitted inside SimdVF";
+    }
+    // Observe vcvt before dispatch, including legalized MODE_MERGING calls.
+    if (!vf_uses_non_saturating_vcvt_ && IsNonSaturatingVcvt(op)) {
+      vf_uses_non_saturating_vcvt_ = true;
     }
   }
   if (op->op.same_as(builtin::bitwise_not()) && op->dtype.lanes() > 1) {
