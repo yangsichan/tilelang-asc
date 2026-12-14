@@ -23,7 +23,8 @@ inline void mesh_check(int status, const char *msg) {
 }
 #define TL_MESH_CHECK(expr) mesh_check(static_cast<int>(expr), #expr)
 
-inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_bytes) {
+inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_bytes,
+                             uint64_t *ctp_handles = nullptr) {
   Launch launch{};
   launch.rank = rank;
   launch.world = world;
@@ -45,6 +46,12 @@ inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_byte
     auto &d = desc[i];
     d.remoteRank = peer;
     d.channelProtocol = COMM_PROTOCOL_UB_MEM;
+#ifdef TL_ASCEND_COMM_RW
+    if (ctp_handles) {
+      d.channelProtocol = COMM_PROTOCOL_UBC_CTP;
+      d.notifyNum = 2;
+    }
+#endif
     bool found = false;
     for (uint32_t layer : graph) {
       CommLink *links{};
@@ -52,7 +59,7 @@ inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_byte
       TL_MESH_CHECK(HcclRankGraphGetLinks(comm, layer, rank, peer, &links, &count));
       mesh_require(links || !count, "invalid HCCL rank graph links");
       for (uint32_t j = 0; j < count; ++j) {
-        if (links[j].linkAttr.linkProtocol != COMM_PROTOCOL_UB_MEM) continue;
+        if (links[j].linkAttr.linkProtocol != d.channelProtocol) continue;
         d.localEndpoint = links[j].srcEndpointDesc;
         d.remoteEndpoint = links[j].dstEndpointDesc;
         found = true;
@@ -60,7 +67,7 @@ inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_byte
       }
       if (found) break;
     }
-    if (!found) throw std::runtime_error("no UB_MEM link to peer " + std::to_string(peer));
+    if (!found) throw std::runtime_error("no matching mesh link to peer " + std::to_string(peer));
   }
   TL_MESH_CHECK(HcclChannelAcquire(comm, COMM_ENGINE_AIV, desc.data(), desc.size(), channels.data()));
   for (int i = 0; i < world - 1; ++i) {
@@ -69,6 +76,7 @@ inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_byte
     TL_MESH_CHECK(HcclChannelGetHcclBuffer(comm, channels[i], &ptr, &bytes));
     const int peer = static_cast<int>(desc[i].remoteRank);
     mesh_require(ptr && bytes >= min_bytes, "invalid peer HCCL buffer");
+    if (ctp_handles) ctp_handles[peer] = static_cast<uint64_t>(channels[i]);
     window.peer[peer] = reinterpret_cast<uint64_t>(ptr);
     window.bytes = std::min(window.bytes, bytes);
   }

@@ -7,14 +7,14 @@
 using tl::dist_p0_mesh::Launch;
 using tl::dist_p0_mesh::Window;
 
-extern "C" int tl_mesh_windows(HcclComm comm, int rank, int world,
+static int mesh_windows(HcclComm comm, int rank, int world,
                                uint64_t *local, uint64_t *capacity, uint64_t *peers,
-                               char *error, size_t error_size) {
+                               char *error, size_t error_size, uint64_t *ctp) {
   try {
     tl::dist_p0_mesh::mesh_require(rank >= 0 && rank < world && world >= 2 &&
                                     world <= static_cast<int>(tl::dist_p0_mesh::kMaxRanks),
                                     "invalid mesh rank/world");
-    auto launch = tl::dist_p0_mesh::source_windows(comm, rank, world, 32);
+    auto launch = tl::dist_p0_mesh::source_windows(comm, rank, world, 32, ctp);
     const auto &window = launch.windows[0];
     *local = window.local;
     *capacity = window.bytes;
@@ -28,6 +28,20 @@ extern "C" int tl_mesh_windows(HcclComm comm, int rank, int world,
     return 1;
   }
 }
+
+extern "C" int tl_mesh_windows(HcclComm comm, int rank, int world,
+                               uint64_t *local, uint64_t *capacity, uint64_t *peers,
+                               char *error, size_t error_size) {
+  return mesh_windows(comm, rank, world, local, capacity, peers, error, error_size, nullptr);
+}
+
+#ifdef TL_ASCEND_COMM_RW
+extern "C" int tl_mesh_ctp_windows(HcclComm comm, int rank, int world,
+                                   uint64_t *local, uint64_t *capacity, uint64_t *peers,
+                                   char *error, size_t error_size, uint64_t *handles) {
+  return mesh_windows(comm, rank, world, local, capacity, peers, error, error_size, handles);
+}
+#endif
 
 extern "C" size_t tl_mesh_record_size() { return sizeof(Launch); }
 

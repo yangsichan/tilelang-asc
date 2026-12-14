@@ -21,15 +21,38 @@ _LAUNCH_ABI = 2
 
 @dataclass(frozen=True)
 class InitConfig:
-    transport: str
-    channel_init: str
-    queue_policy: str
+    """Legacy launch settings or the explicit protocol set of a standalone mesh."""
+
+    transport: str | None = None
+    channel_init: str | None = None
+    queue_policy: str | None = None
     library: str | Path | None = None
     rendezvous: Callable | None = field(default=None, repr=False)
     workspace_bytes: int = 65536
     timeout_ms: int = 15000
 
+    protocols: tuple[str, ...] | None = None
+    lanes: int = 1
+    comm_ub_bytes: int = 512
+    arena_bytes: int | None = None
+
+    def validate_mesh(self):
+        if (
+            self.protocols is None
+            or any(v is not None for v in (self.transport, self.channel_init, self.queue_policy, self.rendezvous))
+            or self.workspace_bytes != 65536
+        ):
+            raise ValueError("Use protocols with init_mesh and legacy Jetty settings with init")
+        if self.lanes != 1 or self.comm_ub_bytes != 512:
+            raise NotImplementedError("CommRW requires one lane and a 512-byte workspace")
+        if self.arena_bytes is not None and (type(self.arena_bytes) is not int or self.arena_bytes <= 0 or self.arena_bytes % 64):
+            raise ValueError("arena_bytes must be a positive multiple of 64")
+        if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:
+            raise ValueError("Invalid stream timeout")
+
     def validate(self):
+        if self.protocols is not None or self.arena_bytes is not None or self.lanes != 1 or self.comm_ub_bytes != 512:
+            raise ValueError("Standalone mesh settings require init_mesh")
         key = (self.transport, self.channel_init, self.queue_policy)
         if key not in {("ubc_ctp", "hccl_comm", "per_peer"), ("ubc_ctp", "hccl_comm", "ring_next")}:
             raise NotImplementedError(f"Unsupported explicit Host configuration: {key!r}")

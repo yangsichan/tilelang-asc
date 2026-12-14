@@ -31,6 +31,8 @@ class P0Source:
     remote_params: tuple[int, ...] = ()
     mixed: bool = False
     jetty_requires_validation: bool = False
+    protocols: tuple[str, ...] = ("ub_mem",)
+    plan: tuple[str, ...] = ()
 
 
 def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
@@ -77,13 +79,15 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                 unsupported.add(name)
             if name.startswith("tl.distributed.mc2_") and not mc2:
                 raise ValueError("MC2 operations require an explicit MC2 backend")
-            if mc2 and name.startswith("tl.distributed.") and not (
-                name.startswith("tl.distributed.mc2_") or name == "tl.distributed.region"
+            if (
+                mc2
+                and name.startswith("tl.distributed.")
+                and not (name.startswith("tl.distributed.mc2_") or name == "tl.distributed.region")
             ):
                 raise ValueError("MC2 pilot cannot mix AIV communication and MC2 tasks")
             if not jetty and name.startswith("tl.distributed.jetty_"):
                 raise ValueError("Explicit Jetty schedules require backend='jetty'")
-            if not jetty and name.startswith("tl.distributed.hcomm_"):
+            if not jetty and not mesh and name.startswith("tl.distributed.hcomm_"):
                 raise ValueError("Hcomm channel operations require backend='jetty' in this pilot")
             if (mesh or jetty) and name == "tl.distributed.remote":
                 region = node.args[0]
@@ -100,6 +104,31 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                         break
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
+        plan, protocols = (), ("ub_mem",)
+        if any(n.startswith("tl.distributed.v3_") for n in unsupported):
+            if not mesh:
+                raise ValueError("V3 requires a mesh launch")
+            from tilelang.ascend.transform.distributed_v3 import prepare_v3
+
+            kernel, protocols, plan = prepare_v3(kernel)
+            if "ub_ctp" in protocols and int(kernel.attrs["thread_extent"]["blockIdx.x"]) != 1:
+                raise ValueError("CommRW requires a single SQ owner (one block)")
+
+            def forbid_legacy(node):
+                if isinstance(node, tirx.Call) and isinstance(node.op, tvm.ir.Op):
+                    n = node.op.name
+                    if n in {"tl.distributed.get", "tl.distributed.wait"}:
+                        raise ValueError("V3 cannot use legacy Mesh scratch UB")
+
+            tirx.stmt_functor.post_order_visit(kernel.body, forbid_legacy)
+            unsupported = {
+                n
+                for n in unsupported
+                if not n.startswith("tl.distributed.v3_")
+                and n not in {"tl.distributed.hcomm_acquire", "tl.distributed.hcomm_poll", "tl.distributed.hcomm_read_signal"}
+            }
+            [(gvar, _)] = device.functions.items()
+            device = tvm.IRModule({gvar: kernel})
         if mc2:
             verify_mc2_protocol(kernel.body)
             [(gvar, _)] = device.functions.items()
@@ -135,6 +164,12 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             if source.count(include) != 1:
                 raise RuntimeError("Cannot select the AIV UB_MEM launch ABI")
             header = "distributed_mesh_abi" if mesh else "distributed_p0_aiv_ub_mem"
+            if plan:
+                header = "distributed_v3"
+                if "ub_ctp" in protocols:
+                    source = "#define TL_V3_COMM_RW 1\n" + source
+                if "batch_commit" in plan:
+                    source = "#define TL_V3_BATCH 1\n" + source
             source = source.replace(include, f"<tl_templates/ascend/{header}.h>")
             source = source.replace("ascend_gemm_l1<", "tl::dist_p0::GemmConservative<")
     return P0Source(
@@ -149,6 +184,8 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         tuple(sorted(remote_params)),
         mesh and "__mix__(1, 2)" in source,
         jetty and jetty_requires_validation,
+        protocols,
+        plan,
     )
 
 
@@ -201,6 +238,10 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
         sdk / "include" / "hcomm",
         sdk / "pkg_inc",
     ]
+    if artifact.plan and "ub_ctp" in artifact.protocols:
+        if not (ain / "hcomm/hcomm.h").is_file():
+            raise RuntimeError("CommRW requires CANN Hcomm device headers")
+        includes.insert(0, ain)
     if artifact.backend == "ain":
         includes.insert(includes.index(sdk / "include"), ain)
     options = [f"-I{path}" for path in includes]
@@ -210,7 +251,7 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
         # The SDK reads the scalar tiling buffer through its internal types.
         # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
         options.append("-fno-strict-aliasing")
-    jetty_921 = artifact.backend == "jetty" and (version == "9.2.1" or version.startswith("9.2.1."))
+    jetty_921 = (artifact.backend == "jetty" or bool(artifact.plan)) and (version == "9.2.1" or version.startswith("9.2.1."))
     if jetty_921 or (artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3.")):
         # These Bisheng/libstdc++ combinations reject constrained std::pair
         # assignment in CCE device compilation.

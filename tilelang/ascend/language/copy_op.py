@@ -309,6 +309,23 @@ def copy(  # noqa: A001
     Returns:
         tirx.PrimExpr | tirx.Stmt: A handle to the copy operation.
     """
+    from . import _communication as comm
+
+    if isinstance(comm._unwrap(src), comm._Remote):
+        from .comm_rw import remote_copy
+
+        if (
+            any(
+                x is not None
+                for x in (coalesced_width, l0_pitch, l2_cache_ctrl, unit_flag_ctrl, sub_blockid, pad_value, annotations, loop_layout)
+            )
+            or transpose
+            or data_select
+        ):
+            raise ValueError("Remote MTE2 copy does not support copy hints")
+        return remote_copy(src, dst)
+    if isinstance(comm._unwrap(dst), comm._Remote):
+        raise NotImplementedError("Remote MTE3 stores are not enabled")
     if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
         src_elems = prod(src.shape)
         dst_elems = prod(dst.shape)

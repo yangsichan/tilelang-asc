@@ -19,7 +19,7 @@ from .kernel import Kernel as LocalKernel, MixedKernel
 
 from tilelang.utils.language import to_buffer_region, to_tile_region
 
-_DATA_DTYPES = {"int32", "float32"}
+_DATA_DTYPES = {"int32", "float32", "float16", "bfloat16"}
 
 
 @dataclass(frozen=True)
@@ -114,7 +114,7 @@ def _region(value, *, signal):
     if signal and dtype != "uint64":
         raise TypeError("A signal slot must be uint64")
     if not signal and dtype not in _DATA_DTYPES:
-        raise TypeError("P0 data windows must be int32 or float32")
+        raise TypeError("Unsupported communication data type")
     analyzer = arith.Analyzer()
     for bound, dim in zip(r.region, r.buffer.shape):
         if any(analyzer.can_prove(c) for c in (bound.min < 0, bound.extent < 0, bound.min + bound.extent > dim)):

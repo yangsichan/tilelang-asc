@@ -58,6 +58,9 @@ function(tilelang_add_ascend_distributed_host)
   # SDK provides the separate resource library and channel header.
   find_library(sdk_hccl_v2 NAMES hccl_v2 PATHS "${sdk}/lib64" "${sdk}/lib"
     NO_DEFAULT_PATH NO_CACHE)
+  if(EXISTS "${sdk}/asc/include/comm_api/aicore/hcomm/hcomm.h")
+    target_compile_definitions(tilelang_ascend_distributed_host PRIVATE TL_ASCEND_COMM_RW=1)
+  endif()
   if(sdk_hccl_v2)
     add_library(tilelang_ascend_jetty_host SHARED "${runtime}/_jetty_native.cpp")
     target_include_directories(tilelang_ascend_jetty_host PRIVATE

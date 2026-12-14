@@ -5,13 +5,37 @@ from dataclasses import dataclass
 from tvm import arith, tirx
 from tvm.script import tirx as _T
 
-from . import _communication as _impl
+from . import _communication as _impl, comm_rw as _rw
+from .comm_rw import comm_batch
 from ._communication import get, put, rank, remote, signal, wait_signal, world_size
 
 __all__ = (
-    "rank", "world_size", "remote", "get", "put", "wait", "signal",
-    "wait_signal", "read_signal", "quiet", "channel", "read", "write", "release", "notify",
-    "poll", "acquire", "queue", "enqueue_read", "enqueue_write", "enqueue_signal", "commit",
+    "write_value",
+    "comm_batch",
+    "drain",
+    "write_notify",
+    "rank",
+    "world_size",
+    "remote",
+    "get",
+    "put",
+    "wait",
+    "signal",
+    "wait_signal",
+    "read_signal",
+    "quiet",
+    "channel",
+    "read",
+    "write",
+    "release",
+    "notify",
+    "poll",
+    "acquire",
+    "queue",
+    "enqueue_read",
+    "enqueue_write",
+    "enqueue_signal",
+    "commit",
 )
 
 
@@ -52,8 +76,14 @@ def queue(slot, *, owner, exclusive=True):
     return _T.meta_var(_Queue(slot, owner))
 
 
-def channel(peer, *, queue=None):
+def channel(peer, *, queue=None, protocol=None, workspace=None, owner=None, lane=0):
     """Select a logical peer channel; this does not reserve a physical SQ."""
+    if owner is not None or lane != 0:
+        raise NotImplementedError("Only the default exclusive owner on lane 0 is available")
+    if protocol is not None or workspace is not None:
+        if protocol != "ub_ctp" or queue is not None:
+            raise ValueError("CommRW requires ub_ctp and cannot bind a Jetty queue")
+        return _rw.channel(peer, workspace)
     ch = _impl._Channel(_impl._integer(peer, "int32", "peer", 0, 2**31 - 1))
     if queue is None:
         return _T.meta_var(ch)
@@ -95,6 +125,8 @@ def enqueue_signal(ch, remote_flag, epoch):
 def commit(q):
     """Publish the staged prefix of the single supported logical queue."""
     q = _impl._unwrap(q)
+    if isinstance(q, (_rw.Channel, _rw.Batch)):
+        return _rw.control("commit", q)
     if not isinstance(q, _Queue):
         raise TypeError("T.commit expects a T.queue handle")
     # The verifier replaces the static slot with the exact SSA Work sequence
@@ -102,18 +134,48 @@ def commit(q):
     _T.evaluate(_impl._call("jetty_commit_batch", "void", tirx.const(q.slot, "int32")))
 
 
-def read(ch, remote_src, dst):
+def read(ch, remote_src, dst, *, commit=None):
     """Submit a channel read. Wait and acquire before consuming dst."""
+    if isinstance(_impl._unwrap(ch), _rw.Channel):
+        return _rw.transfer("read", ch, remote_src, dst, commit)
+    if commit is not None:
+        raise TypeError("commit requires an explicit CommRW channel")
     return _impl._read("hcomm_read", _channel_region(ch, remote_src), dst)
 
 
-def write(ch, src, remote_dst):
+def write(ch, src, remote_dst, *, commit=None):
     """Submit a channel write."""
+    if isinstance(_impl._unwrap(ch), _rw.Channel):
+        return _rw.transfer("write", ch, remote_dst, src, commit)
+    if commit is not None:
+        raise TypeError("commit requires an explicit CommRW channel")
     return _impl._write("hcomm_write", src, _channel_region(ch, remote_dst))
+
+
+def write_value(ch, target, value, *, commit=True):
+    """Immediately submit one uint64 write. No payload ordering is implied."""
+    ch = _impl._unwrap(ch)
+    if not isinstance(ch, _rw.Channel) or ch.batch or commit is not True:
+        raise ValueError("write_value requires an ordinary committed CommRW channel")
+    dest = _rw._peer(ch, target, signal=True)
+    _rw.emit(
+        "write_value", _rw.access_ptr(ch.workspace, "rw"), _impl._operand(dest, "w"), _impl._integer(value, "uint64", "value", 0, 2**64 - 1)
+    )
 
 
 def notify(ch, remote_flag, epoch):
     """Submit a channel notification with no implicit write dependency."""
+    channel_ref = _impl._unwrap(ch)
+    if isinstance(channel_ref, _rw.Channel):
+        if channel_ref.batch:
+            raise ValueError("notify requires an ordinary channel")
+        flag = _rw._peer(channel_ref, remote_flag, signal=True)
+        return _rw.emit(
+            "notify",
+            _rw.access_ptr(channel_ref.workspace, "rw"),
+            _impl._operand(flag, "w"),
+            _impl._integer(epoch, "uint64", "epoch", 1, 2**64 - 1),
+        )
     return _notify("hcomm_notify", _channel_region(ch, remote_flag, signal=True), epoch)
 
 
@@ -123,8 +185,14 @@ def _notify(name, remote_flag, epoch):
     return _impl._submit(name, _impl._operand(flag, "w"), epoch, peer=flag.peer)
 
 
-def release(*, after):
+def release(ch=None, *, after=None):
     """Order a write or tuple of writes to one peer, without publishing a signal."""
+    if ch is not None:
+        channel_ref = _impl._unwrap(ch)
+        if after is not None or not isinstance(channel_ref, _rw.Channel) or channel_ref.batch:
+            raise TypeError("V3 release requires one ordinary CommRW channel")
+        # 9.2.1 has no weaker primitive proving publication for this channel.
+        return drain(ch)
     after = _impl._unwrap(after)
     writes = after if isinstance(after, tuple) else (after,)
     first = _impl._unwrap(writes[0]) if writes else None
@@ -133,9 +201,7 @@ def release(*, after):
     writes = _impl._write_dependencies(first.destination, writes, operation="T.release(after=...)")
     # The release effect uses its first operand only for the target peer;
     # the original TIR takes a remote descriptor, not necessarily a flag.
-    _T.evaluate(
-        _impl._call("hcomm_release", "void", _impl._operand(first.destination, "w"), *(w.token for w in writes))
-    )
+    _T.evaluate(_impl._call("hcomm_release", "void", _impl._operand(first.destination, "w"), *(w.token for w in writes)))
 
 
 def poll(flag, epoch):
@@ -145,8 +211,10 @@ def poll(flag, epoch):
     _T.evaluate(_impl._call("hcomm_poll", "void", _impl.to_tile_region(slot, "r"), epoch))
 
 
-def acquire(*regions):
+def acquire(*regions, consumer="scalar"):
     """Make exclusively owned clean local data visible after completion."""
+    if consumer != "scalar":
+        raise NotImplementedError("Only scalar cache acquisition is supported")
     if not regions:
         raise ValueError("T.acquire requires at least one local data region")
     for value in regions:
@@ -167,3 +235,15 @@ def quiet(*, peer=None):
     else:
         peer = _impl._integer(peer, "int32", "peer", 0, 2**31 - 1)
     _T.evaluate(_impl._call("hcomm_quiet", "void", peer))
+
+
+def drain(ch):
+    """Wait for already committed CommRW transfers, without publishing a staged tail."""
+    _rw.control("drain", ch)
+
+
+def write_notify(ch, src, remote_dst, *, signal, epoch, commit=None):
+    """Issue one committed CommRW write with a same-peer notification."""
+    if commit is not None and commit is not True:
+        raise NotImplementedError("Write-with-notify requires immediate commit")
+    _rw.transfer("write_notify", ch, remote_dst, src, True, signal, epoch)

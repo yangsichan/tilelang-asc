@@ -623,17 +623,18 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_cooperative_groups = false;
   int vector_count = 2;
   bool incompatible_p0 = false, requires_relaxed = false;
+  const bool v3 = f->HasNonzeroAttr("tl.distributed.v3");
   bool single_aiv_regions = true;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
     if (const auto *alloc = n.as<AllocBufferNode>()) {
       auto scope = GetPtrStorageScope(alloc->buffer->data);
-      incompatible_p0 |= scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__";
+      incompatible_p0 |= !v3 && (scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__");
     }
     if (const auto *attr = n.as<AttrStmtNode>()) {
       incompatible_p0 |= attr->attr_key == tirx::attr::pragma_import_c;
     }
     if (const auto *block = n.as<SBlockNode>()) {
-      incompatible_p0 |= block->name_hint == "SIMD_VF" || block->name_hint == "SIMT_VF";
+      incompatible_p0 |= (!v3 && block->name_hint == "SIMD_VF") || block->name_hint == "SIMT_VF";
       if (block->name_hint == "CUBE")
         has_cube = true;
       else if (block->name_hint == "VECTOR") {
@@ -1963,8 +1964,10 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
     const auto *type = ptr->element_type.as<PrimTypeNode>();
     ICHECK(type && (type->dtype == DataType::Int(32) ||
                     type->dtype == DataType::Float(32) ||
-                    type->dtype == DataType::UInt(64)))
-        << "Distributed P0 expects int32/float32 data or uint64 signals";
+                    type->dtype == DataType::UInt(64) ||
+                    type->dtype == DataType::Float(16) ||
+                    type->dtype == DataType::BFloat(16)))
+        << "Unsupported distributed element type";
     os << "tl::dist_p0::Region{" << param->second << ", " << type->dtype.bytes()
        << ", static_cast<uint64_t>(" << PrintExpr(op->args[1])
        << "), static_cast<uint64_t>(" << PrintExpr(op->args[2]) << ")}";
@@ -2001,7 +2004,22 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
        << (element->dtype.is_float() ? "FP32" : "INT32") << ")";
     return true;
   }
-  const char *method = name == "mc2_commit" ? "Commit"
+  const char *method = name == "v3_pull" ? "Pull"
+                       : name == "v3_read" ? "Read"
+                       : name == "v3_write" ? "Write"
+                       : name == "v3_commit" ? "Commit"
+                       : name == "v3_drain" ? "Drain"
+                       : name == "v3_notify" ? "Notify"
+                       : name == "v3_write_notify" ? "WriteNotify"
+                       : name == "v3_acquire" ? "Acquire"
+                       : name == "v3_write_value" ? "WriteValue"
+                       : name == "v3_read_signal" ? "ReadSignal"
+                       : name == "v3_batch_read" ? "BatchRead"
+                       : name == "v3_batch_write" ? "BatchWrite"
+                       : name == "v3_batch_commit" ? "BatchCommit"
+                       : name == "v3_batch_drain" ? "BatchDrain"
+                       : name == "v3_poll" ? "Poll"
+                       : name == "mc2_commit" ? "Commit"
                        : name == "mc2_wait" ? "Wait"
                        : name == "jetty_read"     ? "EnqueueRead"
                        : name == "jetty_write"  ? "EnqueueWrite"

@@ -65,6 +65,22 @@ TL_DIST_OP("mc2_all_gather", 2, kOpaque);
 TL_DIST_OP("mc2_commit", 1, kOpaque);
 TL_DIST_OP("mc2_wait", 1, kOpaque);
 
+TL_DIST_OP("v3_pull", 2, kOpaque);
+TL_DIST_OP("v3_read", 4, kOpaque);
+TL_DIST_OP("v3_write", 4, kOpaque);
+TL_DIST_OP("v3_commit", 2, kOpaque);
+TL_DIST_OP("v3_drain", 2, kOpaque);
+TL_DIST_OP("v3_notify", 3, kOpaque);
+TL_DIST_OP("v3_write_notify", 5, kOpaque);
+TL_DIST_OP("v3_acquire", 1, kOpaque);
+TL_DIST_OP("v3_write_value", 3, kOpaque);
+TL_DIST_OP("v3_read_signal", 1, kOpaque);
+TL_DIST_OP("v3_batch_read", 3, kOpaque);
+TL_DIST_OP("v3_batch_write", 3, kOpaque);
+TL_DIST_OP("v3_batch_commit", 2, kOpaque);
+TL_DIST_OP("v3_batch_drain", 2, kOpaque);
+TL_DIST_OP("v3_poll", 2, kOpaque);
+
 #undef TL_DIST_OP
 } // namespace tl
 } // namespace tvm

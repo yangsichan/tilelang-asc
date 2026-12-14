@@ -117,19 +117,33 @@ def _stream_on_device(stream, device):
     return _stream_handle(stream)
 
 
-def init_mesh(devices, mesh_shape, *, library=None):
-    """Initialize a standalone UB_MEM mesh on the selected CANN runtime."""
+def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None):
+    """Initialize a standalone rank mesh on the selected CANN runtime."""
     with _lock:
         if _world is not None:
             raise RuntimeError("Finalize the active legacy world before initializing a standalone mesh")
-        return _init_mesh(devices, mesh_shape, library=library)
+        if config is not None:
+            if not isinstance(config, InitConfig) or library is not None or protocols is not None:
+                raise TypeError("Pass a single dist.InitConfig or explicit mesh keyword arguments")
+            config.validate_mesh()
+            return _init_mesh(
+                devices,
+                mesh_shape,
+                library=config.library,
+                protocols=config.protocols,
+                arena_bytes=config.arena_bytes,
+                timeout_ms=config.timeout_ms,
+            )
+        return _init_mesh(devices, mesh_shape, library=library, protocols=("ub_mem",) if protocols is None else protocols)
 
 
-def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False):
+def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False, strict=True):
     """Compile locally. Jetty reads the domain size at launch unless explicitly specialized."""
     from ._jetty import _compile_jetty
     from ._mesh import _compile_mesh
 
+    if strict is not True:
+        raise NotImplementedError("Distributed compilation has no implicit protocol fallback")
     if isinstance(ctx, MeshContext):
         if specialize_world_size:
             raise ValueError("Mesh geometry is already static in the PrimFunc")
@@ -227,12 +241,14 @@ def _allocate(shape, dtype, *, signal, ctx=None):
         return tensor
 
 
-def alloc_window(shape, dtype, *, ctx=None, mesh=None):
+def alloc_window(shape, dtype, *, ctx=None, mesh=None, protocols=None):
     """Allocate a peer-visible window. Legacy callers allocate in matching rank order."""
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
     if isinstance(ctx, MeshContext):
         mesh, ctx = ctx, None
+    if protocols is not None and (mesh is None or set(protocols) != set(mesh.protocols)):
+        raise ValueError("Mesh windows use the complete protocol set of their registered arena")
     if mesh is not None:
         return mesh._buffer(shape, dtype, shared=True)
     return _allocate(shape, dtype, signal=False, ctx=ctx)
@@ -267,7 +283,19 @@ def launch(kernel, *args, ctx=None, stream=None, mesh=None):
 def alloc_signal(shape, *, ctx=None):
     """Allocate a symmetric uint64 window with zero-initialized counters."""
     if isinstance(ctx, MeshContext):
-        raise NotImplementedError("signal is not supported by the UB_MEM Pull-only mesh backend")
+        if "ub_ctp" not in ctx.protocols:
+            raise NotImplementedError("signal is not supported by the UB_MEM Pull-only mesh backend")
+        import numpy as np
+
+        buf = ctx._buffer(shape, "uint64", shared=True)
+        try:
+            zeros = np.zeros(buf.shape, dtype=np.uint64)
+            for rank in range(len(ctx.devices)):
+                buf.copy_from(rank, zeros)
+        except Exception:
+            ctx._close_buffer(buf)
+            raise
+        return buf
     return _allocate(shape, "uint64", signal=True, ctx=ctx)
 
 

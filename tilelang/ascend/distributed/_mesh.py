@@ -1,11 +1,11 @@
-"""Standalone, single-process CANN Host runtime for AOT Pull kernels."""
+"""Standalone, single-process CANN Host runtime for AOT mesh kernels."""
 
 from __future__ import annotations
 
 import ctypes as C
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import prod
 from pathlib import Path
 from threading import RLock
@@ -19,7 +19,7 @@ _P, _I, _U, _Q, _S = C.c_void_p, C.c_int32, C.c_uint32, C.c_uint64, C.c_size_t
 _OUT = C.POINTER(_P)
 _MAX = 16
 _ALIGN = 32
-_DTYPES = {"float32", "int32"}
+_DTYPES = {"float32", "int32", "float16", "bfloat16", "uint64"}
 # Checked against the CANN 9.1 acl_rt.h ABI.
 _CUBE_CORES, _VECTOR_CORES = 102, 201
 _NORMAL_ONLY, _HOST_TO_DEVICE, _DEVICE_TO_HOST = 2, 1, 2
@@ -64,6 +64,7 @@ class _Native:
         self.comm_destroy = _bind(hccl, "HcclCommDestroy", _P)
         self.rank = _bind(hccl, "HcclGetRankId", _P, C.POINTER(_U))
         self.size = _bind(hccl, "HcclGetRankSize", _P, C.POINTER(_U))
+        self._shim = shim
         self._windows = shim.tl_mesh_windows
         self._windows.argtypes = (_P, _I, _I, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q), _P, _S)
         self._windows.restype = _I
@@ -71,6 +72,19 @@ class _Native:
         shim.tl_mesh_record_size.argtypes = ()
         shim.tl_mesh_record_size.restype = _S
         self.record_size = shim.tl_mesh_record_size()
+
+    def ctp_windows(self, comm, rank, size):
+        if not hasattr(self._shim, "tl_mesh_ctp_windows"):
+            raise RuntimeError("Rebuild the Ascend mesh host library with CANN CommRW support")
+        fn = self._shim.tl_mesh_ctp_windows
+        fn.argtypes = (*self._windows.argtypes, C.POINTER(_Q))
+        fn.restype = _I
+        local, capacity = _Q(), _Q()
+        peers, handles = (_Q * size)(), (_Q * size)()
+        error = C.create_string_buffer(512)
+        if fn(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error), handles):
+            raise RuntimeError(f"rank {rank} CTP: {error.value.decode(errors='replace')}")
+        return local.value, capacity.value, tuple(peers), tuple(handles)
 
     def windows(self, comm, rank, size):
         local, capacity, peers = _Q(), _Q(), (_Q * size)()
@@ -92,7 +106,7 @@ class MeshBuffer:
 
     @property
     def nbytes(self):
-        return prod(self.shape) * 4
+        return prod(self.shape) * np.dtype(self.dtype).itemsize
 
     def copy_from(self, rank, array):
         """Synchronously publish one rank's contiguous CPU NumPy array."""
@@ -117,6 +131,20 @@ class MeshKernel:
     _parameters: tuple
     _remote: frozenset[str]
     _mixed: bool
+    protocols: tuple[str, ...] = ("ub_mem",)
+    _plan: tuple = ()
+
+    def dump_plan(self):
+        """Static sites before control flow expansion, not dynamic invocation counts."""
+        return dict(
+            protocols=self.protocols,
+            blocks=self.blocks,
+            mixed=self._mixed,
+            operations=self._plan,
+            comm_workspace_bytes=512 if "ub_ctp" in self.protocols else 0,
+            waits=tuple(op for op in self._plan if op in {"drain", "batch_drain", "poll"}),
+            explicit_commits=sum(op in {"commit", "batch_commit"} for op in self._plan),
+        )
 
 
 @dataclass(eq=False)
@@ -191,14 +219,43 @@ class Mesh:
         def connect(rank):
             dev, comm = self._comms[rank]
             n.device(dev)
-            return n.windows(comm, rank, size)
+            if "ub_mem" in self.protocols:
+                mem = n.windows(comm, rank, size)
+            if "ub_ctp" not in self.protocols:
+                return mem
+            ctp = n.ctp_windows(comm, rank, size)
+            if "ub_mem" not in self.protocols:
+                return ctp
+            if mem[0] != ctp[0]:
+                raise RuntimeError("CTP and MEM did not map the same local HCCL buffer")
+            return mem[0], min(mem[1], ctp[1]), mem[2], ctp[3], ctp[2]
 
         with ThreadPoolExecutor(max_workers=size) as pool:
             self._windows = tuple(pool.map(connect, range(size)))
-        for rank, (local, cap, peers) in enumerate(self._windows):
+        for rank, (local, cap, peers, *_) in enumerate(self._windows):
+            if "ub_ctp" in self.protocols:
+                handles = self._windows[rank][3]
+                bases = self._windows[rank][-1] if len(self._windows[rank]) == 5 else peers
+                if any(not handles[i] or not bases[i] or bases[i] % _ALIGN for i in range(size) if i != rank):
+                    raise RuntimeError(f"rank {rank}: invalid CTP handle or address")
             if cap < _ALIGN or not local or local % _ALIGN or any(p == 0 or p % _ALIGN for i, p in enumerate(peers) if i != rank):
-                raise RuntimeError(f"rank {rank}: invalid UB_MEM window address or capacity")
-        self._records = tuple(self._allocate(dev, n.record_size) for dev in self.devices)
+                raise RuntimeError(f"rank {rank}: invalid mesh window address or capacity")
+        capacity = min(w[1] for w in self._windows)
+        if self._arena_bytes is None:
+            self._arena_bytes = capacity
+        elif self._arena_bytes > capacity:
+            raise MemoryError("Requested arena exceeds HCCL window capacity")
+        # The optional V3 suffix contains handles, CTP peer bases and local arena base.
+        suffix = (2 * _MAX + 1) * 8 if "ub_ctp" in self.protocols else 0
+        self._records = tuple(self._allocate(dev, n.record_size + suffix) for dev in self.devices)
+        if suffix:
+            for dev, ptr, window in zip(self.devices, self._records, self._windows):
+                n.device(dev)
+                table = (_Q * (2 * _MAX + 1))()
+                table[:size] = window[3]
+                table[_MAX : _MAX + size] = window[-1] if len(window) == 5 else window[2]
+                table[-1] = window[0]
+                n.copy(ptr + n.record_size, suffix, table, suffix, _HOST_TO_DEVICE)
 
     def _require(self, *, idle=False):
         if self._closed or self._poisoned:
@@ -219,21 +276,29 @@ class Mesh:
             shape = tuple(shape)
             if not shape or any(type(i) is not int or i < 1 for i in shape):
                 raise ValueError("Expected a positive static buffer shape")
+            if str(dtype) == "bfloat16":
+                try:
+                    import ml_dtypes
+                except ImportError as exc:
+                    raise RuntimeError("Mesh bfloat16 buffers require ml_dtypes") from exc
+                dtype = ml_dtypes.bfloat16
             dtype = np.dtype(dtype).name
             if dtype not in _DTYPES:
-                raise TypeError("Mesh P0 supports float32 and int32 buffers")
-            nbytes = prod(shape) * 4
+                raise TypeError("Unsupported mesh dtype")
+            nbytes = prod(shape) * np.dtype(dtype).itemsize
             if nbytes > 2**63 - 1:
                 raise OverflowError("Mesh buffer too large")
             if shared:
-                aligned = (nbytes + _ALIGN - 1) // _ALIGN * _ALIGN
+                # Do not let a small signal share a cache line with a payload.
+                align = 64 if "ub_ctp" in self.protocols else _ALIGN
+                aligned = (nbytes + align - 1) // align * align
                 # Deterministic first-fit arena; same offset in every rank's window.
                 cursor = 0
                 for off, occupied in sorted(self._arena.values()):
                     if cursor + aligned <= off:
                         break
                     cursor = off + occupied
-                if cursor + aligned > min(w[1] for w in self._windows):
+                if cursor + aligned > self._arena_bytes:
                     raise MemoryError("Insufficient HCCL buffer capacity for this mesh window")
                 pointers = tuple(w[0] + cursor for w in self._windows)
                 buf = MeshBuffer(self, shape, dtype, pointers, cursor)
@@ -294,6 +359,8 @@ class Mesh:
             if not isinstance(kernel, MeshKernel):
                 raise TypeError("Expected a kernel from dist.compile_mesh")
             spec = kernel
+            if not set(kernel.protocols).issubset(self.protocols):
+                raise ValueError("Mesh missing required protocols")
             if spec.mesh_shape != self.shape:
                 raise ValueError("Compiled mesh shape does not match runtime mesh")
             _check_blocks(spec.blocks, kernel._mixed, self._limits)
@@ -312,6 +379,8 @@ class Mesh:
                 raise ValueError("Aliased arguments are not supported by this P0 launcher")
             size = len(self.devices)
             order = tuple(bindings[name] for name in spec.device_params)
+            if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in spec.region_params):
+                raise ValueError("CTP communication regions require registered windows")
             count = len(order)
             work = MeshWork(self)
             try:
@@ -343,7 +412,7 @@ class Mesh:
         for dev, stream in self._streams:
             try:
                 self._n.device(dev)
-                self._n.sync(stream, 10000)
+                self._n.sync(stream, self._timeout_ms)
             except Exception as exc:
                 failures.append(exc)
         if failures:
@@ -430,14 +499,20 @@ def require_no_standalone_mesh():
             raise RuntimeError("Finalize the standalone mesh before initializing a legacy world")
 
 
-def init_mesh(devices, mesh_shape, *, library=None):
+def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), arena_bytes=None, timeout_ms=10000):
     """Start one experimental standalone mesh. Do not mix with another ACL owner."""
     global _owner
     with _owner_lock:
         if _owner is not None:
             raise RuntimeError("A standalone mesh is already active in this process")
         devices, shape = _geometry(devices, mesh_shape)
+        protocols = tuple(protocols)
+        if not protocols or not set(protocols) <= {"ub_mem", "ub_ctp"}:
+            raise ValueError("Expected ub_mem and/or ub_ctp")
         mesh = Mesh(devices, shape, _Native(library))
+        mesh.protocols = protocols
+        mesh._arena_bytes = arena_bytes
+        mesh._timeout_ms = timeout_ms
         _owner = mesh
         try:
             mesh._start()
@@ -464,7 +539,7 @@ def finalize_mesh(mesh):
 
 
 def compile_mesh(func, *, output=None):
-    """Compile a static Pull kernel and retain its original Python argument ABI."""
+    """Compile a static mesh kernel and retain its original Python argument ABI."""
     return _compile_mesh(func, output=output)
 
 
@@ -485,6 +560,8 @@ def _compile_mesh(func, *, output=None, mesh=None):
 
     artifact = export_source(func, backend="aiv_ub_mem_mesh")
     if mesh is not None:
+        if not set(artifact.protocols).issubset(mesh.protocols):
+            raise ValueError("Compiled kernel needs unavailable mesh protocols")
         # Mesh coordinates and buffer extents are already static in the PrimFunc.
         if artifact.mesh_shape != shape:
             raise ValueError(f"Kernel mesh {artifact.mesh_shape} does not match context mesh {shape}")
@@ -504,7 +581,7 @@ def _compile_mesh(func, *, output=None, mesh=None):
         if offset or (strides and strides != tuple(prod(shape[i + 1 :]) for i in range(len(shape)))):
             raise ValueError("Mesh P0 requires zero-offset compact row-major buffers")
         if not shape or min(shape) < 1 or dtype not in _DTYPES:
-            raise ValueError("Only static nonempty float32/int32 buffers are supported")
+            raise ValueError("Expected a supported mesh dtype with positive static dimensions")
         specs.append((name, shape, dtype))
     if len(specs) > _MAX or len(set(artifact.device_params)) != len(specs) or set(artifact.device_params) != {p[0] for p in specs}:
         raise ValueError("Mesh P0 cannot map the original buffers to the device ABI")
@@ -523,13 +600,16 @@ def _compile_mesh(func, *, output=None, mesh=None):
         remote,
         artifact.mixed,
     )
+    if artifact.plan:
+        kernel = replace(kernel, protocols=artifact.protocols, _plan=artifact.plan)
     if output is not None:
         path = Path(output)
         path.write_bytes(binary)
         path.with_suffix(path.suffix + ".json").write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2 if kernel._plan else 1,
+                    **({"protocols": kernel.protocols, "plan": kernel._plan} if kernel._plan else {}),
                     "backend": "aiv_ub_mem_mesh",
                     "binary_sha256": hashlib.sha256(binary).hexdigest(),
                     "symbol": kernel.symbol,
@@ -580,12 +660,12 @@ def load_mesh(path):
     path = Path(path)
     binary = path.read_bytes()
     manifest = json.loads(path.with_suffix(path.suffix + ".json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("version") != 1 or manifest.get("backend") != "aiv_ub_mem_mesh":
+    if not isinstance(manifest, dict) or manifest.get("version") not in (1, 2) or manifest.get("backend") != "aiv_ub_mem_mesh":
         raise ValueError("Unsupported mesh artifact version or backend")
     if hashlib.sha256(binary).hexdigest() != manifest.get("binary_sha256"):
         raise ValueError("AIBIN and mesh manifest digest mismatch")
     try:
-        return _validate_kernel(
+        kernel = _validate_kernel(
             manifest["symbol"],
             tuple(manifest["mesh_shape"]),
             manifest["blocks"],
@@ -596,5 +676,16 @@ def load_mesh(path):
             frozenset(manifest["remote"]),
             manifest["mixed"],
         )
+        if manifest["version"] == 2:
+            paths, plan = tuple(manifest["protocols"]), tuple(manifest["plan"])
+            required = set()
+            if "pull" in plan:
+                required.add("ub_mem")
+            if set(plan) - {"pull", "acquire", "poll", "read_signal"}:
+                required.add("ub_ctp")
+            if not paths or set(paths) != required or "ub_ctp" in paths and kernel.blocks != 1:
+                raise ValueError("Invalid mesh protocol metadata")
+            kernel = replace(kernel, protocols=paths, _plan=plan)
+        return kernel
     except (KeyError, TypeError, OverflowError) as exc:
         raise ValueError("Malformed mesh manifest") from exc
