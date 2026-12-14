@@ -30,7 +30,6 @@ __all__ = [
     "wait",
     "init_mesh",
     "compile_mesh",
-    "compile_kernel",
     "compile_jetty",
     "jetty_root_info",
     "load_mesh",
@@ -123,26 +122,6 @@ def init_mesh(devices, mesh_shape, *, library=None):
         if _world is not None:
             raise RuntimeError("Finalize the active legacy world before initializing a standalone mesh")
         return _init_mesh(devices, mesh_shape, library=library)
-
-
-def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False):
-    """Compile locally. Jetty reads the domain size at launch unless explicitly specialized."""
-    from ._jetty import _compile_jetty
-    from ._mesh import _compile_mesh
-
-    if isinstance(ctx, MeshContext):
-        if specialize_world_size:
-            raise ValueError("Mesh geometry is already static in the PrimFunc")
-        if experimental:
-            raise ValueError("experimental is only supported for Jetty")
-        return _compile_mesh(func, mesh=ctx)
-
-    with _lock:
-        if not isinstance(ctx, _JettyWorld) or ctx is not _world:
-            raise ValueError("Expected an active Jetty or standalone mesh context")
-        ctx.require()
-        world_size = ctx.size if specialize_world_size else None
-    return _compile_jetty(func, experimental=experimental, world_size=world_size)
 
 
 def init(*, stream=None, config=None):

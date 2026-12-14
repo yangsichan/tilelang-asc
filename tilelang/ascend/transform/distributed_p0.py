@@ -14,19 +14,6 @@ def _op_name(node):
     return node.op.name if isinstance(node, tirx.Call) and isinstance(node.op, ir.Op) else ""
 
 
-def specialize_world_size(func: tirx.PrimFunc, world_size: int) -> tirx.PrimFunc:
-    """Resolve the domain size before lowering, keeping rank dynamic."""
-    if not isinstance(func, tirx.PrimFunc):
-        raise TypeError("Expected a distributed PrimFunc")
-
-    def fold(node):
-        if _op_name(node) == _PREFIX + "world_size":
-            return tirx.const(world_size, node.dtype)
-
-    body = tirx.stmt_functor.ir_transform(func.body, None, fold, ["tirx.Call"])
-    return func.with_body(body)
-
-
 def _lower_region(arg, *, remotely_mutable=False):
     """Turn an element region into an address descriptor, not a scalar load."""
     if _op_name(arg) != "tl.region":

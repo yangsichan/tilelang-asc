@@ -27,22 +27,17 @@ python examples/ascend/p0_communication/ag_gemm_2card.py --devices 0 1
 ```
 
 The script initializes an owned UB_MEM mesh, compiles the TileLang kernels for
-that context, checks a device-side peer copy, then launches
+its static shape, checks a device-side peer copy, then launches
 AllGather + GEMM and compares every rank output against a CPU reference.
 No C++ executable, per-operator Host library, or prebuilt AIBIN is required.
 The native adapter does not build or launch arbitrary Host code. The selected
 CANN runtime must match the SDK used to build TileLang; a compatible peer link
 and a successful HCCL channel initialization are still required.
 
-### Compile for an initialized communication domain
+### Compile a distributed kernel and bind it at launch
 
-`dist.compile_kernel(func, ctx=ctx)` takes a distributed PrimFunc. For example,
-the default BF16 Combine ring computes its peer as `(T.rank() + 1) % T.world_size()`.
-
-```python
-ctx = dist.init(config=cfg)  # after configure_hccl on each rank
-exchange = dist.compile_kernel(transfer(acquire=False), ctx=ctx, experimental=True)
-```
+Compile the PrimFunc with `dist.compile_jetty` or `dist.compile_mesh`.
+Pass the communication domain to `dist.launch(kernel, *windows, ctx=ctx)`.
 
 Jetty reads `T.world_size()` at runtime by default. The same image can be
 bound in another supported domain when its window and peer requirements match.
@@ -55,13 +50,12 @@ resolver does not use branch conditions to discard unreachable accesses.
 Rebuild both the Jetty Host library and device images for the updated launch ABI.
 Rank, device IDs, addresses and channel handles remain runtime values.
 
-Pass `specialize_world_size=True` to `dist.compile_kernel` to fold the Jetty
-domain size into the image. Only bind that image to domains of the same size.
-
-For standalone Mesh, use `mesh.shape` when constructing the PrimFunc. Its
-coordinates and buffer shapes are already static by the time compilation starts.
-Compilation is local. Coordinate failures before collective launch. The offline
-`compile_mesh` and `compile_jetty` entry points remain available.
+The experimental flag opts in to hardware-validation-only operations such as
+Jetty Read. Compilation is local to the calling process. Coordinate errors
+before collective launch.
+The BF16 example uses the offline `dist.compile_jetty` entry point to send one
+device image to all ranks. For standalone Mesh, use `dist.compile_mesh` with
+the static mesh geometry in the PrimFunc.
 
 On a shared server, if HCCL reports that its default NPU listener (16666)
 is already bound, select process-local dynamic NPU ports. For example, the

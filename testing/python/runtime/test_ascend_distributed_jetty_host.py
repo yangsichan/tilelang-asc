@@ -187,6 +187,8 @@ def test_default_adapter_and_in_memory_launch(configure):
     buf = dist.alloc_window((16,), "int32", ctx=ctx)
     kernel = dist.JettyKernel(b"image", (((16,), "int32"),))
     try:
+        with pytest.raises(ValueError, match="does not match context size"):
+            dist.launch(dist.JettyKernel(b"fixed", kernel.windows, world_size=4), buf, ctx=ctx)
         dist.wait(dist.launch(kernel, buf, ctx=ctx))
     finally:
         dist.finalize(ctx=ctx)
@@ -243,65 +245,61 @@ def test_legacy_queue_policy_opens_without_channels(configure):
     assert configure.calls == ["open", "close"]
 
 
-def test_compile_and_bind_for_live_domain(configure, monkeypatch):
-    import pickle
-    import runpy
-    from pathlib import Path
-
+def test_jetty_kernel_reuse_across_domains(configure, monkeypatch):
     from tilelang.ascend import language as T
     from tilelang.ascend.distributed import codegen
-    from tilelang.ascend.transform.distributed_jetty import resolve_jetty_peers
-
-    example = Path(__file__).resolve().parents[3] / "examples/ascend/p0_communication/jetty_bf16_combine.py"
-    transfer = runpy.run_path(str(example))["transfer"]
 
     sources = []
 
     def compile_image(artifact, *, experimental_jetty):
-        assert experimental_jetty
+        assert artifact.backend == "jetty" and experimental_jetty
+        assert artifact.device_params == ("Dst", "Src")
         sources.append(artifact.source)
         return b"test-image"
 
+    @T.prim_func
+    def read_next(Src: T.Tensor((8,), "int32"), Dst: T.Tensor((8,), "int32")):
+        with T.Kernel(1):
+            T.wait(T.get(T.remote(Src[:], peer=(T.rank() + 1) % T.world_size()), Dst[:]))
+
     monkeypatch.setattr(codegen, "compile_device", compile_image)
-    dist.configure_hccl(rank=0, world_size=4, root_info=bytes(dist.ROOT_INFO_BYTES))
-    cfg = config(lambda _, v: [v] * 4)
-    ctx = dist.init(config=cfg)
-    try:
-        image = dist.compile_kernel(transfer(False), ctx=ctx, experimental=True)
-        assert image.world_size is None and "tl_p0_context.WorldSize()" in sources[-1]
-        image = pickle.loads(pickle.dumps(image))  # Rank 0 shares the compiled image.
-        fixed = dist.compile_kernel(transfer(False), ctx=ctx, experimental=True, specialize_world_size=True)
-        assert fixed.world_size == 4 and "tl_p0_context.WorldSize()" not in sources[-1]
+    kernel = dist.compile_jetty(read_next, experimental=True)
+    assert kernel.world_size is None
+    assert configure.calls == []
+    for size, outgoing in ((2, 0), (4, 2)):
+        dist.configure_hccl(rank=1, world_size=size, root_info=bytes(dist.ROOT_INFO_BYTES))
+        ctx = dist.init(config=config(lambda _, value, size=size: (value,) * size))
+        try:
+            src = dist.alloc_window((8,), "int32", ctx=ctx)
+            dst = dist.alloc_window((8,), "int32", ctx=ctx)
+            assert configure.calls[-1] == "open"
+            dist.wait(dist.launch(kernel, dst, src, ctx=ctx))
+            assert configure.routes == (outgoing, 0)
+            assert configure.last_layout == ((dst.offset, dst.nbytes), (src.offset, src.nbytes))
+        finally:
+            dist.finalize(ctx=ctx)
+    assert len(sources) == 1 and "tl_p0_context.WorldSize()" in sources[0]
+    assert configure.calls.count("launch") == 2
 
+
+def test_pair_and_reverse_peer_routes():
+    from tilelang.ascend import language as T
+    from tilelang.ascend.transform.distributed_jetty import collect_jetty_peers, resolve_jetty_peers
+
+    def peers(destination):
         @T.prim_func
-        def reverse_ring(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
+        def read_peer(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
             with T.Kernel(1):
-                T.wait(T.get(T.remote(A[:], peer=(T.rank() + T.world_size() - 1) % T.world_size()), B[:]))
+                T.wait(T.get(T.remote(A[:], peer=destination(T.rank(), T.world_size())), B[:]))
 
-        other = dist.compile_kernel(reverse_ring, ctx=ctx, experimental=True)
-        pair = dist.compile_kernel(transfer(False, "pair"), ctx=ctx, experimental=True)
-        assert resolve_jetty_peers(image.peers, 4) == (1, 2, 3, 0)
-        assert resolve_jetty_peers(pair.peers, 4) == (1, 0, 3, 2)
-        with pytest.raises(ValueError, match="one outgoing"):
-            resolve_jetty_peers(image.peers + other.peers, 4)
+        return collect_jetty_peers(read_peer)
 
-        args = [dist.alloc_window(shape, dtype, ctx=ctx) for shape, dtype in other.windows]
-        assert configure.calls == ["open"]
-        dist.wait(dist.launch(other, *args, ctx=ctx))
-        assert configure.routes == (3, 1)
-    finally:
-        dist.finalize(ctx=ctx)
-
-    dist.configure_hccl(rank=0, world_size=2, root_info=bytes(dist.ROOT_INFO_BYTES))
-    ctx = dist.init(config=config(workspace_bytes=16 << 20))
-    try:
-        args = [dist.alloc_window(shape, dtype, ctx=ctx) for shape, dtype in image.windows]
-        with pytest.raises(ValueError, match="does not match context"):
-            dist.launch(fixed, *args, ctx=ctx)
-        assert configure.calls[-1] == "open"
-        dist.wait(dist.launch(image, *args, ctx=ctx))
-    finally:
-        dist.finalize(ctx=ctx)
+    pair = peers(lambda rank, size: rank ^ 1)
+    reverse = peers(lambda rank, size: (rank + size - 1) % size)
+    assert resolve_jetty_peers(pair, 4) == (1, 0, 3, 2)
+    assert resolve_jetty_peers(reverse, 4) == (3, 0, 1, 2)
+    with pytest.raises(ValueError, match="one outgoing"):
+        resolve_jetty_peers(pair + reverse, 4)
 
 
 def test_channel_preflight_failure_prevents_acquire(configure):

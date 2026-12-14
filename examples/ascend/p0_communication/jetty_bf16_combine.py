@@ -136,7 +136,7 @@ def rank_main(rank, devices, values, barrier, epilogue, acquire, rounds, pattern
         exchange, error = None, None
         if rank == 0:
             try:
-                exchange = dist.compile_kernel(transfer(acquire, pattern), ctx=ctx, experimental=True)
+                exchange = dist.compile_jetty(transfer(acquire, pattern), experimental=True)
             except Exception as exc:
                 error = str(exc)
         exchange, error = agree("exchange-image", (exchange, error))[0]

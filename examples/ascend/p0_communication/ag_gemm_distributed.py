@@ -72,8 +72,8 @@ def run(devices, blocks=28):
     mesh = dist.init_mesh(devices, (len(devices),))
     try:
         (ranks,) = mesh.shape
-        copy = dist.compile_kernel(make_peer_copy(ranks), ctx=mesh)
-        gemm = dist.compile_kernel(make_ag_gemm_mesh(ranks=ranks, blocks=blocks), ctx=mesh)
+        copy = dist.compile_mesh(make_peer_copy(ranks))
+        gemm = dist.compile_mesh(make_ag_gemm_mesh(ranks=ranks, blocks=blocks))
         print(f"Mesh and kernels ready after {time.monotonic() - start:.1f} s", flush=True)
         check_link(mesh, copy)
         check_gemm(mesh, gemm)

@@ -115,38 +115,6 @@ def kernel():
     )
 
 
-def test_compile_for_live_mesh(live, monkeypatch):
-    from tilelang.ascend import language as T
-    from tilelang.ascend.distributed import codegen
-
-    mesh, _ = live
-    exports = []
-
-    def image(artifact):
-        exports.append(artifact)
-        # Mesh checks the executable ELF header.
-        return b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(64)
-
-    monkeypatch.setattr(codegen, "compile_device", image)
-
-    def make(shape, blocks):
-        @T.prim_func
-        def copy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
-            with T.Kernel(mesh=shape, blocks=blocks) as (rank, bx):
-                T.wait(T.get(T.remote(A[:], peer=1 - rank), B[:]))
-
-        return copy
-
-    k = dist.compile_kernel(make(mesh.shape, 1), ctx=mesh)
-    assert k.mesh_shape == (2,) and exports[0].backend == "aiv_ub_mem_mesh"
-    with pytest.raises(ValueError, match="does not match context mesh"):
-        dist.compile_kernel(make((4,), 1), ctx=mesh)
-    monkeypatch.setattr(mesh, "_limits", ((1, 1), (1, 1)))
-    with pytest.raises(ValueError, match="capacity"):
-        dist.compile_kernel(make(mesh.shape, 2), ctx=mesh)
-    assert len(exports) == 1
-
-
 def test_window_address_and_real_device_parameter_order(live):
     mesh, fake = live
     pad = dist.alloc_window((8,), "int32", mesh=mesh)

@@ -125,17 +125,9 @@ def jetty_root_info(*, library=None):
 
 def compile_jetty(func, *, experimental=False):
     """Compile a static one-SQ Jetty kernel and derive its device window ABI."""
-    return _compile_jetty(func, experimental=experimental)
-
-
-def _compile_jetty(func, *, experimental=False, world_size=None):
     from ..transform.distributed_jetty import collect_jetty_peers
     from .codegen import compile_device, export_source
 
-    if world_size is not None:
-        from ..transform.distributed_p0 import specialize_world_size
-
-        func = specialize_world_size(func, world_size)
     artifact = export_source(func, backend="jetty")
     specs = {}
     for param in func.params:
@@ -164,7 +156,7 @@ def _compile_jetty(func, *, experimental=False, world_size=None):
     image = bytes(compile_device(artifact, experimental_jetty=experimental))
     return JettyKernel(
         image, tuple(specs[k] for k in artifact.device_params), artifact.symbol,
-        world_size=world_size, peers=peers, launch_abi=_LAUNCH_ABI,
+        peers=peers, launch_abi=_LAUNCH_ABI,
     )
 
 
