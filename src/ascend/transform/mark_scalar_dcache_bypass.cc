@@ -52,6 +52,19 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
       }
     }
     if (const auto *call = n.as<CallNode>()) {
+      if (call->op.same_as(ascend_data_barrier())) {
+        // DSB orders accesses but cannot invalidate old cache lines. Treat
+        // scalar consumers of an acquired allocation as mutable, including
+        // aliases and read-only kernel parameters.
+        for (size_t i = 1; i < call->args.size(); ++i) {
+          const auto *ptr = call->args[i].as<CallNode>();
+          ICHECK(ptr && ptr->op.same_as(builtin::tvm_access_ptr()));
+          const auto *data = ptr->args[1].as<VarNode>();
+          ICHECK(data && IsGlobalBufferVar(GetRef<Var>(data)));
+          write_vars.insert(data);
+        }
+        return;
+      }
       if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
           !call->op.same_as(ascend_copy_matrix_cc_to_gm())) {
         return;
@@ -120,6 +133,14 @@ private:
     if (is_vf)
       inside_vf_ = false;
     return ret;
+  }
+
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    // Taking an address is not a scalar load. In particular, control word
+    // loads and waits already select a bypass access explicitly.
+    if (op->op.same_as(tirx::builtin::address_of()))
+      return GetRef<PrimExpr>(op);
+    return StmtExprMutator::VisitExpr_(op);
   }
 
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {

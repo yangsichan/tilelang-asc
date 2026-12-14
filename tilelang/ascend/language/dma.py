@@ -61,6 +61,58 @@ def ascend_set_copy_pad_value(value, dtype=None) -> None:
     return tirx.call_intrin("void", tirx.op.Op.get("tl.ascend_set_copy_pad_value"), value)
 
 
+def _copy_packed_fp8(dst, src, rows, cols, src_pitch, dst_pitch):
+    """Transfer an already packed FP8 tile. Each C0 group contains 32 bytes per row."""
+    from math import prod
+    from tvm import arith
+
+    dims = (rows, cols, src_pitch, dst_pitch)
+    if not all(isinstance(v, (int, tirx.IntImm)) for v in dims):
+        raise ValueError("Packed FP8 requires static tile dimensions")
+    m, n, sp, dp = map(int, dims)
+    if m <= 0 or n <= 0 or m % 16 or n % 32 or sp != m or dp != m or m * n > 192 * 1024:
+        raise ValueError("Packed FP8 requires a compact 16x32-aligned tile fitting in UB")
+    if not isinstance(dst, tirx.BufferLoad) or not isinstance(src, tirx.BufferLoad):
+        raise TypeError("Packed FP8 requires explicit UB and L1 buffer origins")
+    ub, l1 = src.buffer, dst.buffer
+    if ub.scope() not in ("shared", "shared.dyn") or l1.scope() != "shared.l1":
+        raise ValueError("Packed FP8 requires UB to L1")
+    if str(ub.dtype) not in ("uint8", "float8_e4m3fn") or str(l1.dtype) != "float8_e4m3fn":
+        raise TypeError("Packed FP8 expects FP8 bytes in UB and float8_e4m3fn in L1")
+    analyzer = arith.Analyzer()
+
+    def panel_ptr(origin, access, rank):
+        buf = origin.buffer
+        if len(buf.shape) < rank or not all(analyzer.can_prove(i == 0) for i in (*origin.indices[-rank:], buf.elem_offset)):
+            raise ValueError("Packed FP8 requires zero-based tile origins")
+        if any(not analyzer.can_prove(st == prod(buf.shape[i + 1 :])) for i, st in enumerate(buf.strides)) or not analyzer.can_prove(
+            prod(buf.shape[-rank:]) == m * n
+        ):
+            raise ValueError("Packed FP8 requires complete contiguous tiles")
+        slot = 0
+        for dim, index in zip(buf.shape[:-rank], origin.indices[:-rank]):
+            if analyzer.can_prove(index < 0) or analyzer.can_prove(index >= dim):
+                raise ValueError("Packed FP8 panel index outside buffer")
+            slot = slot * dim + index
+        return buf.access_ptr(access, offset=slot * m * n, extent=m * n)
+
+    if len(l1.shape) < 2 or not analyzer.can_prove(l1.shape[-2] == m):
+        raise ValueError("Packed FP8 L1 matrix shape must match rows and cols")
+    dst_ptr = panel_ptr(dst, "w", 2)
+    src_ptr = panel_ptr(src, "r", 1 if analyzer.can_prove(ub.shape[-1] == m * n) else min(2, len(ub.shape)))
+    return tirx.call_intrin(
+        "void",
+        tirx.op.Op.get("tl.ascend_copy_ubuf_to_cbuf"),
+        dst_ptr,
+        src_ptr,
+        0,
+        n // 32,
+        m,
+        0,
+        0,
+    )
+
+
 def ascend_nd2nz_post_copy(dst, src, rows, cols, *, src_pitch, dst_pitch, dtype: str) -> None:
     """Copy a prepacked NZ region from UB to L1 using explicit storage pitches.
 
@@ -68,14 +120,18 @@ def ascend_nd2nz_post_copy(dst, src, rows, cols, *, src_pitch, dst_pitch, dtype:
     between C0-group starts in 32-byte blocks, independent of the region size.
     Both pointers must include the region origin and be 32-byte aligned.
     This operation does not initialize gaps or convert element types.
+    For float8_e4m3fn, pass the zero origins of a complete compact NZ tile
+    in UB (FP8 or packed bytes) and its FP8 L1 destination. Leading panel indices select pipeline slots.
     """
     from tvm.tirx import BufferLoad
     from tilelang.language.builtin import access_ptr
 
+    if dtype == "float8_e4m3fn":
+        return _copy_packed_fp8(dst, src, rows, cols, src_pitch, dst_pitch)
     names = {"float16": "half", "bfloat16": "bfloat16_t", "float32": "float"}
     dtype = names.get(dtype, dtype)
     if dtype not in names.values():
-        raise ValueError("NZ post-copy dtype must be float16, bfloat16, or float32")
+        raise ValueError("NZ post-copy dtype must be float16, bfloat16, float32 or float8_e4m3fn")
     if isinstance(dst, BufferLoad):
         dst = access_ptr(dst, "w")
     if isinstance(src, BufferLoad):

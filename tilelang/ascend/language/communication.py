@@ -7,9 +7,15 @@ from tvm.script import tirx as _T
 
 from . import _communication as _impl, comm_rw as _rw
 from .comm_rw import comm_batch
+from . import progress as _progress
+from .progress import atomic_load, publish, progress_add, wait_until
 from ._communication import get, put, rank, remote, signal, wait_signal, world_size
 
 __all__ = (
+    "atomic_load",
+    "publish",
+    "progress_add",
+    "wait_until",
     "write_value",
     "comm_batch",
     "drain",
@@ -204,15 +210,27 @@ def release(ch=None, *, after=None):
     _T.evaluate(_impl._call("hcomm_release", "void", _impl._operand(first.destination, "w"), *(w.token for w in writes)))
 
 
-def poll(flag, epoch):
-    """Wait for an exact epoch without acquiring the payload."""
+def poll(flag, epoch, *, scope="window"):
+    """Wait for an exact epoch. Use scope="device" for a local JIT uint64 word."""
+    if scope == "device":
+        return _progress.poll_epoch(flag, epoch)
+    if scope != "window":
+        raise ValueError("Expected window or device scope")
     slot = _impl._region(flag, signal=True)
     epoch = _impl._integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
     _T.evaluate(_impl._call("hcomm_poll", "void", _impl.to_tile_region(slot, "r"), epoch))
 
 
-def acquire(*regions, consumer="scalar"):
-    """Make exclusively owned clean local data visible after completion."""
+def acquire(*regions, consumer="scalar", after=None):
+    """Acquire local data for a consumer.
+
+    With after=(control, target), the JIT path waits for a uint64 epoch
+    (equal) or a uint32 counter or shard sum (at least target), then
+    establishes scalar or MTE2 visibility. Without after, the mesh path
+    requires prior completion and exclusively owned clean cache lines.
+    """
+    if after is not None:
+        return _progress.acquire(regions, consumer, after)
     if consumer != "scalar":
         raise NotImplementedError("Only scalar cache acquisition is supported")
     if not regions:
@@ -222,8 +240,12 @@ def acquire(*regions, consumer="scalar"):
         _T.evaluate(_impl._call("hcomm_acquire", "void", _impl.to_tile_region(region, "r")))
 
 
-def read_signal(flag):
-    """Sample a uint64 signal once, without making payload visible."""
+def read_signal(flag, *, scope="window"):
+    """Sample a window or local device signal once, without acquiring data."""
+    if scope == "device":
+        return _progress.read_epoch(flag)
+    if scope != "window":
+        raise ValueError("Expected window or device scope")
     slot = _impl._region(flag, signal=True)
     return _impl._call("hcomm_read_signal", "uint64", _impl.to_tile_region(slot, "r"))
 

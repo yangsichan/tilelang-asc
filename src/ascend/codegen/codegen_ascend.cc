@@ -686,7 +686,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       if (call->op.same_as(tl::ascend_nd2nz_post_copy())) {
         has_nd2nz_post_copy = true;
       }
-      if (call->op.same_as(tl::ascend_read_gm_bypass_dcache()) ||
+      if (call->op.same_as(tl::ascend_control_load()) ||
+          call->op.same_as(tl::ascend_wait_control()) ||
+          call->op.same_as(tl::ascend_read_gm_bypass_dcache()) ||
           call->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
         has_gm_bypass_dcache_ = true;
       }
@@ -2325,7 +2327,44 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     }
   }
   // --- Scalar GM dcache bypass intrinsics ---
-  else if (op->op.same_as(tl::ascend_read_gm_bypass_dcache())) {
+  else if (op->op.same_as(tl::ascend_data_barrier())) {
+    // Optional payload pointers are alias information for
+    // MarkScalarDcacheBypass.
+    ICHECK_GE(op->args.size(), 1U);
+    const auto *kind = op->args[0].as<IntImmNode>();
+    ICHECK(kind && (kind->value == 0 || kind->value == 1));
+    this->PrintIndent();
+    this->stream << "asc_sync_data_barrier("
+                 << (kind->value ? "DSB_UB" : "DSB_DDR") << ");\n";
+  } else if (op->op.same_as(tl::ascend_wait_control())) {
+    // Exact uint64 epoch, or a non-wrapping sum of uint32 progress shards.
+    ICHECK_GE(op->args.size(), 3U);
+    const auto *kind = op->args[0].as<IntImmNode>();
+    ICHECK(kind && (kind->value == 0 || kind->value == 1));
+    bool exact = kind->value == 0;
+    ICHECK(!exact || op->args.size() == 3);
+    auto target = PrintExpr(op->args[1]);
+    std::ostringstream sum;
+    for (size_t i = 2; i < op->args.size(); ++i) {
+      const auto *addr = op->args[i].as<CallNode>();
+      ICHECK(addr && addr->op.same_as(tirx::builtin::address_of()));
+      const auto *load = addr->args[0].as<BufferLoadNode>();
+      ICHECK(load && load->indices.size() == 1);
+      ICHECK(load->dtype == DataType::UInt(exact ? 64 : 32));
+      if (i > 2)
+        sum << " + ";
+      sum << "(uint64_t)tl::read_gm_bypass_dcache("
+          << GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0])
+          << ")";
+    }
+    this->PrintIndent();
+    this->stream << "{ const uint64_t tl_wait_start = asc_get_system_cycle(); "
+                 << "while ((" << sum.str() << ")" << (exact ? " != " : " < ")
+                 << "(uint64_t)(" << target << ")) { "
+                 << "if ((uint64_t)asc_get_system_cycle() - tl_wait_start "
+                    ">= 60000000000ULL) trap(); } }\n";
+  } else if (op->op.same_as(tl::ascend_control_load()) ||
+             op->op.same_as(tl::ascend_read_gm_bypass_dcache())) {
     // ascend_read_gm_bypass_dcache(address_of(BufferLoad))
     ICHECK_EQ(op->args.size(), 1);
     const auto *addr = op->args[0].as<CallNode>();
@@ -2827,8 +2866,12 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
       // correctly scoped, element-typed, offset pointer.
       out << "asc_atomic_" << fn << "(" << PrintExpr(op->args[0]) << ", ";
       PrintExpr(op->args[1], out);
-      // Ascend SIMT atomic APIs only accept (ptr, value). The optional
-      // cross-backend memory-order argument is intentionally ignored.
+      if (op->args.size() == 3) {
+        const auto *order = op->args[2].as<IntImmNode>();
+        TVM_FFI_CHECK(order && order->value == 0, ValueError)
+            << "Ascend scalar atomics support relaxed order only. Use "
+               "T.progress_add to order a progress update after DMA.";
+      }
       out << ")";
     };
     if (is_ret) {

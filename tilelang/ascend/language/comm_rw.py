@@ -124,3 +124,66 @@ def remote_copy(ref, dst):
         if analyzer.can_prove(n <= 0) or any(analyzer.can_prove((v * width) % 32 != 0) for v in (start, n)):
             raise ValueError("Remote T.copy offsets and size must be 32-byte aligned and nonempty")
     emit("pull", impl._operand(ref, "r"), access_ptr(local, "w"))
+
+
+@dataclass(frozen=True)
+class MappedRegion:
+    """Borrowed single-rank byte view backed by an external UB_MEM arena."""
+
+    region: tirx.BufferRegion
+    peer: tirx.PrimExpr
+    offsets: tirx.Buffer
+
+
+def _compact_span(value, dtype):
+    region = to_buffer_region(impl._unwrap(value))
+    buf = region.buffer
+    analyzer = arith.Analyzer()
+    if buf.dtype != dtype or len(buf.shape) != 1 or (buf.strides and not analyzer.can_prove(buf.strides[0] == 1)):
+        raise TypeError(f"Mapped UB_MEM expects a compact 1-D {dtype} region")
+    span = region.region[0]
+    if any(analyzer.can_prove(c) for c in (span.min < 0, span.extent <= 0, span.min + span.extent > buf.shape[0])):
+        raise ValueError("Mapped UB_MEM slice outside its buffer or empty")
+    return region
+
+
+def mapped_region(region, peer, offsets):
+    region = _compact_span(region, "uint8")
+    if region.buffer.scope() != "global":
+        raise ValueError("Mapped UB_MEM expects a GM byte region")
+    table = impl._unwrap(offsets)
+    if not isinstance(table, tirx.Buffer) or not is_shared(table):
+        raise TypeError("Mapped UB_MEM needs a UB table of int64 byte offsets")
+    _compact_span(table, "int64")
+    world = int(table.shape[0])
+    if not 1 <= world <= 256:
+        raise ValueError("Mapped UB_MEM requires 1..256 peer offsets")
+    p = impl._integer(peer, "int32", "peer", 0, world - 1)
+    return _T.meta_var(MappedRegion(region, p, table))
+
+
+def mapped_copy(ref, local, *, read, l2_cache_ctrl):
+    """Lower a borrowed symmetric mapping through the normal MTE copy path."""
+    from .copy_op import copy
+
+    local = _compact_span(local, "uint8")
+    if not is_shared(local.buffer):
+        raise ValueError("Mapped UB_MEM requires a UB endpoint")
+    analyzer = arith.Analyzer()
+    start = ref.region.buffer.elem_offset + ref.region.region[0].min
+    count = analyzer.simplify(ref.region.region[0].extent)
+    ub_start = local.buffer.elem_offset + local.region[0].min
+    if not analyzer.can_prove(count == local.region[0].extent):
+        raise ValueError("Mapped UB_MEM requires equal byte counts")
+    if not isinstance(count, tirx.IntImm) or int(count) <= 0 or int(count) > 2**32 - 1:
+        raise ValueError("Mapped UB_MEM requires a static positive uint32 byte count")
+    if any(analyzer.can_prove(v % 32 != 0) for v in (start, ub_start, count)):
+        raise ValueError("Mapped UB_MEM needs 32-byte aligned addresses and size")
+    # Model the remote allocation as its own fixed-size tile. The signed
+    # displacement selects a rank, and is not an index into the local tile.
+    delta = ref.offsets[ref.peer]
+    gm = tirx.decl_buffer((count,), "uint8", data=ref.region.buffer.data, elem_offset=tirx.Cast("int64", start) + delta)
+    ub = tirx.decl_buffer((count,), "uint8", data=local.buffer.data, elem_offset=ub_start)
+    if read:
+        return copy(gm, ub, l2_cache_ctrl=l2_cache_ctrl)
+    return copy(ub, gm, l2_cache_ctrl=l2_cache_ctrl)

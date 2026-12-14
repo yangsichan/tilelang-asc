@@ -138,8 +138,23 @@ def _region(value, *, signal):
     return r
 
 
-def remote(region, *, peer):
-    """Describe a registered data region or a single signal slot on a peer."""
+def remote(region, *, peer, peer_offsets=None):
+    """Describe a peer region.
+
+    With peer_offsets, borrow an existing UB_MEM mapping (e.g. DeepGEMM).
+    The caller supplies a 1-D UB table of signed byte deltas from local GM
+    to each peer's corresponding GM base. The self entry must be zero.
+    The table and mapping must remain valid until all copies complete. The
+    caller owns the dynamic index bounds, 32-byte alignment, inter-rank
+    ordering and visibility. No mesh registration or signals are emitted.
+    Use compact 1-D uint8 slices for T.copy between GM and UB. T.publish
+    accepts an aligned 8-byte control slot in the same mapping. Both
+    operations require a manually synchronized AIV schedule.
+    """
+    if peer_offsets is not None:
+        from .comm_rw import mapped_region
+
+        return mapped_region(region, peer, peer_offsets)
     p = _integer(peer, "int32", "peer", 0, 2**31 - 1)
     is_signal = str(to_buffer_region(region).buffer.dtype) == "uint64"
     return _T.meta_var(_Remote(_region(region, signal=is_signal), p, is_signal))

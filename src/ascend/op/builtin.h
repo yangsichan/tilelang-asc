@@ -457,6 +457,11 @@ TVM_DLL const Op &ascend_blockscaled_gemm_l1();
  */
 TVM_DLL const Op &ascend_read_gm_bypass_dcache();
 
+// Mutable control words must never be hoisted or commoned.
+TVM_DLL const Op &ascend_control_load();
+TVM_DLL const Op &ascend_wait_control();
+TVM_DLL const Op &ascend_data_barrier();
+
 /*!
  * \brief Ascend scalar GM write bypassing dcache.
  *
