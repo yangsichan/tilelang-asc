@@ -13,10 +13,6 @@ from math import prod
 from tvm import arith, ir, tirx
 from tvm.script import tirx as _T
 
-from tilelang.language.kernel import kernel_launch_factory
-
-from .kernel import Kernel as LocalKernel, MixedKernel
-
 from tilelang.utils.language import to_buffer_region, to_tile_region
 
 _DATA_DTYPES = {"int32", "float32", "float16", "bfloat16"}
@@ -60,31 +56,21 @@ def world_size():
     return _call("world_size", "int32")
 
 
-@kernel_launch_factory
 @contextmanager
-def _mesh_kernel(*, mesh, blocks: int, mixed: bool = False, prelude: str | None = None):
-    """Bind logical mesh coordinates followed by the local block ID.
-
-    Mesh is a static shape (1 or 2 dimensions). The host establishes
-    communicator rank order in row-major mesh order; it may place those
-    ranks on arbitrary devices. This does not infer physical topology or
-    add any synchronization. mixed=True reuses the one-active-AIV launch.
-    """
+def _mesh_kernel(mesh, blocks, launch, **kwargs):
+    """Prefix the unmodified local launch bindings with row-major rank coordinates."""
     if not isinstance(mesh, tuple) or not 1 <= len(mesh) <= 2 or any(type(n) is not int or n <= 0 for n in mesh):
         raise ValueError("mesh must be a tuple of one or two positive static extents")
     if prod(mesh) > 2**31 - 1:
         raise ValueError("mesh size exceeds int32 rank range")
-    if type(blocks) is not int or blocks <= 0:
-        raise ValueError("blocks must be a positive static integer")
-    if type(mixed) is not bool:
-        raise TypeError("mixed must be a bool")
+    if len(blocks) != 1 or type(blocks[0]) is not int or blocks[0] <= 0:
+        raise ValueError("A mesh launch requires one positive static grid extent")
     _T.func_attr({"tl.distributed.mesh_shape": list(mesh)})
-    frame = MixedKernel(blocks, sids=1, prelude=prelude) if mixed else LocalKernel(blocks, prelude=prelude)
-    with frame as binding:
-        bx = binding[0] if mixed else binding
+    # Reuse the original launch with no mesh, including its block and sid bindings.
+    with launch(*blocks, **kwargs) as bindings:
         r = rank()
         coords = (r,) if len(mesh) == 1 else (r // mesh[1], r % mesh[1])
-        yield (*coords, bx)
+        yield (*coords, *bindings)
 
 
 def _integer(value, dtype, name, lo, hi):

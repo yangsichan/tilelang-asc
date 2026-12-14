@@ -54,6 +54,7 @@ def _lower_region(arg, *, remotely_mutable=False):
 @tirx.transform.prim_func_pass(opt_level=0, name="tl.PrepareDistributedP0")
 def prepare_distributed_p0(func, _mod, _ctx):
     """Mark distributed functions and preserve buffer identity, offsets and zero extent."""
+    mesh = func.attrs is not None and "tl.distributed.mesh_shape" in func.attrs
     detected = False
     dual_copy = False
 
@@ -64,6 +65,8 @@ def prepare_distributed_p0(func, _mod, _ctx):
             dual_copy = True
         if not name.startswith(_PREFIX):
             return None
+        if name.startswith("tl.distributed.v3_") and not mesh:
+            raise ValueError("V3 window communication requires explicit mesh= on T.Kernel or T.MixedKernel")
         detected = True
         # Rank/world/Work are scalars or opaque tokens. Only operands encoded
         # as tl.region are replaced. Remote wrappers and all effects survive.

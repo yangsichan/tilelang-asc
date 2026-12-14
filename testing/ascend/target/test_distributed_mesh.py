@@ -22,7 +22,7 @@ def cases():
 
 @pytest.mark.parametrize("shape", [(0,), (-1, 4), (), [4], (2, 2, 2), (True,), (2.0,)])
 def test_rejects_invalid_mesh(shape):
-    with pytest.raises(ValueError, match="static extents"), T.Kernel(mesh=shape, blocks=32):
+    with pytest.raises(ValueError, match="static extents"), T.Kernel(32, mesh=shape):
         pytest.fail("invalid mesh accepted")
 
 
@@ -62,7 +62,7 @@ def test_rejects_invalid_export(cases):
 
     @T.prim_func
     def bad_mesh_size(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
-        with T.Kernel(mesh=(1,), blocks=1) as (rank, bx):
+        with T.Kernel(1, mesh=(1,)) as (rank, bx):
             T.wait(T.get(T.remote(A, peer=rank + 1 + bx), B))
 
     with pytest.raises(ValueError, match="2 to 16 ranks"):
@@ -131,3 +131,81 @@ def test_python_example_uses_one_mesh_for_copy_and_gemm(monkeypatch, ranks):
     assert copy.mesh_shape == gemm.mesh_shape == (ranks,)
     assert copy.device_params == ("A", "Out")
     assert gemm.device_params == ("A", "Inbox", "Out", "W")
+
+
+@pytest.mark.parametrize("launch", [T.Kernel, T.MixedKernel])
+def test_mesh_is_the_only_new_launch_keyword(launch):
+    with pytest.raises(TypeError, match="blocks"):
+        launch(blocks=2, mesh=(2,))
+    with pytest.raises(TypeError, match="mixed"):
+        launch(2, mesh=(2,), mixed=True)
+    for grid in [(), (0,), (-1,), (True,), (2, 3)]:
+        with pytest.raises(ValueError, match="positive static grid"), launch(*grid, mesh=(2,)):
+            pytest.fail("invalid local grid accepted")
+
+
+def test_grid_only_launch_keeps_local_bindings_and_abi():
+    import tilelang
+
+    @T.prim_func
+    def local(Y: T.Tensor((4,), "int32")):
+        with T.Kernel(4) as bx:
+            Y[bx] = bx
+
+    @T.prim_func
+    def local_mixed(Y: T.Tensor((4,), "int32")):
+        with T.MixedKernel(2) as (bx, sid):
+            Y[bx * 2 + sid] = sid
+
+    for func in (local, local_mixed):
+        assert func.attrs.get("tl.distributed.mesh_shape") is None
+        code = tilelang.lower(func, target="ascend", runtime_only=True).kernel_source
+        assert "tl_p0_launch" not in code
+        with pytest.raises(ValueError, match="explicit mesh="):
+            dist.compile_mesh(func)
+
+
+def test_window_pull_requires_explicit_mesh():
+    import tilelang
+
+    @T.prim_func
+    def missing_mesh(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((128,), "float32")
+            T.copy(T.remote(X[:], peer=1), ub)
+            T.copy(ub, Y[:])
+
+    with pytest.raises(ValueError, match="explicit mesh="):
+        tilelang.lower(missing_mesh, target="ascend", runtime_only=True)
+    with pytest.raises(ValueError, match="explicit mesh="):
+        dist.compile_mesh(missing_mesh)
+
+
+def test_mixed_mesh_prefixes_both_coordinates_and_preserves_default_sid():
+    @T.prim_func
+    def paired(X: T.Tensor((4, 128), "float32"), Y: T.Tensor((4, 128), "float32")):
+        with T.MixedKernel(2, mesh=(2, 2)) as (row, col, bx, sid), T.Vector(2):
+            ub = T.alloc_shared((128,), "float32")
+            i = bx * 2 + sid
+            T.copy(T.remote(X[i, :], peer=row * 2 + (1 - col)), ub)
+            T.ascend_set_flag("MTE2_MTE3", 0)
+            T.ascend_wait_flag("MTE2_MTE3", 0)
+            T.copy(ub, Y[i, :])
+
+    output = export_source(paired, backend=BACKEND)
+    assert output.mesh_shape == (2, 2) and output.blocks == 2 and output.mixed
+    assert output.plan == ("pull",)
+    assert "asc_get_sub_block_id()" in output.source
+    assert "if (asc_get_sub_block_id() == 0)" not in output.source
+
+
+def test_mixed_mesh_rejects_competing_commrw_issuers():
+    @T.prim_func
+    def conflict(X: T.Tensor((2, 128), "float32"), Y: T.Tensor((2, 128), "float32")):
+        with T.MixedKernel(1, mesh=(2,)) as (rank, bx, sid), T.Vector(2):
+            ch = T.channel(1 - rank, protocol="ub_ctp")
+            T.write(ch, X[sid, :], T.remote(Y[sid, :], peer=1 - rank))
+            T.drain(ch)
+
+    with pytest.raises(InternalError, match="sids=1"):
+        export_source(conflict, backend=BACKEND)

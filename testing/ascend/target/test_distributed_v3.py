@@ -6,7 +6,7 @@ from tilelang.ascend.distributed.codegen import export_source
 
 @T.prim_func
 def pull(X: T.Tensor((2, 128), "float32"), Y: T.Tensor((2, 128), "float32")):
-    with T.Kernel(mesh=(2,), blocks=2) as (rank, bx):
+    with T.Kernel(2, mesh=(2,)) as (rank, bx):
         ub = T.alloc_shared((128,), "float32")
         T.copy(T.remote(X[bx, :], peer=1 - rank), ub)
         T.ascend_set_flag("MTE2_MTE3", 0)
@@ -16,7 +16,7 @@ def pull(X: T.Tensor((2, 128), "float32"), Y: T.Tensor((2, 128), "float32")):
 
 @T.prim_func
 def exchange(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.Tensor((256,), "float32")):
-    with T.Kernel(mesh=(2,), blocks=1) as (rank, bx):
+    with T.Kernel(1, mesh=(2,)) as (rank, bx):
         ws = T.alloc_shared((512,), "uint8")
         p = 1 - rank
         ch = T.channel(p, protocol="ub_ctp", workspace=ws)
@@ -45,7 +45,7 @@ def test_commrw():
 def test_reject_empty_commit():
     @T.prim_func
     def bad(X: T.Tensor((128,), "float32")):
-        with T.Kernel(mesh=(2,), blocks=1) as (rank, bx):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
             ws = T.alloc_shared((512,), "uint8")
             ch = T.channel(1 - rank, protocol="ub_ctp", workspace=ws)
             T.commit(ch)
@@ -56,7 +56,7 @@ def test_reject_empty_commit():
 
 @T.prim_func
 def hybrid(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.Tensor((256,), "float32"), Flag: T.Tensor((8,), "uint64")):
-    with T.Kernel(mesh=(2,), blocks=1) as (rank, bx):
+    with T.Kernel(1, mesh=(2,)) as (rank, bx):
         ws = T.alloc_shared((512,), "uint8")
         ub = T.alloc_shared((256,), "float32")
         p = 1 - rank
@@ -80,7 +80,7 @@ def test_hybrid():
 
 @T.prim_func
 def batch(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.Tensor((256,), "float32")):
-    with T.Kernel(mesh=(2,), blocks=1) as (rank, bx):
+    with T.Kernel(1, mesh=(2,)) as (rank, bx):
         ws = T.alloc_shared((512,), "uint8")
         p = 1 - rank
         ch = T.channel(p, protocol="ub_ctp", workspace=ws)
@@ -99,7 +99,7 @@ def test_native_batch():
 def test_undrained():
     @T.prim_func
     def bad(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
-        with T.Kernel(mesh=(2,), blocks=1) as (rank, bx):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
             ws = T.alloc_shared((512,), "uint8")
             ch = T.channel(1 - rank, protocol="ub_ctp", workspace=ws)
             T.write(ch, X[:], T.remote(Y[:], peer=1 - rank))
@@ -112,7 +112,7 @@ def test_undrained():
 def all_peers(
     X: T.Tensor((128,), "bfloat16"), Y: T.Tensor((4, 128), "bfloat16"), F: T.Tensor((4, 8), "uint64"), Seen: T.Tensor((4,), "uint64")
 ):
-    with T.Kernel(mesh=(4,), blocks=1) as (rank, bx):
+    with T.Kernel(1, mesh=(4,)) as (rank, bx):
         ws = T.alloc_shared((512,), "uint8")
         for i in T.serial(3):
             p = (rank + i + 1) % 4
@@ -139,7 +139,7 @@ def test_multi_peer():
 def test_default_workspace():
     @T.prim_func
     def simple(X: T.Tensor((128,), "float16"), Y: T.Tensor((128,), "float16")):
-        with T.Kernel(mesh=(2,), blocks=1) as (rank, bx):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
             p = 1 - rank
             ch = T.channel(p, protocol="ub_ctp")
             T.read(ch, T.remote(X[:], peer=p), Y[:])
@@ -153,7 +153,7 @@ def test_default_workspace():
 def test_reject_competing_submitters():
     @T.prim_func
     def conflict(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
-        with T.Kernel(mesh=(2,), blocks=2) as (rank, bx):
+        with T.Kernel(2, mesh=(2,)) as (rank, bx):
             ch = T.channel(1 - rank, protocol="ub_ctp")
             T.read(ch, T.remote(X[:], peer=1 - rank), Y[:])
             T.drain(ch)
@@ -165,7 +165,7 @@ def test_reject_competing_submitters():
 def test_different_peers_cannot_share_batch():
     @T.prim_func
     def wrong(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
-        with T.Kernel(mesh=(3,), blocks=1) as (rank, bx):
+        with T.Kernel(1, mesh=(3,)) as (rank, bx):
             ws = T.alloc_shared((512,), "uint8")
             a = T.channel((rank + 1) % 3, protocol="ub_ctp", workspace=ws)
             b = T.channel((rank + 2) % 3, protocol="ub_ctp", workspace=ws)

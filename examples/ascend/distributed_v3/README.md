@@ -22,7 +22,8 @@ HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5
 
 ## Kernel and host contract
 
-* Declare a static mesh with `T.Kernel(mesh=(2,), blocks=1)`. A mixed kernel uses `mixed=True`, `T.Cube()` and one active `T.Vector(1)`. Schedule AIC/AIV handoffs explicitly.
+* Keep the local grid positional. Only an explicit `mesh=` selects a distributed mesh launch. `T.Kernel(B)` and `T.MixedKernel(B, sids=2)` keep their local bindings and ordinary compilation path.
+* Use `T.Kernel(B, mesh=(P,)) as (rank, bx)` or `T.MixedKernel(B, mesh=(P,)) as (rank, bx, sid)`. A two-dimensional mesh prefixes `(row, col)` instead of `rank`. Independent UB_MEM pulls can partition work across both AIVs. CommRW requires one issuer per rank, so use `T.MixedKernel(1, sids=1, mesh=(P,))` with `T.Vector(1)`. Schedule AIC/AIV handoffs explicitly.
 * Use `T.copy(T.remote(src, peer=p), ub)` for UB_MEM. It issues a direct MTE2 load. Use a compact, nonempty region with 32-byte aligned length and offsets. Insert the pipeline dependency before consuming or overwriting the UB tile. Multiple blocks can own disjoint tiles.
 * Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. One AIV owns the submission queues, one lane per peer. No raw queue manipulation is required.
 * `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.dump_plan()`. It lists static sites before loop expansion.

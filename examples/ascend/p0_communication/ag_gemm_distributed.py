@@ -14,7 +14,7 @@ from ag_gemm_mesh import K, M, N, make_ag_gemm_mesh
 def make_peer_copy(ranks):
     @T.prim_func
     def peer_copy(A: T.Tensor((32, 8), "int32"), Out: T.Tensor((32, 8), "int32")):
-        with T.Kernel(mesh=(ranks,), blocks=32) as (rank, block):
+        with T.Kernel(32, mesh=(ranks,)) as (rank, block):
             peer = (rank + 1) % ranks
             remote = T.remote(A[block : block + 1, :], peer=peer)
             T.wait(T.get(remote, Out[block : block + 1, :]))

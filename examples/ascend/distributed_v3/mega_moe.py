@@ -30,7 +30,7 @@ def mega_moe(path="hybrid"):
         Weight: T.Tensor((M, 2), "float32"),
         Out: T.Tensor((M, H), "float32"),
     ):
-        with T.Kernel(mesh=(2,), blocks=1, mixed=True) as (rank, bx):
+        with T.MixedKernel(1, sids=1, mesh=(2,)) as (rank, bx, _sid):
             with T.Cube():
                 a = T.alloc_l1((CAP, H), "float32")
                 w1 = T.alloc_l1((2 * H, H), "float32")

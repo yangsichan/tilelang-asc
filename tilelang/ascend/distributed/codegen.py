@@ -41,7 +41,7 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
     No generic TileLang launcher may use the resulting ABI. Its final
     argument is a GM pointer to the selected backend's private Launch record.
     """
-    if not isinstance(func, tirx.PrimFunc) or not has_distributed_calls(func):
+    if not isinstance(func, tirx.PrimFunc):
         raise ValueError("Expected one distributed P0 PrimFunc")
     ub_mem = backend in {"aiv_ub_mem", "aiv_ub_mem_mesh"}
     mesh = backend == "aiv_ub_mem_mesh"
@@ -56,9 +56,11 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
     if mesh:
         if not shape or len(shape) > 2 or any(v < 1 for v in shape) or not 2 <= prod(shape) <= 16:
-            raise ValueError("Mesh export requires T.Kernel with 2 to 16 ranks")
+            raise ValueError("Mesh export requires T.Kernel or T.MixedKernel with explicit mesh= and 2 to 16 ranks")
     elif shape:
-        raise ValueError("T.Kernel requires backend='aiv_ub_mem_mesh'")
+        raise ValueError("A launch with mesh= requires backend='aiv_ub_mem_mesh'")
+    if not has_distributed_calls(func):
+        raise ValueError("Expected a distributed kernel with communication operations")
     context = create_backend_context("ascend", None, "auto")
     with context.target:
         _, device, _, _, _ = lower_to_host_device_ir(func, context)

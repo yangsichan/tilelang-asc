@@ -132,7 +132,7 @@ def test_compile_for_live_mesh(live, monkeypatch):
     def make(shape, blocks):
         @T.prim_func
         def copy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
-            with T.Kernel(mesh=shape, blocks=blocks) as (rank, bx):
+            with T.Kernel(blocks, mesh=shape) as (rank, bx):
                 T.wait(T.get(T.remote(A[:], peer=1 - rank), B[:]))
 
         return copy

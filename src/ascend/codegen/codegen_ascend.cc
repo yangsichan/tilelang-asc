@@ -625,6 +625,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool incompatible_p0 = false, requires_relaxed = false;
   const bool v3 = f->HasNonzeroAttr("tl.distributed.v3");
   bool single_aiv_regions = true;
+  // Each UB_MEM pull uses the issuing AIV's own UB. CommRW and legacy
+  // transfers still require a single owner of their shared resources.
+  bool independent_mesh_pulls = v3 && distributed_mesh_world_ != 0;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
     if (const auto *alloc = n.as<AllocBufferNode>()) {
       auto scope = GetPtrStorageScope(alloc->buffer->data);
@@ -656,6 +659,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     if (const auto *call = n.as<CallNode>()) {
       auto dist_op = DistributedP0Op(call);
       has_distributed_p0_ |= !dist_op.empty();
+      if (!dist_op.empty() && dist_op != "v3_pull" && dist_op != "remote" &&
+          dist_op != "region" && dist_op != "rank" && dist_op != "world_size")
+        independent_mesh_pulls = false;
       requires_relaxed |= dist_op == "wait_until";
       if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
           call->op.same_as(tl::ascend_cross_core_wait_flag())) {
@@ -764,8 +770,11 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     ICHECK(!incompatible_p0)
         << "Distributed P0 reserves UB for AIN and does not support VF, user UB allocations or imported C";
     ICHECK(kernel_mode_ != AscendKernelMode::kCube &&
-           (kernel_mode_ != AscendKernelMode::kMix || single_aiv_regions))
-        << "Distributed P0 requires a vector kernel or one active AIV in an explicit mixed kernel";
+           (kernel_mode_ != AscendKernelMode::kMix || single_aiv_regions ||
+            independent_mesh_pulls))
+        << "Distributed communication requires a vector kernel or "
+           "T.MixedKernel(..., sids=1) with T.Vector(1). "
+           "Only independent V3 mesh pulls support two active AIVs";
     ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed P0 launch table capacity";
     auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
     if (distributed_mesh_world_) {

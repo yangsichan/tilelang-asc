@@ -14,7 +14,7 @@ def test_ascend_mesh_keeps_legacy_grid_and_export_metadata():
 
     @T.prim_func
     def mesh(src: T.Tensor((128,), "int32"), dst: T.Tensor((128,), "int32")):
-        with T.Kernel(mesh=(2, 2), blocks=2) as (row, col, bx):
+        with T.Kernel(2, mesh=(2, 2)) as (row, col, bx):
             peer = row * 2 + (1 - col)
             work = T.get(T.remote(src[bx * 64 : bx * 64 + 64], peer=peer), dst[bx * 64 : bx * 64 + 64])
             T.wait(work)
@@ -62,6 +62,7 @@ def test_channel_release_does_not_publish():
 
 def test_channel_mismatch_is_rejected():
     with pytest.raises(Exception, match="channel peer must match"):
+
         @T.prim_func
         def bad(src: T.Tensor((64,), "int32"), dst: T.Tensor((64,), "int32")):
             with T.Kernel(1):
@@ -109,6 +110,7 @@ def test_rejects_unbound_queue_and_unsupported_owner():
     with pytest.raises(NotImplementedError, match="AIV 0"):
         T.queue(0, owner=1)
     with pytest.raises(Exception, match="bound to a T.queue"):
+
         @T.prim_func
         def bad(src: T.Tensor((64,), "int32"), dst: T.Tensor((64,), "int32")):
             with T.Kernel(1):

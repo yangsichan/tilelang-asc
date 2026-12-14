@@ -20,7 +20,7 @@ def make_ag_gemm_mesh(*, blocks=BLOCKS, ranks=RANKS):
         Inbox: T.Tensor(((ranks - 1) * M, K), "float32"),
         Out: T.Tensor((ranks * M, N), "float32"),
     ):
-        with T.Kernel(mesh=(ranks,), blocks=blocks, mixed=True) as (rank, bx):
+        with T.MixedKernel(blocks, sids=1, mesh=(ranks,)) as (rank, bx, _sid):
             with T.Cube():
                 a_l1 = T.alloc_l1((ROWS, K), "float32")
                 w_l1 = T.alloc_l1((N, K), "float32")
@@ -71,6 +71,6 @@ def make_ag_gemm_mesh(*, blocks=BLOCKS, ranks=RANKS):
 @T.prim_func
 def mesh_copy(A: T.Tensor((BLOCKS, 8), "int32"), Out: T.Tensor((BLOCKS, 8), "int32")):
     # Synthetic 2×2 logical mesh on the four cards, not a physical link claim.
-    with T.Kernel(mesh=(2, 2), blocks=BLOCKS) as (group, dev, bx):
+    with T.Kernel(BLOCKS, mesh=(2, 2)) as (group, dev, bx):
         peer = (dev * 2 + group + 2) % RANKS
         T.wait(T.get(T.remote(A[bx : bx + 1, :], peer=peer), Out[bx : bx + 1, :]))
