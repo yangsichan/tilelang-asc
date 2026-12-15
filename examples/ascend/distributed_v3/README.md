@@ -1,42 +1,12 @@
-# Ascend 950DT distributed V3
+# Ascend 950DT distributed V3 · MegaMoE EP2 decode
 
-The experimental standalone mesh uses CANN 9.2.1 on dav-3510. A kernel can use both HCCL UB_MEM peer mappings and UB_CTP CommRW channels on a single registered HCCL arena. Each rank runs in the same process with its own ACL stream. The old Jetty and Get/Wait entry points stay available separately.
-
-For the single-kernel EP2 example, see [JIT kernels with a borrowed UB_MEM mapping](#jit-kernels-with-a-borrowed-ub_mem-mapping).
-
-## Run the mesh tests
-
-Source the CANN environment, use a TileLang build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`, and put the source root on `PYTHONPATH`. The four-rank case also needs `ml_dtypes`. Select idle, mutually connected devices and launch one Python process from the repository root.
-
-```bash
-export HCCL_NPU_SOCKET_PORT_RANGE=auto
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-python -m pytest -q testing/ascend/target/test_distributed_v3.py
-for case in pull exchange batch hybrid; do
-    python testing/ascend/target/test_distributed_v3.py "$case" 2 3
-done
-HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5 7
-```
-
-[The test kernels](../../../testing/ascend/target/test_distributed_v3.py) exercise direct remote GM to UB on two blocks, ordinary deferred writes and a read, a group of reads and writes sharing one commit, a mixed-protocol round trip with write-with-notify, and four-rank BF16 all-peer writes plus signal reads. The real hardware cases are opt-in. The pytest cases exercise IR validation, export and manifest handling.
-
-## Kernel and host contract
-
-* Keep the local grid positional. Only an explicit `mesh=` selects a distributed mesh launch. `T.Kernel(B)` and `T.MixedKernel(B, sids=2)` keep their local bindings and ordinary compilation path.
-* Use `T.Kernel(B, mesh=(P,)) as (rank, bx)` or `T.MixedKernel(B, mesh=(P,)) as (rank, bx, sid)`. A two-dimensional mesh prefixes `(row, col)` instead of `rank`. Independent UB_MEM pulls can partition work across both AIVs. CommRW requires one issuer per rank, so use `T.MixedKernel(1, sids=1, mesh=(P,))` with `T.Vector(1)`. Schedule AIC/AIV handoffs explicitly.
-* Use `T.copy(T.remote(src, peer=p), ub)` for UB_MEM. It issues a direct MTE2 load. Use a compact, nonempty region with 32-byte aligned length and offsets. Insert the pipeline dependency before consuming or overwriting the UB tile. Multiple blocks can own disjoint tiles.
-* Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. One AIV owns the submission queues, one lane per peer. No raw queue manipulation is required.
-* `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.dump_plan()`. It lists static sites before loop expansion.
-* Use `T.write(ch, value, T.remote(Control[i], peer=p))` for a scalar and `T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Ready[i], peer=p), epoch))` for a region with a same-peer notification. Both submit immediately. The notification orders only that region. To cover several writes, drain them first, write the epoch separately and drain again.
-* Allocate independent uint64 values with `dist.alloc_window` and nonzero epochs with `dist.alloc_signal`. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
-* Select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp")))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
-* Unsupported standalone mesh configurations include multiple CTP submitter blocks, SIMT communication, remote MTE3 stores, direct remote L1 reads, and cross-process V3 launches. The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
+[ep2_decode.py](ep2_decode.py) implements the TileLang side of the [DeepInfer comparison](#compare-with-deepinfer). Run the file directly for an [offline compilation check](#compile-and-check-the-example). Running the comparison on two NPUs requires an external DeepInfer installation and its test harness.
 
 ## JIT kernels with a borrowed UB_MEM mapping
 
-[ep2_decode.py](ep2_decode.py) is a second, independent example for 950DT. It schedules one mixed kernel with 32 blocks, one AIC and two AIVs per block. AIV0 supplies weights, AIC performs both MX GEMMs, and AIV1 dispatches, activates, quantizes, returns and combines rows. FC1 passes its accumulator to AIV1 through FIX. FC2 stores local GM tiles, then AIV1 returns completed experts while later experts are running. All device code is written in TileLang.
+The TileLang implementation schedules one mixed kernel with 32 blocks, one AIC and two AIVs per block. AIV0 supplies weights, AIC performs both MX GEMMs, and AIV1 dispatches, activates, quantizes, returns and combines rows. FC1 passes its accumulator to AIV1 through FIX. FC2 stores local GM tiles, then AIV1 returns completed experts while later experts are running. All device code is written in TileLang.
 
-The two entry points have different ownership rules.
+DeepInfer owns the symmetric mapping for this example. The [standalone mesh tests](#run-the-mesh-tests) use a separate allocation model.
 
 | | Standalone mesh | Caller-owned mapping |
 | --- | --- | --- |
@@ -64,47 +34,43 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 ASCEND_NPU_ARCH=dav-3510 python examples/ascend/
 python -m pytest -q testing/ascend/target/test_distributed_{mapped_ub_mem,progress}.py testing/ascend/target/test_ascend_packed_fp8.py
 ```
 
+### Compare with DeepInfer
+
 Execution requires the DeepInfer symmetric buffer layout from DeepGEMM-Ascend `fd5d22d`, transformed FP4 routed and FP8 shared weights, and precomputed Top-6 indices and weights. The example assumes H=5120, I=2304, 96 routed experts, one shared expert, capacity 64 per rank, BF16 output and no RMSNorm. Use distinct valid expert IDs per token, with -1 for a masked slot. Each expert has 128 rows. Both ranks must use the same token count and call order. Use one stream per rank and serialize workspace access.
 
 Before the first call, verify that the last 256 bytes of the mapping are reserved exclusively for this protocol. Zero them on both ranks and synchronize both ranks before launching. The host adapter checks the allocation and input layout. It does not register memory or initialize peer slots. Recreate the workspace collectively before progress counters wrap. Delayed consumers and all-empty route stress still require separate validation.
 
-## Small mesh MoE comparison
+In the DeepInfer harness, use `MegaMoECase.run_fused(..., low_latency=True)` as the baseline and `ep2_decode.fp8_fp4_mega_moe(..., low_latency=True)` for TileLang. Use the same inputs, routes, transformed weights and activation clamp for each pair. Keep separate output tensors and zero-initialized expert counters. Before timing, compare the BF16 outputs and all 48 local expert counts on both ranks.
 
-[mega_moe.py](mega_moe.py) and [moe_control.asc](moe_control.asc) implement one mixed launch per rank. Both use FP32, two ranks, 16 tokens per rank, four experts, Top-2, hidden and intermediate widths of 64, one AIC and one active AIV per rank. The host supplies the route map, inverse slots and weights. Each expert has space for all 32 tokens. Padded rows are computed and ignored during combine. Both ranks exchange full input shards and full padded expert results. The example measures a small fused schedule and includes neither routing computation nor production-scale sparse packing or quantization.
+## Run the mesh tests
 
-| Path | Dispatch | Return |
-| --- | --- | --- |
-| ub_mem | Direct peer pull into UB | Publish a local ready line, poll and pull the peer's results with MTE2 |
-| ub_ctp | CommRW read into GM, drain, load into UB | CommRW write with notification, drain, wait for the epoch |
-| hybrid | Direct peer pull into UB | Same CTP return |
+The separate standalone mesh tests use CANN 9.2.1 on dav-3510. Each rank runs in the same process with its own ACL stream. A kernel can use HCCL UB_MEM peer mappings and UB_CTP CommRW channels on a single registered HCCL arena.
 
-The operation sequence is dispatch, route gather, FC1, SwiGLU, FC2, exchange of expert results and weighted inverse gather. Each launch uses fresh flags. Both streams finish before the host resets them. The hand-written Ascend C control shares transport, GEMM microkernel, SIMD math helpers, ABI and host launcher with TileLang. This comparison measures the cost of expressing the schedule in TileLang. It does not establish parity with a separately tuned vendor MoE implementation.
-
-Run the following from this directory with the same environment as the tests. Use a fresh output directory per invocation.
+Source the CANN environment, use a TileLang build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`, and put the source root on `PYTHONPATH`. The four-rank case also needs `ml_dtypes`. Select idle, mutually connected devices and launch one Python process from the repository root.
 
 ```bash
-out=$(mktemp -d)
-for path in ub_mem hybrid ub_ctp; do
-    mkdir "$out/$path"
-    msprof --output="$out/$path" --task-time=on \
-        --application="python -u bench.py $path --devices 2 3 --warmup 10 --repeat 300"
-    python summarize.py --repeat 300 "$out/$path"
+export HCCL_NPU_SOCKET_PORT_RANGE=auto
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python -m pytest -q testing/ascend/target/test_distributed_v3.py
+for case in pull exchange batch hybrid; do
+    python testing/ascend/target/test_distributed_v3.py "$case" 2 3
 done
+HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5 7
 ```
 
-[bench.py](bench.py) checks each implementation on three NumPy references, including expert counts of 0, 32, 32 and 0. It then runs ten warmups per implementation followed by 300 timed launches each, alternating which implementation runs first. [summarize.py](summarize.py) checks device task order, drops the three correctness runs and the warmups, then pairs the two MIX_AIC durations by launch. Host launch and wait time is printed separately and excludes flag reset.
+[The test kernels](../../../testing/ascend/target/test_distributed_v3.py) exercise direct remote GM to UB on two blocks, ordinary deferred writes and a read, a group of reads and writes sharing one commit, a mixed-protocol round trip with write-with-notify, and four-rank BF16 all-peer writes plus signal reads. The real hardware cases are opt-in. The pytest cases exercise IR validation, export and manifest handling.
 
-### Observed 950DT results
+## Kernel and host contract
 
-The device metric is the longer of the two rank tasks on each launch, in microseconds. It includes waits for the other rank and can reflect skew from sequential host submission. Each cell contains p50 / p95.
-
-| Protocol | TileLang | Hand-written Ascend C | TileLang p50 change |
-| --- | ---: | ---: | ---: |
-| UB_MEM | 28.420 / 33.992 | 28.482 / 33.362 | −0.22% |
-| UB_CTP | 44.343 / 54.015 | 44.412 / 53.397 | −0.15% |
-| Hybrid | 41.745 / 51.869 | 41.590 / 53.670 | +0.37% |
-
-The largest absolute error across all three paths and both implementations was 4.18e-7 or less. The small timing differences between implementations are within the variation seen across runs. For these shapes UB_MEM had the lowest observed device median. Recheck larger widths, token counts, multiple queue owners and skewed traffic before selecting a protocol for a deployment.
+* Keep the local grid positional. Only an explicit `mesh=` selects a distributed mesh launch. `T.Kernel(B)` and `T.MixedKernel(B, sids=2)` keep their local bindings and ordinary compilation path.
+* Use `T.Kernel(B, mesh=(P,)) as (rank, bx)` or `T.MixedKernel(B, mesh=(P,)) as (rank, bx, sid)`. A two-dimensional mesh prefixes `(row, col)` instead of `rank`. Independent UB_MEM pulls can partition work across both AIVs. CommRW requires one issuer per rank, so use `T.MixedKernel(1, sids=1, mesh=(P,))` with `T.Vector(1)`. Schedule AIC/AIV handoffs explicitly.
+* Use `T.copy(T.remote(src, peer=p), ub)` for UB_MEM. It issues a direct MTE2 load. Use a compact, nonempty region with 32-byte aligned length and offsets. Insert the pipeline dependency before consuming or overwriting the UB tile. Multiple blocks can own disjoint tiles.
+* Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. One AIV owns the submission queues, one lane per peer. No raw queue manipulation is required.
+* `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.dump_plan()`. It lists static sites before loop expansion.
+* Use `T.write(ch, value, T.remote(Control[i], peer=p))` for a scalar and `T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Ready[i], peer=p), epoch))` for a region with a same-peer notification. Both submit immediately. The notification orders only that region. To cover several writes, drain them first, write the epoch separately and drain again.
+* Allocate independent uint64 values with `dist.alloc_window` and nonzero epochs with `dist.alloc_signal`. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
+* Select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp")))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
+* Unsupported standalone mesh configurations include multiple CTP submitter blocks, SIMT communication, remote MTE3 stores, direct remote L1 reads, and cross-process V3 launches. The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
 
 ## MC2 collective tasks
 
