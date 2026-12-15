@@ -1,16 +1,56 @@
 # Ascend 950DT distributed V3 examples
 
-Start with the two-rank mesh kernels. Each script contains a device function and a NumPy check for both ranks. The MC2 examples use a framework communication group. The larger MegaMoE example uses DeepInfer's symmetric allocation.
+For inference integration, start with the two-worker example. Each process submits its own rank on the framework's current stream. The standalone examples run the same mesh ABI from one process and check both ranks with NumPy.
 
 | Example | Communication | Computation |
 | --- | --- | --- |
+| [Two-worker peer add](framework_pull_add.py) | Framework-owned group and UB_MEM window | Reuse the peer add kernel with Torch inputs and outputs |
 | [Peer add](ub_mem_add.py) | UB_MEM pull into UB | Four blocks each add a row of 64 FP32 values |
 | [ReduceScatter](ub_ctp_reduce_scatter.py) | UB_CTP reads with one commit | Each rank adds two nonadjacent rows to its local rows |
 | [Sharded linear layer](hybrid_gemm.py) | UB_MEM pull and UB_CTP write with notification | A vector core exchanges tiles while a cube core runs two GEMMs |
 | [MC2 collectives](mc2_collectives.py) | Six group operations | [Fixed and variable layouts](#mc2-collective-tasks), repeated work and completion |
 | [MegaMoE EP2 decode](ep2_decode.py) | Caller-owned UB_MEM mapping | [DeepInfer comparison](#compare-with-deepinfer) with routing, quantization, GEMMs and combine |
 
-## Run the mesh examples
+## Bind an existing group and symmetric tensor
+
+The [two-worker example](framework_pull_add.py) uses the same `pull_add` function as the [standalone example](ub_mem_add.py). Use a dav-3510 build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`. Source the matching CANN environment. From the repository root, compile once and keep the binary and its adjacent JSON file together.
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export ASCEND_NPU_ARCH=dav-3510
+ex=examples/ascend/distributed_v3
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python "$ex/framework_pull_add.py" --compile /tmp/pull_add.bin
+```
+
+The hardware run requires two idle, connected NPUs, Torch NPU with HCCL, and the DeepInfer DeepGEMM-Ascend `SymmBuffer` API used by the EP2 example. This driver creates a dedicated EP2 allocation for demonstration and uses only its input area. Select the two devices allocated to your job. For example, on devices 2 and 3 run
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc-per-node=2 \
+    "$ex/framework_pull_add.py" /tmp/pull_add.bin
+```
+
+In an existing worker, keep its process group, device, stream and allocation. For a contiguous FP32 input `x[4, 64]` and a local FP32 output `y[4, 64]`, the integration is
+
+```python
+from tilelang.ascend import distributed as dist
+
+# Set up once per group. Each address points at the start of x as seen by this NPU.
+ctx = dist.bind(group=group, mesh_shape=(2,))
+kernel = dist.load_mesh("/tmp/pull_add.bin")
+window = dist.bind_window(ctx, x, peer_ptrs=peer_ptrs, owner=symm)
+
+# Submit on this rank after both inputs become readable.
+work = dist.launch(kernel, window, y, ctx=ctx)
+result = y + 1
+```
+
+- Each peer address must already be accessible from this NPU. Exchanging process-local pointers does not create a mapping. For a subview, add its byte offset to every mapped allocation base. The entry at `group.rank()` must equal `x.data_ptr()`. Keep the allocation owner alive and the addresses stable. Rebind after moving storage.
+- The current Torch NPU stream is resolved at each submission. A framework can provide `current_stream=callback` at bind time or pass `stream=stream` to an individual launch. Order dependencies between streams explicitly. There is no implicit group barrier.
+- `dist.wait(work)` waits only for this rank's launch. The example uses framework barriers to establish input readiness and reader completion. Protect inputs from reuse until all remote readers finish. At teardown call `dist.finalize(ctx=ctx)` on the bound device. This leaves framework streams, groups and allocations intact.
+- For UB_CTP, pass `commrw=dist.CommRW(arena=arena, peer_ptrs=bases, handles=handles)` to `bind`. The framework supplies an existing registered arena, per-rank CTP bases and exclusive device channel handles in group order, with zero for the local handle. Bind communication views at matching offsets in the arena. Use `signal=True` for zero-initialized uint64 signal slots. In hybrid kernels supply the UB_MEM addresses for each remote view too. Finish outstanding CTP work before switching streams.
+- The EP2 decode benchmark uses a separate JIT byte-offset mapping. The framework example demonstrates the typed mesh API without changing that benchmark.
+
+## Run the standalone mesh examples
 
 Use a dav-3510 TileLang build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`. Source the matching CANN 9.2.1 environment. Run from the repository root. Without device IDs, the scripts compile device binaries and print the communication plan without initializing a mesh.
 
@@ -142,6 +182,7 @@ Use the environment above for the offline tests. The four-rank device case also 
 export HCCL_NPU_SOCKET_PORT_RANGE=auto
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 python -m pytest -q testing/ascend/target/test_distributed_{v3,v3_examples,mc2}.py
+python -m pytest -q testing/python/runtime/test_ascend_distributed_{rank_host,mesh_host,mc2}.py
 
 # Optional hardware checks
 for case in pull exchange batch hybrid; do
@@ -160,9 +201,9 @@ HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5
 * Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. One AIV owns the submission queues, one lane per peer. No raw queue manipulation is required.
 * `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.dump_plan()`. It lists static sites before loop expansion.
 * Use `T.write(ch, value, T.remote(Control[i], peer=p))` for a scalar and `T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Ready[i], peer=p), epoch))` for a region with a same-peer notification. Both submit immediately. The notification orders only that region. To cover several writes, drain them first, write the epoch separately and drain again.
-* Allocate independent uint64 values with `dist.alloc_window` and nonzero epochs with `dist.alloc_signal`. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
-* Select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp")))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
-* Unsupported standalone mesh configurations include multiple CTP submitter blocks, SIMT communication, remote MTE3 stores, direct remote L1 reads, and cross-process V3 launches. The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
+* For standalone runs, allocate independent uint64 values with `dist.alloc_window` and nonzero epochs with `dist.alloc_signal`. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
+* For standalone runs, select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp")))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
+* Unsupported standalone mesh configurations include multiple CTP submitter blocks, SIMT communication, remote MTE3 stores and direct remote L1 reads. For multiple processes use [rank-local binding](#bind-an-existing-group-and-symmetric-tensor). The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
 
 ## Migration from V2
 

@@ -1,8 +1,7 @@
-"""Host facade for the Ascend P0 spike; import as dist.
+"""Ascend distributed Host API.
 
-The legacy API binds one rank per process. The standalone mesh API owns a
-single-host set of ranks and private streams. The two modes are exclusive.
-Device-side Get/Wait remain part of the compiled kernel, not this module.
+Use bind for a framework-owned rank and init_mesh for a standalone
+multi-device process. Both consume the same compiled mesh artifacts.
 """
 
 from __future__ import annotations
@@ -17,8 +16,12 @@ from ._jetty import InitConfig, JettyKernel, JettyWindow, JettyWork, _JettyWorld
 from ._mc2 import Mc2Config, Mc2Context, Mc2Run
 from ._mesh import Mesh as MeshContext
 from ._mesh import MeshBuffer, MeshWork, compile_mesh, finalize_mesh, init_mesh as _init_mesh, load_mesh, require_no_standalone_mesh
+from ._rank import BoundWindow, CommRW, RankContext, RankWork
 
 __all__ = [
+    "bind",
+    "bind_window",
+    "CommRW",
     "InitConfig",
     "Mc2Config",
     "JettyKernel",
@@ -44,6 +47,38 @@ _lock = RLock()
 _launch = None
 _world = None
 _generation = 0
+_bindings = set()
+
+
+def bind(*, group, mesh_shape, current_stream=None, commrw=None, library=None):
+    """Borrow the current NPU and one group rank. No process creation or collective.
+
+    group.rank() and group.size() are group-relative. current_stream() is
+    called on each launch without an explicit stream and defaults to Torch NPU.
+    Supply exclusive CommRW resources for kernels that use UB_CTP.
+    """
+    with _lock:
+        require_no_standalone_mesh()
+        if _world is not None and not isinstance(_world, Mc2Context):
+            raise RuntimeError("Finalize the legacy world before binding a rank")
+        ctx = RankContext(group, mesh_shape, current_stream, commrw, library)
+        for active in _bindings:
+            if ctx.device == active.device and (set(ctx._channels) & set(active._channels)) - {0}:
+                raise ValueError("CommRW channels already bound on this device")
+        _bindings.add(ctx)
+        return ctx
+
+
+def bind_window(ctx, tensor, *, peer_ptrs=None, signal=False, owner=None):
+    """Borrow a contiguous tensor view without copying, registering or clearing it.
+
+    peer_ptrs are the addresses of that exact view mapped into this rank,
+    in group order. CTP-only views can derive addresses from the bound arena.
+    Pass owner to retain a framework allocation whose views do not own storage.
+    """
+    if not isinstance(ctx, RankContext):
+        raise TypeError("Expected a framework context from dist.bind")
+    return ctx.bind_window(tensor, peer_ptrs, signal, owner)
 
 
 @dataclass(frozen=True)
@@ -122,6 +157,8 @@ def _stream_on_device(stream, device):
 def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None):
     """Initialize a standalone rank mesh on the selected CANN runtime."""
     with _lock:
+        if _bindings:
+            raise RuntimeError("Finalize bound ranks before initializing a standalone mesh")
         if _world is not None:
             raise RuntimeError("Finalize the active legacy world before initializing a standalone mesh")
         if config is not None:
@@ -151,7 +188,7 @@ def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False
             raise ValueError("MC2 takes the rank count and engine from its context")
         with _lock:
             return ctx.compile(func)
-    if isinstance(ctx, MeshContext):
+    if isinstance(ctx, (MeshContext, RankContext)):
         if specialize_world_size:
             raise ValueError("Mesh geometry is already static in the PrimFunc")
         if experimental:
@@ -178,6 +215,8 @@ def init(*, stream=None, config=None, mc2=None):
                 raise TypeError("Pass mc2=dist.Mc2Config(...) alone")
             _world = Mc2Context(mc2)
             return _world
+        if _bindings:
+            raise RuntimeError("Finalize bound ranks before initializing a legacy world")
         if _launch is None:
             raise RuntimeError("The launcher must call dist.configure_hccl before dist.init")
         if config is not None:
@@ -277,6 +316,8 @@ def launch(kernel, *args, ctx=None, stream=None, mesh=None):
     """Enqueue an AOT kernel on the selected Host backend."""
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, RankContext):
+        return ctx.launch(kernel, args, stream)
     if isinstance(ctx, Mc2Context):
         if stream is not None:
             raise ValueError("The framework MC2 session owns the stream")
@@ -364,6 +405,8 @@ def _complete(world, work):
 
 def wait(work):
     """Observe this generation's exact saved completion (or failure)."""
+    if isinstance(work, RankWork):
+        return work._ctx.wait(work)
     if isinstance(work, Mc2Run):
         with _lock:
             return work.wait()
@@ -390,11 +433,13 @@ def _drain(world):
 
 
 def close(resource):
-    """Deregister and free a base tensor allocated by this world.
+    """Release a borrowed binding or free a base tensor allocated by this world.
 
     The caller must already have fenced other streams and remote consumers.
     A slice is not a closeable resource, and all of its aliases become invalid.
     """
+    if isinstance(resource, BoundWindow):
+        return resource._ctx.close_window(resource)
     if isinstance(resource, JettyWindow):
         with _lock:
             return resource._world.close_window(resource)
@@ -417,6 +462,11 @@ def finalize(*, ctx=None, mesh=None):
         raise TypeError("Specify ctx or mesh, not both")
     if isinstance(ctx, MeshContext):
         mesh, ctx = ctx, None
+    if isinstance(ctx, RankContext):
+        with _lock:
+            ctx.finalize()
+            _bindings.discard(ctx)
+        return
     if mesh is not None:
         return finalize_mesh(mesh)
     with _lock:

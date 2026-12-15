@@ -46,6 +46,12 @@ class _Native:
             ("init", "aclInit", (_P,)),
             ("finalize", "aclFinalize", ()),
             ("device", "aclrtSetDevice", (_I,)),
+            ("get_device", "aclrtGetDevice", (C.POINTER(_I),)),
+            ("event", "aclrtCreateEvent", (_OUT,)),
+            ("record_event", "aclrtRecordEvent", (_P, _P)),
+            ("query_event", "aclrtQueryEventStatus", (_P, C.POINTER(_I))),
+            ("wait_event", "aclrtSynchronizeEvent", (_P,)),
+            ("destroy_event", "aclrtDestroyEvent", (_P,)),
             ("physical", "aclrtGetPhyDevIdByUserDevId", (_I, C.POINTER(_I))),
             ("capacity", "aclrtGetDeviceInfo", (_I, _I, C.POINTER(C.c_int64))),
             ("stream", "aclrtCreateStream", (_OUT,)),
@@ -168,6 +174,35 @@ def _geometry(devices, mesh_shape):
     return devices, shape
 
 
+def _write_ctp(native, ptr, handles, bases, local):
+    """The V3 record suffix uses CTP addresses even if MEM has different mappings."""
+    table = (_Q * (2 * _MAX + 1))()
+    table[: len(handles)] = handles
+    table[_MAX : _MAX + len(bases)] = bases
+    table[-1] = local
+    native.copy(ptr + native.record_size, C.sizeof(table), table, C.sizeof(table), _HOST_TO_DEVICE)
+
+
+def _write_rank_record(native, ptr, kernel, rank, size, regions):
+    """Pack regions by device ABI index. The self peer entry carries the V3 signal tag."""
+    count = len(kernel.device_params)
+    locals_, bytes_, peers = (_Q * count)(), (_Q * count)(), (_Q * (count * size))()
+    for i, local, nbytes, mapped, signal in regions:
+        locals_[i], bytes_[i] = local, nbytes
+        if kernel._plan and signal:
+            peers[i * size + rank] = 1
+        if kernel.device_params[i] in kernel._remote:
+            for peer, base in enumerate(mapped):
+                if peer != rank:
+                    peers[i * size + peer] = base
+    native.write_record(ptr, rank, size, count, locals_, bytes_, peers)
+
+
+def _submit_rank(native, fn, blocks, stream, pointers, record):
+    values = (_P * (len(pointers) + 1))(*pointers, record)
+    native.submit(fn, blocks, stream, None, values, C.sizeof(values), None, 0)
+
+
 class Mesh:
     """One standalone ACL process, ordered devices and one private stream per rank."""
 
@@ -254,11 +289,7 @@ class Mesh:
         if suffix:
             for dev, ptr, window in zip(self.devices, self._records, self._windows):
                 n.device(dev)
-                table = (_Q * (2 * _MAX + 1))()
-                table[:size] = window[3]
-                table[_MAX : _MAX + size] = window[-1] if len(window) == 5 else window[2]
-                table[-1] = window[0]
-                n.copy(ptr + n.record_size, suffix, table, suffix, _HOST_TO_DEVICE)
+                _write_ctp(n, ptr, window[3], window[-1] if len(window) == 5 else window[2], window[0])
 
     def _require(self, *, idle=False):
         if self._closed or self._poisoned:
@@ -388,30 +419,24 @@ class Mesh:
                 raise ValueError("Window waits, samples and notifications require dist.alloc_signal")
             if any(order[i]._signal for i in spec._zeros):
                 raise ValueError("Zero is reserved for signal initialization. Use dist.alloc_window for control values")
-            count = len(order)
             work = MeshWork(self)
             try:
                 fns = self._prepare(kernel)
                 for rank, (dev, _) in enumerate(self._streams):
                     self._n.device(dev)
-                    locals_, bytes_, peers = (_Q * count)(), (_Q * count)(), (_Q * (count * size))()
+                    regions = []
                     for i in spec.region_params:
                         buf = order[i]
-                        locals_[i], bytes_[i] = buf._pointers[rank], buf.nbytes
-                        # Self is never a remote peer. In the V3 ABI only, use
-                        # the otherwise empty self entry as the signal tag.
-                        if spec._plan and buf._signal:
-                            peers[i * size + rank] = 1
+                        mapped = ()
                         if spec.device_params[i] in kernel._remote:
-                            for peer, base in enumerate(self._windows[rank][2]):
-                                if peer != rank:
-                                    peers[i * size + peer] = base + buf._offset
-                    self._n.write_record(self._records[rank], rank, size, count, locals_, bytes_, peers)
+                            mapped = tuple(base + buf._offset for base in self._windows[rank][2])
+                        regions.append((i, buf._pointers[rank], buf.nbytes, mapped, buf._signal))
+                    _write_rank_record(self._n, self._records[rank], spec, rank, size, regions)
                 self._work = work
                 for rank, (dev, stream) in enumerate(self._streams):
                     self._n.device(dev)
-                    values = (_P * (count + 1))(*(b._pointers[rank] for b in order), self._records[rank])
-                    self._n.submit(fns[rank], spec.blocks, stream, None, values, C.sizeof(values), None, 0)
+                    pointers = tuple(b._pointers[rank] for b in order)
+                    _submit_rank(self._n, fns[rank], spec.blocks, stream, pointers, self._records[rank])
             except Exception as exc:
                 self._poisoned = True
                 work._error = exc
@@ -564,7 +589,7 @@ def _compile_mesh(func, *, output=None, mesh=None):
 
     if mesh is not None:
         with _owner_lock, mesh._lock:
-            if mesh is not _owner:
+            if isinstance(mesh, Mesh) and mesh is not _owner:
                 raise ValueError("Expected the active standalone mesh")
             mesh._require()
             shape, limits = mesh.shape, mesh._limits

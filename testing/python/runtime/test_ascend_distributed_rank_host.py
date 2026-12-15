@@ -1,0 +1,284 @@
+"""Rank-local host contracts, with no HCCL initialization or accelerator use."""
+
+import ctypes as C
+import sys
+import weakref
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from tilelang.ascend import distributed as dist
+from tilelang.ascend.distributed import _mesh as m
+
+
+class Native:
+    """Only implement calls permitted for a borrowed rank."""
+
+    record_size = 2312
+    device_id = 5
+    stream = 11
+    next_ptr = 2**30
+    ready = False
+    fail_record = False
+
+    def __init__(self):
+        self.records, self.submits, self.suffixes = [], [], []
+        self.live, self.events, self.waits, self.syncs = set(), {}, [], []
+
+    def get_device(self, out):
+        out._obj.value = self.device_id
+
+    def capacity(self, dev, kind, out):
+        assert dev == 5
+        out._obj.value = 32
+
+    def alloc(self, out, size, mode):
+        self.next_ptr += 4096
+        out._obj.value = self.next_ptr
+        self.live.add(self.next_ptr)
+
+    def free(self, ptr):
+        self.live.remove(ptr)
+
+    def load(self, blob, size, config, out):
+        self.alloc(out, size, None)
+
+    def function(self, binary, name, out):
+        assert binary.value in self.live
+        out._obj.value = 999
+
+    unload = free
+
+    def write_record(self, ptr, rank, size, count, local, lengths, peers):
+        assert ptr in self.live
+        self.records.append((rank, size, tuple(local), tuple(lengths), tuple(peers)))
+
+    def copy(self, ptr, size, table, length, kind):
+        assert ptr - self.record_size in self.live
+        self.suffixes.append(tuple(table))
+
+    def submit(self, fn, blocks, stream, config, args, nbytes, *unused):
+        assert fn == 999 and args[-1] in self.live and C.sizeof(args) == nbytes
+        self.submits.append((stream, tuple(args)))
+
+    def event(self, out):
+        self.alloc(out, 0, None)
+        self.events[out._obj.value] = None
+
+    def record_event(self, event, stream):
+        if self.fail_record:
+            raise RuntimeError("event record failed")
+        self.events[event] = stream
+
+    def query_event(self, event, out):
+        assert event in self.events
+        out._obj.value = int(self.ready)
+
+    def wait_event(self, event):
+        self.waits.append(self.events[event])
+
+    def destroy_event(self, event):
+        del self.events[event]
+        self.free(event)
+
+    def sync(self, stream, timeout):
+        self.syncs.append(stream)
+
+
+class Tensor:
+    def __init__(self, ptr, dtype="float32", shape=(8,)):
+        self.ptr, self.dtype, self.shape = ptr, dtype, shape
+        self.device = SimpleNamespace(type="npu", index=5)
+
+    def is_contiguous(self):
+        return True
+
+    def element_size(self):
+        return {"float32": 4, "uint64": 8, "uint8": 1}[self.dtype]
+
+    def data_ptr(self):
+        return self.ptr
+
+
+def group(rank=1):
+    return SimpleNamespace(rank=lambda: rank, size=lambda: 2)
+
+
+def kernel():
+    return m.MeshKernel(
+        "pull", (2,), 2, ("Y", "X"), (1,), b"image", (("X", (8,), "float32"), ("Y", (8,), "float32")), frozenset({"X"}), False
+    )
+
+
+@pytest.fixture
+def native(monkeypatch):
+    fake = Native()
+    monkeypatch.setattr(m, "_Native", lambda _: fake)
+    yield fake
+    fake.device_id = 5
+    for context in tuple(dist._bindings):
+        dist.finalize(ctx=context)
+    assert not fake.live and not fake.events
+
+
+def test_async_rank_reuses_mapping_and_borrows_current_stream(native):
+    ctx = dist.bind(group=group(), mesh_shape=(2,), current_stream=lambda: native.stream)
+    owner = Tensor(2048)
+    retained = weakref.ref(owner)
+    x = dist.bind_window(ctx, Tensor(1024), peer_ptrs=(4096, 1024), owner=owner)
+    del owner
+    k = kernel()
+    y = Tensor(8192)
+    output = weakref.ref(y)
+    first = dist.launch(k, x, y, ctx=ctx)
+    del y
+    native.stream = 12
+    dist.launch(k, x, Tensor(16384), ctx=ctx)
+    dist.launch(k, x, Tensor(32768), ctx=ctx, stream=13)
+    assert retained() is not None and output() is not None
+    assert not native.waits and not native.syncs
+    assert [s for s, _ in native.submits] == [11, 12, 13]
+    assert native.records == [(1, 2, (0, 1024), (0, 32), (0, 0, 4096, 0))]
+    assert native.submits[0][1][:-1] == (8192, 1024)
+    with pytest.raises(RuntimeError, match="still in use"):
+        dist.close(x)
+    dist.wait(first)
+    dist.wait(first)
+    assert native.waits == [11] and output() is None
+    dist.finalize(ctx=ctx)
+    dist.finalize(ctx=ctx)
+    assert native.waits == [11, 12, 13] and retained() is None
+    with pytest.raises(RuntimeError, match="closed"):
+        dist.launch(k, x, Tensor(8192), ctx=ctx)
+
+
+def test_context_and_address_validation(native):
+    ctx = dist.bind(group=group(), mesh_shape=(2,))
+    other = dist.bind(group=group(0), mesh_shape=(2,))
+    with pytest.raises(RuntimeError, match="bound ranks"):
+        dist.init_mesh((0, 1), (2,))
+    with pytest.raises(ValueError, match="group rank"):
+        dist.bind_window(ctx, Tensor(1024), peer_ptrs=(1024, 2048))
+    with pytest.raises(ValueError, match="aligned"):
+        dist.bind_window(ctx, Tensor(1024), peer_ptrs=(123, 1024))
+    with pytest.raises(ValueError, match="peer_ptrs"):
+        dist.bind_window(ctx, Tensor(1024))
+    t = Tensor(1024)
+    x = dist.bind_window(ctx, t, peer_ptrs=(2048, 1024))
+    k, y = kernel(), Tensor(4096)
+    with pytest.raises(ValueError, match="foreign"):
+        dist.launch(k, x, y, ctx=other, stream=1)
+    with pytest.raises(ValueError, match="bound window"):
+        dist.launch(k, t, y, ctx=ctx, stream=1)
+    with pytest.raises(ValueError, match="Overlapping"):
+        dist.launch(k, x, t, ctx=ctx, stream=1)
+    with pytest.raises(ValueError, match="another device"):
+        dist.launch(k, x, y, ctx=ctx, stream=SimpleNamespace(device=SimpleNamespace(type="npu", index=4)))
+    t.ptr += 32
+    with pytest.raises(ValueError, match="address"):
+        dist.launch(k, x, y, ctx=ctx, stream=1)
+    native.device_id = 4
+    with pytest.raises(RuntimeError, match="bound NPU"):
+        dist.launch(k, x, y, ctx=ctx, stream=1)
+    assert not native.submits
+
+
+def test_hybrid_addresses_and_channel_ownership(native):
+    commrw = dist.CommRW(arena=Tensor(1024, "uint8", (1024,)), peer_ptrs=(8192, 1024), handles=(44, 0))
+    ctx = dist.bind(group=group(), mesh_shape=(2,), commrw=commrw)
+    with pytest.raises(ValueError, match="already bound"):
+        dist.bind(group=group(), mesh_shape=(2,), commrw=commrw)
+    x = dist.bind_window(ctx, Tensor(1152), peer_ptrs=(4224, 1152))
+    signal = dist.bind_window(ctx, Tensor(1024, "uint64"), peer_ptrs=(4096, 1024), signal=True)
+    k = replace(
+        kernel(),
+        blocks=1,
+        protocols=("ub_mem", "ub_ctp"),
+        region_params=(0, 1),
+        _plan=("pull", "write", "drain"),
+        _signals=(0,),
+        _remote=frozenset({"X", "Y"}),
+        _parameters=(("X", (8,), "float32"), ("Y", (8,), "uint64")),
+    )
+    with pytest.raises(ValueError, match="registered arena"):
+        dist.launch(k, x, Tensor(8192, "uint64"), ctx=ctx, stream=3)
+    with pytest.raises(ValueError, match="signal binding"):
+        dist.launch(k, x, dist.bind_window(ctx, Tensor(1024, "uint64")), ctx=ctx, stream=3)
+    dist.launch(k, x, signal, ctx=ctx, stream=3)
+    dist.launch(k, x, signal, ctx=ctx, stream=3)
+    assert native.records == [(1, 2, (1024, 1152), (64, 32), (4096, 1, 4224, 0))]
+    (suffix,) = native.suffixes
+    assert suffix[:2] == (44, 0) and suffix[16:18] == (8192, 1024) and suffix[-1] == 1024
+    with pytest.raises(RuntimeError, match="CommRW queue"):
+        dist.launch(k, x, signal, ctx=ctx, stream=4)
+    native.ready = True
+    dist.launch(k, x, signal, ctx=ctx, stream=4)
+    assert len(native.events) == 1 and not native.waits
+    dist.close(signal)
+    with pytest.raises(ValueError, match="closed"):
+        dist.launch(k, x, signal, ctx=ctx, stream=4)
+
+
+def test_failure_keeps_buffers_until_drain(native):
+    ctx = dist.bind(group=group(), mesh_shape=(2,))
+    x = dist.bind_window(ctx, Tensor(1024), peer_ptrs=(4096, 1024))
+    native.fail_record = True
+    with pytest.raises(RuntimeError, match="event record failed"):
+        dist.launch(kernel(), x, Tensor(2048), ctx=ctx, stream=17)
+    assert native.live and native.events
+    dist.finalize(ctx=ctx)
+    assert native.syncs == [17] and not native.live
+
+
+@pytest.fixture
+def compiler(monkeypatch):
+    from tilelang.ascend.distributed import codegen
+
+    monkeypatch.setattr(codegen, "compile_device", lambda _: b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(64))
+
+
+def test_framework_example_compiles_for_rank(native, compiler):
+    from examples.ascend.distributed_v3.framework_pull_add import pull_add
+
+    ctx = dist.bind(group=group(0), mesh_shape=(2,))
+    k = dist.compile_kernel(pull_add, ctx=ctx)
+    assert k.protocols == ("ub_mem",) and k.blocks == 4
+    x = dist.bind_window(ctx, Tensor(4096, shape=(4, 64)), peer_ptrs=(4096, 8192))
+    dist.launch(k, x, Tensor(16384, shape=(4, 64)), ctx=ctx, stream=9)
+    assert native.records[0][:2] == (0, 2)
+
+
+def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, monkeypatch):
+    from examples.ascend.distributed_v3.ub_ctp_reduce_scatter import reduce_scatter
+
+    stream = SimpleNamespace(device=SimpleNamespace(type="npu", index=5), npu_stream=31)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: stream)))
+    comm = dist.CommRW(arena=Tensor(1024, "uint8", (2048,)), peer_ptrs=(8192, 1024), handles=(44, 0))
+    ctx = dist.bind(group=group(), mesh_shape=(2,), commrw=comm)
+    k = dist.compile_kernel(reduce_scatter, ctx=ctx)
+    assert k.protocols == ("ub_ctp",)
+    x = dist.bind_window(ctx, Tensor(1088, shape=(4, 64)))
+    inbox = dist.bind_window(ctx, Tensor(2112, shape=(2, 64)))
+    y = Tensor(4096, shape=(2, 64))
+    dist.wait(dist.launch(k, x, inbox, y, ctx=ctx))
+    stream.npu_stream = 32
+    dist.launch(k, x, inbox, y, ctx=ctx)
+    assert [s for s, _ in native.submits] == [31, 32]
+    assert len(native.records) == 1 and native.suffixes[0][-1] == 1024
+    comm.arena.ptr += 32
+    with pytest.raises(ValueError, match="arena changed"):
+        dist.launch(k, x, inbox, y, ctx=ctx)
+
+
+def test_changed_mapping_is_not_reused_while_in_flight(native):
+    ctx = dist.bind(group=group(), mesh_shape=(2,))
+    k = kernel()
+    for i in range(40):
+        x = dist.bind_window(ctx, Tensor(1024 + 32 * i), peer_ptrs=(4096 + 32 * i, 1024 + 32 * i))
+        dist.launch(k, x, Tensor(8192 + 32 * i), ctx=ctx, stream=2)
+    assert len({args[-1] for _, args in native.submits}) == 40
+    assert all(args[-1] in native.live for _, args in native.submits)
+    native.ready = True
+    dist.close(x)
+    assert len(ctx._records) <= 32 and not native.events

@@ -1,0 +1,354 @@
+"""Rank-local AOT launches with borrowed framework resources."""
+
+from __future__ import annotations
+
+import ctypes as C
+from dataclasses import dataclass
+from math import prod
+from threading import RLock
+
+from . import _mesh as m
+
+_WIDTH = {"float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "uint64": 8}
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommRW:
+    """One registered symmetric arena, CTP peer bases and exclusive device channels in group order."""
+
+    arena: object
+    peer_ptrs: tuple[int, ...]
+    handles: tuple[int, ...]
+
+
+@dataclass(frozen=True, eq=False)
+class BoundWindow:
+    """A view of an existing allocation. Only its binding belongs to TileLang."""
+
+    _ctx: RankContext
+    _view: tuple
+    _peers: tuple
+    _signal: bool
+
+
+@dataclass(eq=False)
+class RankWork:
+    _ctx: RankContext
+    _stream: int
+    _event: int
+    _record: int
+    _keepalive: tuple
+    _ctp: bool
+    _recorded: bool = False
+    _done: bool = False
+    _error: Exception | None = None
+
+
+def _address(ptr, nbytes, align=m._ALIGN):
+    if type(ptr) is not int or ptr <= 0 or ptr % align or ptr + nbytes > 2**64:
+        raise ValueError(f"Expected a valid {align}-byte aligned device address")
+
+
+def _view(tensor, device, *, arena=False):
+    dev = getattr(tensor, "device", None)
+    if getattr(dev, "type", None) not in {"npu", "privateuseone"} or dev.index != device or not tensor.is_contiguous():
+        raise ValueError("Expected a contiguous tensor on the bound NPU")
+    dtype = str(tensor.dtype).removeprefix("torch.")
+    shape, ptr, width = tuple(tensor.shape), tensor.data_ptr(), tensor.element_size()
+    if not shape or min(shape) <= 0 or width <= 0 or (not arena and _WIDTH.get(dtype) != width):
+        raise ValueError("Expected a non-empty tensor with a supported mesh dtype")
+    nbytes = prod(shape) * width
+    _address(ptr, nbytes)
+    return shape, dtype, ptr, nbytes
+
+
+def _mapping(ptrs, rank, size, local, nbytes):
+    ptrs = tuple(ptrs)
+    if len(ptrs) != size or ptrs[rank] != local:
+        raise ValueError("Expected one mapped pointer per group rank, including the local tensor address")
+    for ptr in ptrs:
+        _address(ptr, nbytes)
+    return ptrs
+
+
+class RankContext:
+    """Borrow one rank on the caller's current device, without initializing ACL or HCCL."""
+
+    def __init__(self, group, mesh_shape, current_stream, commrw, library):
+        self.group = group
+        self.rank, self.size = group.rank(), group.size()
+        if type(self.size) is not int or not 2 <= self.size <= m._MAX or type(self.rank) is not int or not 0 <= self.rank < self.size:
+            raise ValueError("Invalid group rank or size")
+        _, self.shape = m._geometry(range(self.size), mesh_shape)
+        if current_stream is not None and not callable(current_stream):
+            raise TypeError("current_stream must be a callable")
+        self._current_stream = current_stream
+        self._lock = RLock()
+        self._closed = self._failed = False
+        self._windows = {}
+        self._functions = {}
+        self._loaded = []
+        self._records = {}
+        self._pending = {}  # stream handle -> ordered outstanding work
+        self._ctp_pending = 0
+        self._ctp_stream = None
+        self._n = m._Native(library)
+        self.device = self._device()
+        cube, vec = C.c_int64(), C.c_int64()
+        self._n.capacity(self.device, m._CUBE_CORES, C.byref(cube))
+        self._n.capacity(self.device, m._VECTOR_CORES, C.byref(vec))
+        self._limits = ((cube.value, vec.value),)
+        self.protocols = ("ub_mem",)
+        self._commrw = commrw
+        self._channels = ()
+        if commrw is not None:
+            if not isinstance(commrw, CommRW):
+                raise TypeError("Expected dist.CommRW")
+            self._arena = _view(commrw.arena, self.device, arena=True)
+            self._bases = _mapping(commrw.peer_ptrs, self.rank, self.size, *self._arena[2:])
+            handles = tuple(commrw.handles)
+            if len(handles) != self.size or handles[self.rank] != 0:
+                raise ValueError("Expected one CommRW handle per rank and zero for self")
+            for i, handle in enumerate(handles):
+                if i != self.rank:
+                    _address(handle, 1, 1)
+            if len(set(handles)) != self.size:
+                raise ValueError("Each peer requires its own CommRW channel")
+            self._channels = handles
+            self.protocols = ("ub_mem", "ub_ctp")
+
+    def _device(self):
+        device = m._I()
+        self._n.get_device(C.byref(device))
+        return device.value
+
+    def _check_device(self):
+        if self._device() != self.device:
+            raise RuntimeError("Select the bound NPU before using this context")
+
+    def _require(self):
+        if self._closed or self._failed:
+            raise RuntimeError("Rank context is closed or failed")
+        self._check_device()
+
+    def _stream(self, stream):
+        if stream is None:
+            if self._current_stream is None:
+                import torch_npu
+
+                stream = torch_npu.npu.current_stream()
+            else:
+                stream = self._current_stream()
+        dev = getattr(stream, "device", None)
+        if dev is not None and (getattr(dev, "type", None) not in {"npu", "privateuseone"} or dev.index != self.device):
+            raise ValueError("Stream belongs to another device")
+        handle = getattr(stream, "npu_stream", stream)
+        if type(handle) is not int or not 0 <= handle < 2**64:
+            raise TypeError("Expected an NPU stream or ACL stream handle")
+        return stream, handle
+
+    def _in_arena(self, ptr, nbytes):
+        if self._commrw is None:
+            return False
+        base, capacity = self._arena[2:]
+        return base <= ptr and ptr + nbytes <= base + capacity
+
+    def bind_window(self, tensor, peer_ptrs, signal, owner):
+        with self._lock:
+            self._require()
+            view = _view(tensor, self.device)
+            _, dtype, ptr, nbytes = view
+            if type(signal) is not bool or signal and (dtype != "uint64" or ptr % 64 or not self._in_arena(ptr, nbytes)):
+                raise ValueError("Signals require a 64-byte aligned uint64 view in the registered CommRW arena")
+            if peer_ptrs is None:
+                if not self._in_arena(ptr, nbytes):
+                    raise ValueError("Provide peer_ptrs for UB_MEM or a view in the registered CommRW arena")
+                peers = ()
+            else:
+                peers = _mapping(peer_ptrs, self.rank, self.size, ptr, nbytes)
+            window = BoundWindow(self, view, peers, signal)
+            self._windows[window] = tensor, owner
+            return window
+
+    def _arguments(self, kernel, args):
+        if not isinstance(kernel, m.MeshKernel) or kernel.mesh_shape != self.shape:
+            raise ValueError("Expected a kernel matching the bound mesh")
+        if not set(kernel.protocols).issubset(self.protocols):
+            raise ValueError("Missing required CommRW binding")
+        m._check_blocks(kernel.blocks, kernel._mixed, self._limits)
+        if len(args) != len(kernel._parameters):
+            raise ValueError("Wrong kernel argument count")
+        ctp = "ub_ctp" in kernel.protocols
+        if ctp and _view(self._commrw.arena, self.device, arena=True) != self._arena:
+            raise ValueError("CommRW arena changed after binding")
+        bindings, spans = {}, []
+        for (name, shape, dtype), arg in zip(kernel._parameters, args):
+            window = arg if isinstance(arg, BoundWindow) else None
+            if window is not None and window not in self._windows:
+                raise ValueError(f"{name}: closed or foreign window")
+            view = _view(self._windows[window][0] if window else arg, self.device)
+            if view[:2] != (shape, dtype) or window and window._view != view:
+                raise ValueError(f"{name}: tensor layout or address does not match the binding")
+            ptr, nbytes = view[2:]
+            # A poll can invalidate a full cache line, including adjacent payload bytes.
+            span = (nbytes + 63) // 64 * 64 if window and window._signal else nbytes
+            if any(ptr < hi and lo < ptr + span for lo, hi in spans):
+                raise ValueError("Overlapping kernel arguments or signal cache lines")
+            spans.append((ptr, ptr + span))
+            bindings[name] = ptr, nbytes, window
+        pointers, regions = [], []
+        for i, name in enumerate(kernel.device_params):
+            ptr, nbytes, window = bindings[name]
+            pointers.append(ptr)
+            if i not in kernel.region_params:
+                continue
+            if ctp and (window is None or not self._in_arena(ptr, nbytes)):
+                raise ValueError(f"{name}: CommRW requires a bound view in its registered arena")
+            signal = window is not None and window._signal
+            if (i in kernel._signals and not signal) or (i in kernel._zeros and signal):
+                raise ValueError(f"{name}: incorrect signal binding")
+            peers = ()
+            if name in kernel._remote:
+                if window is None or ("ub_mem" in kernel.protocols and not window._peers):
+                    raise ValueError(f"{name}: remote access requires a bound window with peer_ptrs")
+                # CTP uses its own base table plus the local view offset.
+                peers = window._peers or self._bases
+            regions.append((i, ptr, nbytes, peers, signal))
+        return pointers, tuple(regions)
+
+    def _prepare(self, kernel, regions):
+        n = self._n
+        if kernel not in self._functions:
+            binary, fn = m._P(), m._P()
+            n.load(C.create_string_buffer(kernel._binary), len(kernel._binary), None, C.byref(binary))
+            self._loaded.append(binary.value)
+            n.function(binary, kernel.symbol.encode(), C.byref(fn))
+            self._functions[kernel] = fn.value
+        # Records are immutable while kernels can read them, including on other streams.
+        key = kernel, regions
+        if key not in self._records:
+            ctp = "ub_ctp" in kernel.protocols
+            suffix = (2 * m._MAX + 1) * 8 if ctp else 0
+            ptr = m._P()
+            n.alloc(C.byref(ptr), n.record_size + suffix, m._NORMAL_ONLY)
+            try:
+                m._write_rank_record(n, ptr.value, kernel, self.rank, self.size, regions)
+                if ctp:
+                    m._write_ctp(n, ptr.value, self._channels, self._bases, self._arena[2])
+            except Exception:
+                n.free(ptr.value)
+                raise
+            self._records[key] = ptr.value
+        return self._functions[kernel], self._records[key]
+
+    def _complete(self, work, *, poll=False):
+        if work._done:
+            return True
+        n = self._n
+        try:
+            if not work._recorded:
+                # Failure after a possible submission. Retain storage until the stream drains.
+                n.sync(work._stream, 15000)
+            elif poll:
+                status = m._I()
+                n.query_event(work._event, C.byref(status))
+                if status.value != 1:  # ACL_EVENT_RECORDED_STATUS_COMPLETE
+                    return False
+            else:
+                n.wait_event(work._event)
+            n.destroy_event(work._event)
+        except Exception as exc:
+            self._failed = True
+            work._error = exc
+            raise
+        work._done = True
+        work._keepalive = ()
+        del self._pending[work._stream][work]
+        if not self._pending[work._stream]:
+            del self._pending[work._stream]
+        if work._ctp:
+            self._ctp_pending -= 1
+        return True
+
+    def _outstanding(self):
+        for queue in self._pending.values():
+            yield from queue
+
+    def _reap(self):
+        # Per-stream FIFO. Avoid polling every queued event on a busy stream.
+        for queue in tuple(self._pending.values()):
+            while queue:
+                if not self._complete(next(iter(queue)), poll=True):
+                    break
+        if len(self._records) > 32:
+            live = {w._record for w in self._outstanding()}
+            for key, ptr in tuple(self._records.items()):
+                if ptr not in live:
+                    self._n.free(ptr)
+                    del self._records[key]
+                    if len(self._records) <= 32:
+                        break
+
+    def launch(self, kernel, args, stream):
+        with self._lock:
+            self._require()
+            pointers, regions = self._arguments(kernel, args)
+            stream, handle = self._stream(stream)
+            self._reap()
+            ctp = "ub_ctp" in kernel.protocols
+            if ctp and self._ctp_pending and self._ctp_stream != handle:
+                raise RuntimeError("Wait before sharing a CommRW queue across streams")
+            fn, record = self._prepare(kernel, regions)
+            event = m._P()
+            self._n.event(C.byref(event))
+            work = RankWork(self, handle, event.value, record, (args, stream), ctp)
+            self._pending.setdefault(handle, {})[work] = None
+            if ctp:
+                self._ctp_stream = handle
+                self._ctp_pending += 1
+            try:
+                m._submit_rank(self._n, fn, kernel.blocks, handle, pointers, record)
+                self._n.record_event(work._event, handle)
+                work._recorded = True
+            except Exception:
+                self._failed = True
+                raise
+            return work
+
+    def wait(self, work):
+        with self._lock:
+            if work._error is not None:
+                raise work._error
+            if not work._done:
+                self._check_device()
+                self._complete(work)
+
+    def close_window(self, window):
+        with self._lock:
+            self._require()
+            if window not in self._windows:
+                raise ValueError("Window already closed")
+            self._reap()
+            if any(window is arg for work in self._outstanding() for arg in work._keepalive[0]):
+                raise RuntimeError("Window still in use by this rank")
+            del self._windows[window]
+
+    def finalize(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._check_device()
+            self._failed = True
+            for work in tuple(self._outstanding()):
+                self._complete(work)
+            while self._records:
+                key = next(iter(self._records))
+                self._n.free(self._records[key])
+                del self._records[key]
+            while self._loaded:
+                self._n.unload(self._loaded[-1])
+                self._loaded.pop()
+            self._functions.clear()
+            self._windows.clear()
+            self.group = self._commrw = self._current_stream = None
+            self._closed = True
