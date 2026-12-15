@@ -45,12 +45,16 @@ def wait(work):
 
 
 def channel(peer, *, protocol, workspace=None, owner=None, lane=0):
-    """Select an exclusive CommRW channel without exposing a physical SQ."""
+    """Select an exclusive CommRW channel for this peer.
+
+    Use lane=bx for a multi-block kernel. The default lane 0 may only
+    be used by block 0. Commit and drain are local to this peer and lane.
+    """
     if protocol != "ub_ctp":
         raise ValueError("T.channel requires protocol='ub_ctp'")
-    if owner is not None or type(lane) is not int or lane != 0:
-        raise NotImplementedError("Only the default exclusive owner on lane 0 is available")
-    return _rw.channel(peer, workspace)
+    if owner is not None:
+        raise NotImplementedError("CommRW uses the issuing block as the exclusive lane owner")
+    return _rw.channel(peer, workspace, lane)
 
 
 def commit(ch):
@@ -76,6 +80,7 @@ def write(ch, src, remote_dst, *, commit=None, notify=None):
         return _rw.emit(
             "write_value",
             _rw.access_ptr(handle.workspace, "rw"),
+            handle.lane,
             _impl._operand(dest, "w"),
             _impl._integer(src, "uint64", "value", 0, 2**64 - 1),
         )

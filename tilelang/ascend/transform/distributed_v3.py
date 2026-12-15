@@ -10,6 +10,62 @@ _CTP = _DATA | _CONTROL
 _PUBLIC = {"v3_write_notify": "write", "v3_write_value": "write", "v3_poll": "wait_until", "v3_read_signal": "atomic_load"}
 
 
+def _lane_count(kernel, analyzer):
+    """Prove one issuer per SQ. Only 32 static bx values are possible.
+
+    Specialize block predicates (including bx == 0 and bx < N). When
+    a predicate depends on runtime data, check both paths conservatively.
+    """
+    blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
+    if not 1 <= blocks <= 32:
+        raise ValueError("CommRW supports 1 to 32 blocks")
+    bindings = []
+
+    def find_block(node):
+        if isinstance(node, tirx.AttrStmt) and node.attr_key == "thread_extent" and node.node.thread_tag == "blockIdx.x":
+            bindings.append(node.node.var)
+
+    tirx.stmt_functor.post_order_visit(kernel.body, find_block)
+    if blocks > 1 and len(bindings) != 1:
+        raise ValueError("Expected one CommRW block binding")
+    lanes = 1
+
+    def specialize(expr, bx):
+        if bindings:
+            expr = tirx.stmt_functor.substitute(expr, {bindings[0]: tirx.const(bx, "int32")})
+        return analyzer.simplify(expr)
+
+    def check(stmt, active):
+        if not active:
+            return
+
+        def visit(node):
+            nonlocal lanes
+            if isinstance(node, tirx.IfThenElse):
+                yes, no = [], []
+                for bx in active:
+                    cond = specialize(node.condition, bx)
+                    if not isinstance(cond, tirx.IntImm) or int(cond):
+                        yes.append(bx)
+                    if not isinstance(cond, tirx.IntImm) or not int(cond):
+                        no.append(bx)
+                check(node.then_case, yes)
+                if node.else_case is not None:
+                    check(node.else_case, no)
+                return node
+            if isinstance(node, tirx.Call) and _name(node) in _CTP:
+                for bx in active:
+                    lane = specialize(node.args[1], bx)
+                    if not isinstance(lane, tirx.IntImm) or int(lane) != bx:
+                        raise ValueError("CommRW requires a single SQ owner per lane: use lane=bx or guard lane 0 with bx == 0")
+                lanes = max(lanes, max(active) + 1)
+
+        tirx.stmt_functor.ir_transform(stmt, visit, None, ["tirx.IfThenElse", "tirx.Call"])
+
+    check(kernel.body, range(blocks))
+    return lanes
+
+
 def prepare_v3(kernel):
     required, verified, tails = set(), set(), set()
     write_only_drains = set()
@@ -19,9 +75,13 @@ def prepare_v3(kernel):
 
     def same_domain(a, b):
         def peer(op):
-            return op.args[1] if _name(op) in _CONTROL else op.args[1].args[1]
+            return op.args[2] if _name(op) in _CONTROL else op.args[2].args[1]
 
-        return ir.structural_equal(a.args[0], b.args[0]) and analyzer.can_prove(peer(a) == peer(b))
+        return (
+            ir.structural_equal(a.args[0], b.args[0])
+            and analyzer.can_prove(a.args[1] == b.args[1])
+            and analyzer.can_prove(peer(a) == peer(b))
+        )
 
     def verify(seq):
         pending, submitted = [], []
@@ -31,7 +91,7 @@ def prepare_v3(kernel):
             if name in _DATA:
                 for item in submitted:
                     if ir.structural_equal(item.args[0], op.args[0]) and not same_domain(item, op):
-                        raise ValueError("Drain the channel before reusing its workspace for different peers")
+                        raise ValueError("Drain the channel before reusing its workspace for different peers or lanes")
             if name in {"v3_read", "v3_write"} and int(op.args[-1]) == 0:
                 pending.append(op)
                 continue
@@ -39,7 +99,7 @@ def prepare_v3(kernel):
                 if not 1 <= len(pending) <= 8:
                     raise ValueError("CommRW commit requires 1..8 contiguous staged transfers")
                 if not all(same_domain(item, op) for item in pending):
-                    raise ValueError("CommRW commit cannot span different peers or workspaces")
+                    raise ValueError("CommRW commit cannot span different peers or workspaces or lanes")
                 submitted.extend(pending)
                 tails.add(pending[-1])
                 verified.update(pending)
@@ -90,4 +150,5 @@ def prepare_v3(kernel):
 
     body = tirx.stmt_functor.ir_transform(kernel.body, None, rewrite, ["tirx.Call"])
     paths = tuple(path for path in ("ub_mem", "ub_ctp") if path in protocols)
-    return kernel.with_body(body).with_attr("tl.distributed.v3", 1), paths, tuple(operations)
+    lanes = _lane_count(kernel, analyzer) if required else 1
+    return kernel.with_body(body).with_attr("tl.distributed.v3", 1), paths, tuple(operations), lanes

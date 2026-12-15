@@ -63,7 +63,7 @@ def bind(*, group, mesh_shape, current_stream=None, commrw=None, library=None):
             raise RuntimeError("Finalize the legacy world before binding a rank")
         ctx = RankContext(group, mesh_shape, current_stream, commrw, library)
         for active in _bindings:
-            if ctx.device == active.device and (set(ctx._channels) & set(active._channels)) - {0}:
+            if ctx.device == active.device and ctx._queues & active._queues:
                 raise ValueError("CommRW channels already bound on this device")
         _bindings.add(ctx)
         return ctx
@@ -170,6 +170,7 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None)
                 mesh_shape,
                 library=config.library,
                 protocols=config.protocols,
+                lanes=config.lanes,
                 arena_bytes=config.arena_bytes,
                 timeout_ms=config.timeout_ms,
             )

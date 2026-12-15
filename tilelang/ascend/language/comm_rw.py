@@ -15,6 +15,7 @@ from . import _communication as impl
 class Channel:
     peer: tirx.PrimExpr
     workspace: tirx.Buffer
+    lane: tirx.PrimExpr
 
 
 def _workspace(workspace):
@@ -24,12 +25,13 @@ def _workspace(workspace):
     return ws
 
 
-def channel(peer, workspace):
+def channel(peer, workspace, lane):
     if workspace is None:
         from .allocate import alloc_shared
 
         workspace = alloc_shared((512,), "uint8")
-    return _T.meta_var(Channel(impl._integer(peer, "int32", "peer", 0, 2**31 - 1), _workspace(workspace)))
+    lane = impl._integer(lane, "int32", "lane", 0, 31)
+    return _T.meta_var(Channel(impl._integer(peer, "int32", "peer", 0, 2**31 - 1), _workspace(workspace), lane))
 
 
 def emit(name, *args):
@@ -40,7 +42,7 @@ def control(name, ch):
     ch = impl._unwrap(ch)
     if not isinstance(ch, Channel):
         raise TypeError("Commit and drain require a CommRW channel")
-    args = (access_ptr(ch.workspace, "rw"), ch.peer)
+    args = (access_ptr(ch.workspace, "rw"), ch.lane, ch.peer)
     if name == "drain":
         # Default to the conservative read handoff until prepare_v3 proves a write-only prefix.
         args += (tirx.const(1, "int32"),)
@@ -66,7 +68,12 @@ def transfer(op, ch, remote, local, commit, signal=None, epoch=None):
     if arith.Analyzer().can_prove(prod(b.extent for b in region.region) <= 0):
         raise ValueError("CommRW transfers must be nonempty")
     reading = op == "read"
-    args = (access_ptr(ch.workspace, "rw"), impl._operand(ref, "r" if reading else "w"), to_tile_region(region, "w" if reading else "r"))
+    args = (
+        access_ptr(ch.workspace, "rw"),
+        ch.lane,
+        impl._operand(ref, "r" if reading else "w"),
+        to_tile_region(region, "w" if reading else "r"),
+    )
     if op == "write_notify":
         flag = _peer(ch, signal, signal=True)
         emit(op, *args, impl._operand(flag, "w"), impl._integer(epoch, "uint64", "epoch", 1, 2**64 - 1))

@@ -24,7 +24,9 @@ inline void mesh_check(int status, const char *msg) {
 #define TL_MESH_CHECK(expr) mesh_check(static_cast<int>(expr), #expr)
 
 inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_bytes,
-                             uint64_t *ctp_handles = nullptr) {
+                             uint64_t *ctp_handles = nullptr, int lanes = 1) {
+  mesh_require(lanes >= 1 && lanes <= 32 && (ctp_handles || lanes == 1),
+               "invalid CommRW lane count");
   Launch launch{};
   launch.rank = rank;
   launch.world = world;
@@ -38,8 +40,11 @@ inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_byte
   TL_MESH_CHECK(HcclRankGraphGetLayers(comm, &layers, &layer_count));
   mesh_require(layers && layer_count, "empty HCCL rank graph");
   const std::vector<uint32_t> graph(layers, layers + layer_count);
-  std::vector<HcclChannelDesc> desc(world - 1);
-  std::vector<ChannelHandle> channels(world - 1);
+  // One acquisition with repeated peer descriptors, using HCCL's default
+  // non-shared queues. Separate acquisitions can return cached handles.
+  const int count = (world - 1) * lanes;
+  std::vector<HcclChannelDesc> desc(count);
+  std::vector<ChannelHandle> channels(count);
   TL_MESH_CHECK(HcclChannelDescInit(desc.data(), desc.size()));
   for (int i = 0; i < world - 1; ++i) {
     const int peer = (rank + i + 1) % world;
@@ -69,14 +74,21 @@ inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_byte
     }
     if (!found) throw std::runtime_error("no matching mesh link to peer " + std::to_string(peer));
   }
+  for (int i = world - 1; i < count; ++i)
+    desc[i] = desc[i % (world - 1)];
   TL_MESH_CHECK(HcclChannelAcquire(comm, COMM_ENGINE_AIV, desc.data(), desc.size(), channels.data()));
-  for (int i = 0; i < world - 1; ++i) {
+  for (int i = 0; i < count; ++i) {
     void *ptr{};
     uint64_t bytes{};
     TL_MESH_CHECK(HcclChannelGetHcclBuffer(comm, channels[i], &ptr, &bytes));
     const int peer = static_cast<int>(desc[i].remoteRank);
     mesh_require(ptr && bytes >= min_bytes, "invalid peer HCCL buffer");
-    if (ctp_handles) ctp_handles[peer] = static_cast<uint64_t>(channels[i]);
+    if (ctp_handles) {
+      const int lane = i / (world - 1);
+      mesh_require(!lane || window.peer[peer] == reinterpret_cast<uint64_t>(ptr),
+                   "CommRW lanes disagree on registered peer base");
+      ctp_handles[lane * world + peer] = static_cast<uint64_t>(channels[i]);
+    }
     window.peer[peer] = reinterpret_cast<uint64_t>(ptr);
     window.bytes = std::min(window.bytes, bytes);
   }

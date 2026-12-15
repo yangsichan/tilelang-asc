@@ -35,6 +35,7 @@ class P0Source:
     plan: tuple[str, ...] = ()
     signal_params: tuple[int, ...] = ()
     zero_params: tuple[int, ...] = ()
+    lanes: int = 1
 
 
 def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
@@ -111,9 +112,9 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             if name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}:
                 signals.add(node.args[0].args[0])
             elif name == "tl.distributed.v3_write_notify":
-                signals.add(node.args[3].args[0].args[0])
-            elif name == "tl.distributed.v3_write_value" and isinstance(node.args[2], tirx.IntImm) and int(node.args[2]) == 0:
-                zeros.add(node.args[1].args[0].args[0])
+                signals.add(node.args[4].args[0].args[0])
+            elif name == "tl.distributed.v3_write_value" and isinstance(node.args[3], tirx.IntImm) and int(node.args[3]) == 0:
+                zeros.add(node.args[2].args[0].args[0])
             if name == "tl.distributed.region":
                 for i, param in enumerate(kernel.params):
                     if node.args[0].same_as(param):
@@ -123,15 +124,13 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
         if signals & zeros:
             raise ValueError("Signal epochs must be nonzero")
-        plan, protocols = (), ("ub_mem",)
+        plan, protocols, lanes = (), ("ub_mem",), 1
         if any(n.startswith("tl.distributed.v3_") for n in unsupported):
             if not mesh:
                 raise ValueError("V3 requires a mesh launch")
             from tilelang.ascend.transform.distributed_v3 import prepare_v3
 
-            kernel, protocols, plan = prepare_v3(kernel)
-            if "ub_ctp" in protocols and int(kernel.attrs["thread_extent"]["blockIdx.x"]) != 1:
-                raise ValueError("CommRW requires a single SQ owner (one block)")
+            kernel, protocols, plan, lanes = prepare_v3(kernel)
 
             def forbid_legacy(node):
                 if isinstance(node, tirx.Call) and isinstance(node.op, tvm.ir.Op):
@@ -189,7 +188,7 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             if plan:
                 header = "distributed_v3"
                 if "ub_ctp" in protocols:
-                    source = "#define TL_V3_COMM_RW 1\n" + source
+                    source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + source
             source = source.replace(include, f"<tl_templates/ascend/{header}.h>")
             source = source.replace("ascend_gemm_l1<", "tl::dist_p0::GemmConservative<")
     return P0Source(
@@ -208,6 +207,7 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         plan,
         tuple(i for i, param in enumerate(kernel.params) if param in signals),
         tuple(i for i, param in enumerate(kernel.params) if param in zeros),
+        lanes,
     )
 
 

@@ -266,7 +266,35 @@ def test_v3_arena_budget(monkeypatch):
 
 
 def test_v3_unsupported_resources():
-    with pytest.raises(NotImplementedError, match="lane"):
-        dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_ctp",), lanes=2))
+    with pytest.raises(ValueError, match="lane"):
+        dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_ctp",), lanes=33))
     with pytest.raises(ValueError, match="protocols"):
         dist.init_mesh([2, 0], (2,), config=dist.InitConfig("ubc_ctp", "hccl_comm", "per_peer"))
+
+
+def test_standalone_ctp_lanes(monkeypatch):
+    fake = Fake()
+    tables = []
+
+    def ctp_windows(comm, rank, size, lanes):
+        assert lanes == 32
+        local, _, peers = fake.windows(comm, rank, size)
+        handles = tuple(0 if i % size == rank else 100 + i for i in range(size * lanes))
+        return local, 1024, peers, handles
+
+    fake.ctp_windows = ctp_windows
+    fake.ctp_queue_ids = lambda handle: (handle * 64, handle * 128)
+    fake.copy = lambda dst, count, table, nbytes, kind: tables.append(tuple(table))
+    monkeypatch.setattr(m, "_Native", lambda _: fake)
+    ctx = dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_ctp",), lanes=32))
+    try:
+        assert len(tables) == 2
+        assert tables[0][34::16] == tuple(range(103, 164, 2))
+        assert tables[1][33::16] == tuple(range(102, 164, 2))
+        x = dist.alloc_window((8,), "int32", ctx=ctx)
+        y = dist.alloc_window((8,), "int32", ctx=ctx)
+        spec = replace(kernel(), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)
+        dist.wait(dist.launch(spec, x, y, ctx=ctx))
+        assert sum(call[0] == "submit" for call in fake.calls) == 2
+    finally:
+        dist.finalize(ctx=ctx)

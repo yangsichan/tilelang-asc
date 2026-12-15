@@ -271,6 +271,73 @@ def test_invalid_immediate_writes(case):
                     )
 
 
+def test_partial_commrw_blocks():
+    @T.prim_func
+    def partial(X: T.Tensor((32, 64), "float32"), Y: T.Tensor((32, 64), "float32")):
+        with T.Kernel(32, mesh=(2,)) as (rank, bx):
+            if bx < 8:
+                ch = T.channel(1 - rank, protocol="ub_ctp", lane=bx)
+                T.read(ch, T.remote(X[bx, :], peer=1 - rank), Y[bx, :], commit=False)
+                T.commit(ch)
+                T.drain(ch)
+
+    a = export_source(partial, backend="aiv_ub_mem_mesh")
+    assert (a.blocks, a.lanes, a.plan) == (32, 8, ("read", "commit", "drain"))
+
+
+def test_one_guarded_issuer_among_many_blocks():
+    @T.prim_func
+    def single(X: T.Tensor((8,), "uint64")):
+        with T.Kernel(32, mesh=(2,)) as (rank, bx):
+            if bx == 0:
+                ch = T.channel(1 - rank, protocol="ub_ctp")
+                T.write(ch, 17, T.remote(X[0], peer=1 - rank))
+                T.drain(ch)
+
+    a = export_source(single, backend="aiv_ub_mem_mesh")
+    assert (a.blocks, a.lanes) == (32, 1)
+
+
+def test_mixed_blocks_one_issuer_per_lane():
+    @T.prim_func
+    def mixed(X: T.Tensor((32, 64), "float32"), Y: T.Tensor((32, 64), "float32")):
+        with T.MixedKernel(32, sids=1, mesh=(2,)) as (rank, bx, sid):  # noqa: SIM117
+            with T.Vector(1):
+                ch = T.channel(1 - rank, protocol="ub_ctp", lane=bx)
+                T.write(ch, X[bx, :], T.remote(Y[bx, :], peer=1 - rank))
+                T.drain(ch)
+
+    a = export_source(mixed, backend="aiv_ub_mem_mesh")
+    assert a.mixed and a.blocks == a.lanes == 32
+
+
+def test_reject_aliasing_lanes():
+    @T.prim_func
+    def conflict(X: T.Tensor((32, 64), "float32"), Y: T.Tensor((32, 64), "float32")):
+        with T.Kernel(32, mesh=(2,)) as (rank, bx):
+            ch = T.channel(1 - rank, protocol="ub_ctp", lane=bx % 8)
+            T.write(ch, X[bx, :], T.remote(Y[bx, :], peer=1 - rank))
+            T.drain(ch)
+
+    with pytest.raises(ValueError, match="lane=bx"):
+        export_source(conflict, backend="aiv_ub_mem_mesh")
+
+
+def test_reject_cross_lane_commit():
+    @T.prim_func
+    def bad(X: T.Tensor((4, 64), "float32"), Y: T.Tensor((4, 64), "float32")):
+        with T.Kernel(4, mesh=(2,)) as (rank, bx):
+            ws = T.alloc_shared((512,), "uint8")
+            a = T.channel(1 - rank, protocol="ub_ctp", workspace=ws, lane=bx)
+            b = T.channel(1 - rank, protocol="ub_ctp", workspace=ws, lane=0)
+            T.write(a, X[bx, :], T.remote(Y[bx, :], peer=1 - rank), commit=False)
+            T.commit(b)
+            T.drain(b)
+
+    with pytest.raises(ValueError, match="commit cannot span"):
+        export_source(bad, backend="aiv_ub_mem_mesh")
+
+
 def _test_peers(devices):
     import ml_dtypes
     import numpy as np

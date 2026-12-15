@@ -15,7 +15,8 @@ def run_example(func, check):
     if args.devices is None:
         return
 
-    ctx = dist.init_mesh(args.devices, (2,), protocols=kernel.protocols)
+    config = dist.InitConfig(protocols=kernel.protocols, lanes=kernel.lanes)
+    ctx = dist.init_mesh(args.devices, (2,), config=config)
     try:
         check(ctx, kernel)
         print("Both ranks match NumPy")

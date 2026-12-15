@@ -14,11 +14,15 @@ _WIDTH = {"float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "uint64": 8}
 
 @dataclass(frozen=True, kw_only=True)
 class CommRW:
-    """One registered symmetric arena, CTP peer bases and exclusive device channels in group order."""
+    """One registered symmetric arena and its exclusive CommRW channels.
+
+    Supply handles[lane][peer] in group rank order with zero in the local
+    rank's slot. A single lane also accepts a flat handles[peer] sequence.
+    """
 
     arena: object
     peer_ptrs: tuple[int, ...]
-    handles: tuple[int, ...]
+    handles: tuple[int, ...] | tuple[tuple[int, ...], ...]
 
 
 @dataclass(frozen=True, eq=False)
@@ -101,20 +105,21 @@ class RankContext:
         self.protocols = ("ub_mem",)
         self._commrw = commrw
         self._channels = ()
+        self._queues = set()
+        self.lanes = 1
         if commrw is not None:
             if not isinstance(commrw, CommRW):
                 raise TypeError("Expected dist.CommRW")
             self._arena = _view(commrw.arena, self.device, arena=True)
             self._bases = _mapping(commrw.peer_ptrs, self.rank, self.size, *self._arena[2:])
             handles = tuple(commrw.handles)
-            if len(handles) != self.size or handles[self.rank] != 0:
-                raise ValueError("Expected one CommRW handle per rank and zero for self")
-            for i, handle in enumerate(handles):
-                if i != self.rank:
-                    _address(handle, 1, 1)
-            if len(set(handles)) != self.size:
-                raise ValueError("Each peer requires its own CommRW channel")
-            self._channels = handles
+            # Keep the original one-dimensional (peer,) binding for one lane.
+            rows = (handles,) if handles and type(handles[0]) is int else handles
+            if not 1 <= len(rows) <= 32 or any(not isinstance(row, (tuple, list)) or len(row) != self.size for row in rows):
+                raise ValueError("CommRW handles must have shape (peers,) or (1..32 lanes, peers)")
+            self.lanes = len(rows)
+            self._channels = tuple(h for row in rows for h in row)
+            self._queues = m._validate_channels(self._n, self._channels, self.rank, self.size, self.lanes)
             self.protocols = ("ub_mem", "ub_ctp")
 
     def _device(self):
@@ -175,6 +180,7 @@ class RankContext:
             raise ValueError("Expected a kernel matching the bound mesh")
         if not set(kernel.protocols).issubset(self.protocols):
             raise ValueError("Missing required CommRW binding")
+        m._check_lanes(kernel, self)
         m._check_blocks(kernel.blocks, kernel._mixed, self._limits)
         if len(args) != len(kernel._parameters):
             raise ValueError("Wrong kernel argument count")
@@ -228,7 +234,7 @@ class RankContext:
         key = kernel, regions
         if key not in self._records:
             ctp = "ub_ctp" in kernel.protocols
-            suffix = (2 * m._MAX + 1) * 8 if ctp else 0
+            suffix = m._ctp_bytes(self.lanes) if ctp else 0
             ptr = m._P()
             n.alloc(C.byref(ptr), n.record_size + suffix, m._NORMAL_ONLY)
             try:

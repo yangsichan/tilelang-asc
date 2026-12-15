@@ -71,12 +71,13 @@ TL_DIST_OP("mc2_commit", 1, kOpaque);
 TL_DIST_OP("mc2_wait", 1, kOpaque);
 
 TL_DIST_OP("v3_pull", 2, kOpaque);
-TL_DIST_OP("v3_read", 4, kOpaque);
-TL_DIST_OP("v3_write", 4, kOpaque);
-TL_DIST_OP("v3_commit", 2, kOpaque);
-TL_DIST_OP("v3_drain", 3, kOpaque);
-TL_DIST_OP("v3_write_notify", 5, kOpaque);
-TL_DIST_OP("v3_write_value", 3, kOpaque);
+// Every CommRW submission and completion carries (workspace, lane, ...).
+TL_DIST_OP("v3_read", 5, kOpaque);
+TL_DIST_OP("v3_write", 5, kOpaque);
+TL_DIST_OP("v3_commit", 3, kOpaque);
+TL_DIST_OP("v3_drain", 4, kOpaque);
+TL_DIST_OP("v3_write_notify", 6, kOpaque);
+TL_DIST_OP("v3_write_value", 4, kOpaque);
 TL_DIST_OP("v3_read_signal", 1, kOpaque);
 TL_DIST_OP("v3_poll", 2, kOpaque);
 

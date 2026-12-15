@@ -48,3 +48,14 @@ def test_mc2_examples(name, engine):
     assert a.plan == ("mc2_" + name,)
     rounds = 2 if name == "all_gather" else 1
     assert a.source.count(".Commit(") == a.source.count(".Wait(") == rounds
+
+
+def test_independent_commrw_lanes():
+    from examples.ascend.distributed_v3.ub_ctp_lanes import exchange_rows
+
+    a = export_source(exchange_rows, backend="aiv_ub_mem_mesh")
+    assert a.blocks == a.lanes == 32
+    assert a.protocols == ("ub_ctp",)
+    assert "#define TL_V3_CTP_LANES 32" in a.source
+    assert a.plan == ("write", "drain", "wait_until")
+    assert tuple(a.device_params[i] for i in a.signal_params) == ("Ready",)

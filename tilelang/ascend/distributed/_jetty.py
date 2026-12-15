@@ -43,8 +43,10 @@ class InitConfig:
             or self.workspace_bytes != 65536
         ):
             raise ValueError("Use protocols with init_mesh and legacy Jetty settings with init")
-        if self.lanes != 1 or self.comm_ub_bytes != 512:
-            raise NotImplementedError("CommRW requires one lane and a 512-byte workspace")
+        if type(self.lanes) is not int or not 1 <= self.lanes <= 32 or (self.lanes > 1 and "ub_ctp" not in self.protocols):
+            raise ValueError("Expected 1..32 lanes per UB_CTP peer, or 1 for UB_MEM alone")
+        if self.comm_ub_bytes != 512:
+            raise NotImplementedError("CommRW requires a 512-byte workspace per issuer")
         if self.arena_bytes is not None and (type(self.arena_bytes) is not int or self.arena_bytes <= 0 or self.arena_bytes % 64):
             raise ValueError("arena_bytes must be a positive multiple of 64")
         if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:

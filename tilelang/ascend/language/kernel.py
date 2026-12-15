@@ -203,7 +203,7 @@ def MixedKernel(
     mesh : tuple[int, ...], optional
         Prepend rank coordinates to (bx, sid). For example,
         T.MixedKernel(N, mesh=(P,)) binds (rank, bx, sid). Use sids=1
-        and T.Vector(1) for a single CommRW issuer.
+        and T.Vector(1) for one CommRW issuer per block, with lane=bx.
 
     Returns
     -------

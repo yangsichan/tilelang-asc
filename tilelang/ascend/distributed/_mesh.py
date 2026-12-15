@@ -79,16 +79,26 @@ class _Native:
         shim.tl_mesh_record_size.restype = _S
         self.record_size = shim.tl_mesh_record_size()
 
-    def ctp_windows(self, comm, rank, size):
-        if not hasattr(self._shim, "tl_mesh_ctp_windows"):
+    def ctp_queue_ids(self, handle):
+        if not hasattr(self._shim, "tl_mesh_ctp_queue_ids"):
+            return None
+        query = _bind(self._shim, "tl_mesh_ctp_queue_ids", _Q, C.POINTER(_Q), C.POINTER(_Q))
+        sq, cq = _Q(), _Q()
+        query(handle, C.byref(sq), C.byref(cq))
+        return sq.value, cq.value
+
+    def ctp_windows(self, comm, rank, size, lanes):
+        name = "tl_mesh_ctp_lanes" if lanes > 1 else "tl_mesh_ctp_windows"
+        if not hasattr(self._shim, name):
             raise RuntimeError("Rebuild the Ascend mesh host library with CANN CommRW support")
-        fn = self._shim.tl_mesh_ctp_windows
-        fn.argtypes = (*self._windows.argtypes, C.POINTER(_Q))
+        fn = getattr(self._shim, name)
+        extra = (lanes,) if lanes > 1 else ()
+        fn.argtypes = (*self._windows.argtypes, C.POINTER(_Q), *([_I] if extra else []))
         fn.restype = _I
         local, capacity = _Q(), _Q()
-        peers, handles = (_Q * size)(), (_Q * size)()
+        peers, handles = (_Q * size)(), (_Q * (size * lanes))()
         error = C.create_string_buffer(512)
-        if fn(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error), handles):
+        if fn(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error), handles, *extra):
             raise RuntimeError(f"rank {rank} CTP: {error.value.decode(errors='replace')}")
         return local.value, capacity.value, tuple(peers), tuple(handles)
 
@@ -142,6 +152,7 @@ class MeshKernel:
     _plan: tuple = ()
     _signals: tuple = ()
     _zeros: tuple = ()
+    lanes: int = 1
 
     def dump_plan(self):
         """Static sites before control flow expansion, not dynamic invocation counts."""
@@ -150,6 +161,7 @@ class MeshKernel:
             blocks=self.blocks,
             mixed=self._mixed,
             operations=self._plan,
+            lanes=self.lanes if "ub_ctp" in self.protocols else 0,
             comm_workspace_bytes=512 if "ub_ctp" in self.protocols else 0,
             waits=tuple(op for op in self._plan if op in {"drain", "wait_until"}),
             explicit_commits=sum(op == "commit" for op in self._plan),
@@ -174,13 +186,52 @@ def _geometry(devices, mesh_shape):
     return devices, shape
 
 
+def _validate_channels(native, handles, rank, size, lanes):
+    """A different ChannelHandle need not imply a different physical queue."""
+    if len(handles) != lanes * size:
+        raise ValueError("Expected one CommRW channel row per lane")
+    resources = set()
+    for index, handle in enumerate(handles):
+        if type(handle) is not int or not 0 <= handle < 2**64 or (index % size == rank) != (handle == 0):
+            raise ValueError("Expected nonzero CommRW handles and zero for self in every lane")
+        if not handle:
+            continue
+        if ("handle", handle) in resources:
+            raise ValueError("Duplicate CommRW handle across lanes or peers")
+        resources.add(("handle", handle))
+        ids = native.ctp_queue_ids(handle)
+        if ids is None:
+            if lanes > 1:
+                raise RuntimeError("Multi-lane CommRW needs the SDK channel entity headers and a rebuilt Host adapter")
+            continue
+        for kind, address in zip(("SQ", "CQ"), ids):
+            if not address or (kind, address) in resources:
+                raise ValueError(f"Missing or shared physical {kind} across CommRW lanes or peers")
+            resources.add((kind, address))
+    return resources
+
+
+def _ctp_bytes(lanes):
+    return ((lanes + 1) * _MAX + 1) * 8
+
+
 def _write_ctp(native, ptr, handles, bases, local):
-    """The V3 record suffix uses CTP addresses even if MEM has different mappings."""
-    table = (_Q * (2 * _MAX + 1))()
-    table[: len(handles)] = handles
-    table[_MAX : _MAX + len(bases)] = bases
-    table[-1] = local
+    """Retain lane 0, peer bases and local base at the V3 offsets, then append extra rows."""
+    size = len(bases)
+    lanes = len(handles) // size
+    table = (_Q * (_ctp_bytes(lanes) // 8))()
+    table[:size] = handles[:size]
+    table[_MAX : _MAX + size] = bases
+    table[2 * _MAX] = local
+    for lane in range(1, lanes):
+        start = (lane + 1) * _MAX + 1
+        table[start : start + size] = handles[lane * size : (lane + 1) * size]
     native.copy(ptr + native.record_size, C.sizeof(table), table, C.sizeof(table), _HOST_TO_DEVICE)
+
+
+def _check_lanes(kernel, context):
+    if "ub_ctp" in kernel.protocols and kernel.lanes > context.lanes:
+        raise ValueError(f"Kernel needs {kernel.lanes} independent CommRW lanes per peer, context provides {context.lanes}")
 
 
 def _write_rank_record(native, ptr, kernel, rank, size, regions):
@@ -261,7 +312,8 @@ class Mesh:
                 mem = n.windows(comm, rank, size)
             if "ub_ctp" not in self.protocols:
                 return mem
-            ctp = n.ctp_windows(comm, rank, size)
+            ctp = n.ctp_windows(comm, rank, size, self.lanes)
+            _validate_channels(n, ctp[3], rank, size, self.lanes)
             if "ub_mem" not in self.protocols:
                 return ctp
             if mem[0] != ctp[0]:
@@ -284,7 +336,7 @@ class Mesh:
         elif self._arena_bytes > capacity:
             raise MemoryError("Requested arena exceeds HCCL window capacity")
         # The optional V3 suffix contains handles, CTP peer bases and local arena base.
-        suffix = (2 * _MAX + 1) * 8 if "ub_ctp" in self.protocols else 0
+        suffix = _ctp_bytes(self.lanes) if "ub_ctp" in self.protocols else 0
         self._records = tuple(self._allocate(dev, n.record_size + suffix) for dev in self.devices)
         if suffix:
             for dev, ptr, window in zip(self.devices, self._records, self._windows):
@@ -397,6 +449,7 @@ class Mesh:
                 raise ValueError("Mesh missing required protocols")
             if spec.mesh_shape != self.shape:
                 raise ValueError("Compiled mesh shape does not match runtime mesh")
+            _check_lanes(kernel, self)
             _check_blocks(spec.blocks, kernel._mixed, self._limits)
             if len(args) != len(kernel._parameters):
                 raise ValueError("Wrong number of kernel arguments")
@@ -535,7 +588,7 @@ def require_no_standalone_mesh():
             raise RuntimeError("Finalize the standalone mesh before initializing a legacy world")
 
 
-def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), arena_bytes=None, timeout_ms=10000):
+def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), lanes=1, arena_bytes=None, timeout_ms=10000):
     """Start one experimental standalone mesh. Do not mix with another ACL owner."""
     global _owner
     with _owner_lock:
@@ -547,6 +600,7 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), arena
             raise ValueError("Expected ub_mem and/or ub_ctp")
         mesh = Mesh(devices, shape, _Native(library))
         mesh.protocols = protocols
+        mesh.lanes = lanes
         mesh._arena_bytes = arena_bytes
         mesh._timeout_ms = timeout_ms
         _owner = mesh
@@ -601,6 +655,7 @@ def _compile_mesh(func, *, output=None, mesh=None):
         # Mesh coordinates and buffer extents are already static in the PrimFunc.
         if artifact.mesh_shape != shape:
             raise ValueError(f"Kernel mesh {artifact.mesh_shape} does not match context mesh {shape}")
+        _check_lanes(artifact, mesh)
         _check_blocks(artifact.blocks, artifact.mixed, limits)
     specs = []
     for p in func.params:
@@ -638,7 +693,12 @@ def _compile_mesh(func, *, output=None, mesh=None):
     )
     if artifact.plan:
         kernel = replace(
-            kernel, protocols=artifact.protocols, _plan=artifact.plan, _signals=artifact.signal_params, _zeros=artifact.zero_params
+            kernel,
+            protocols=artifact.protocols,
+            _plan=artifact.plan,
+            _signals=artifact.signal_params,
+            _zeros=artifact.zero_params,
+            lanes=artifact.lanes,
         )
     if output is not None:
         path = Path(output)
@@ -646,7 +706,8 @@ def _compile_mesh(func, *, output=None, mesh=None):
         path.with_suffix(path.suffix + ".json").write_text(
             json.dumps(
                 {
-                    "version": 3 if kernel._plan else 1,
+                    "version": 4 if "ub_ctp" in kernel.protocols and kernel.blocks > 1 else (3 if kernel._plan else 1),
+                    "lanes": kernel.lanes,
                     **(
                         {"protocols": kernel.protocols, "plan": kernel._plan, "signals": kernel._signals, "zeros": kernel._zeros}
                         if kernel._plan
@@ -702,7 +763,7 @@ def load_mesh(path):
     path = Path(path)
     binary = path.read_bytes()
     manifest = json.loads(path.with_suffix(path.suffix + ".json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("version") not in (1, 2, 3) or manifest.get("backend") != "aiv_ub_mem_mesh":
+    if not isinstance(manifest, dict) or manifest.get("version") not in (1, 2, 3, 4) or manifest.get("backend") != "aiv_ub_mem_mesh":
         raise ValueError("Unsupported mesh artifact version or backend")
     if hashlib.sha256(binary).hexdigest() != manifest.get("binary_sha256"):
         raise ValueError("AIBIN and mesh manifest digest mismatch")
@@ -718,7 +779,7 @@ def load_mesh(path):
             frozenset(manifest["remote"]),
             manifest["mixed"],
         )
-        if manifest["version"] in (2, 3):
+        if manifest["version"] in (2, 3, 4):
             paths, plan = tuple(manifest["protocols"]), tuple(manifest["plan"])
             required = set()
             if "pull" in plan:
@@ -740,9 +801,14 @@ def load_mesh(path):
                 raise ValueError("Unknown V3 operation in mesh plan")
             if set(plan) - {"pull"}:
                 required.add("ub_ctp")
-            if not paths or set(paths) != required or "ub_ctp" in paths and kernel.blocks != 1:
+            if not paths or set(paths) != required:
                 raise ValueError("Invalid mesh protocol metadata")
-            kernel = replace(kernel, protocols=paths, _plan=plan, _signals=signals, _zeros=zeros)
+            lanes = manifest["lanes"] if manifest["version"] == 4 else 1
+            if type(lanes) is not int or not 1 <= lanes <= kernel.blocks or (lanes > 1 and "ub_ctp" not in paths):
+                raise ValueError("Invalid CommRW lane count")
+            if "ub_ctp" in paths and kernel.blocks > 1 and manifest["version"] < 4:
+                raise ValueError("Multi-block CommRW requires a lane-aware manifest")
+            kernel = replace(kernel, protocols=paths, _plan=plan, _signals=signals, _zeros=zeros, lanes=lanes)
         return kernel
     except (KeyError, TypeError, OverflowError) as exc:
         raise ValueError("Malformed mesh manifest") from exc

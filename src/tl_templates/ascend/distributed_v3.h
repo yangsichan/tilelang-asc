@@ -24,7 +24,11 @@ struct Remote {
 inline constexpr AscendC::UrmaWqeEntry kIntermediate = {5, 1, 0, 0, 0};
 struct ExtendedLaunch {
   Launch mesh;
+  // Preserve the single-lane prefix. Additional rows are indexed by lane-1.
   uint64_t channels[16], bases[16], local;
+#if TL_V3_CTP_LANES > 1
+  uint64_t extra[TL_V3_CTP_LANES - 1][16];
+#endif
 };
 #endif
 
@@ -105,10 +109,15 @@ public:
 #ifdef TL_V3_COMM_RW
 private:
   AscendC::Hcomm<> comm_;
-  __aicore__ uint64_t Bind(__ubuf__ uint8_t *ws, int p) {
+  __aicore__ uint64_t Bind(__ubuf__ uint8_t *ws, int lane, int p) {
     Peer(p);
-    auto ch =
-        reinterpret_cast<__gm__ const ExtendedLaunch *>(launch_)->channels[p];
+    auto ext = reinterpret_cast<__gm__ const ExtendedLaunch *>(launch_);
+    Require(lane >= 0 && lane < TL_V3_CTP_LANES);
+#if TL_V3_CTP_LANES > 1
+    auto ch = lane == 0 ? ext->channels[p] : ext->extra[lane - 1][p];
+#else
+    auto ch = ext->channels[p];
+#endif
     Require(ch && !(reinterpret_cast<uint64_t>(ws) % 32) &&
             comm_.Init(ws, 512) == 0);
     return ch;
@@ -120,8 +129,8 @@ private:
   }
 
 public:
-  __aicore__ void Read(__ubuf__ uint8_t *ws, Remote r, Region x, int mode) {
-    auto h = Bind(ws, r.peer);
+  __aicore__ void Read(__ubuf__ uint8_t *ws, int lane, Remote r, Region x, int mode) {
+    auto h = Bind(ws, lane, r.peer);
     auto dst = Address(x), src = Address(r.region, r.peer, true);
     auto n = Size(r, x);
     if (mode == 1)
@@ -132,8 +141,8 @@ public:
       Require(comm_.ReadNbi<false, PIPE_S, PIPE_MTE3, kIntermediate>(
                   h, dst, src, n) == 0);
   }
-  __aicore__ void Write(__ubuf__ uint8_t *ws, Remote r, Region x, int mode) {
-    auto h = Bind(ws, r.peer);
+  __aicore__ void Write(__ubuf__ uint8_t *ws, int lane, Remote r, Region x, int mode) {
+    auto h = Bind(ws, lane, r.peer);
     auto src = Address(x), dst = Address(r.region, r.peer, true);
     auto n = Size(r, x);
     if (mode == 1)
@@ -144,12 +153,12 @@ public:
       Require(comm_.WriteNbi<false, PIPE_S, PIPE_MTE3, kIntermediate>(
                   h, dst, src, n) == 0);
   }
-  __aicore__ void Commit(__ubuf__ uint8_t *ws, int p) {
-    auto h = Bind(ws, p);
+  __aicore__ void Commit(__ubuf__ uint8_t *ws, int lane, int p) {
+    auto h = Bind(ws, lane, p);
     Require(comm_.Commit(h) == 0);
   }
-  __aicore__ void Drain(__ubuf__ uint8_t *ws, int p, bool reads) {
-    auto h = Bind(ws, p);
+  __aicore__ void Drain(__ubuf__ uint8_t *ws, int lane, int p, bool reads) {
+    auto h = Bind(ws, lane, p);
     Require(comm_.Drain(h) == 0);
     if (!reads)
       return;
@@ -157,17 +166,17 @@ public:
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(7);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(7);
   }
-  __aicore__ void WriteValue(__ubuf__ uint8_t *ws, Remote target,
+  __aicore__ void WriteValue(__ubuf__ uint8_t *ws, int lane, Remote target,
                              uint64_t value) {
-    auto h = Bind(ws, target.peer);
+    auto h = Bind(ws, lane, target.peer);
     Require(target.region.width == 8 && target.region.count == 1 &&
             (value || !IsSignal(target.region)));
     Require(comm_.WriteValueNbi(h, Address(target.region, target.peer, true),
                                 value) == 0);
   }
-  __aicore__ void WriteNotify(__ubuf__ uint8_t *ws, Remote r, Region x,
+  __aicore__ void WriteNotify(__ubuf__ uint8_t *ws, int lane, Remote r, Region x,
                               Remote flag, uint64_t epoch) {
-    auto h = Bind(ws, r.peer);
+    auto h = Bind(ws, lane, r.peer);
     Require(epoch && flag.peer == r.peer && IsSignal(flag.region) && flag.region.width == 8 &&
             flag.region.count == 1);
     Require(comm_.WriteWithNotifyNbi(

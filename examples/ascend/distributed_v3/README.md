@@ -6,6 +6,7 @@ For inference integration, start with the two-worker example. Each process submi
 | --- | --- | --- |
 | [Two-worker peer add](framework_pull_add.py) | Framework-owned group and UB_MEM window | Reuse the peer add kernel with Torch inputs and outputs |
 | [Peer add](ub_mem_add.py) | UB_MEM pull into UB | Four blocks each add a row of 64 FP32 values |
+| [32 independent lanes](ub_ctp_lanes.py) | One UB_CTP channel per block to the other rank | Concurrent row exchange with per-row completion signals |
 | [ReduceScatter](ub_ctp_reduce_scatter.py) | UB_CTP reads with one commit | Each rank adds two nonadjacent rows to its local rows |
 | [Sharded linear layer](hybrid_gemm.py) | UB_MEM pull and UB_CTP write with notification | A vector core exchanges tiles while a cube core runs two GEMMs |
 | [MC2 collectives](mc2_collectives.py) | Six group operations | [Fixed and variable layouts](#mc2-collective-tasks), repeated work and completion |
@@ -60,6 +61,7 @@ export TORCH_DEVICE_BACKEND_AUTOLOAD=0 ASCEND_NPU_ARCH=dav-3510
 ex=examples/ascend/distributed_v3
 python "$ex/ub_mem_add.py"
 python "$ex/ub_ctp_reduce_scatter.py"
+python "$ex/ub_ctp_lanes.py"
 python "$ex/hybrid_gemm.py"
 ```
 
@@ -68,10 +70,24 @@ For a hardware check, select two idle, mutually connected NPUs. This example ass
 ```bash
 export HCCL_NPU_SOCKET_PORT_RANGE=auto
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-for case in ub_mem_add ub_ctp_reduce_scatter hybrid_gemm; do
+for case in ub_mem_add ub_ctp_reduce_scatter ub_ctp_lanes hybrid_gemm; do
     python "$ex/$case.py" --devices 2 3
 done
 ```
+
+### Choose the number of UB_CTP lanes
+
+In [the row exchange](ub_ctp_lanes.py), `peer` selects a destination and `lane=bx` selects the issuing block's queue. Each of the 32 blocks writes one row and signals its own 64-byte slot. A drain covers only that block's lane to the selected peer. Protect the entire destination until all readers have finished.
+
+```python
+kernel = dist.compile_mesh(exchange_rows)
+config = dist.InitConfig(protocols=kernel.protocols, lanes=kernel.lanes)
+ctx = dist.init_mesh((0, 1), (2,), config=config)
+```
+
+- Use `T.channel(peer, protocol="ub_ctp", lane=bx)` in each communicating block. The compiler checks that the lane equals the block index. A guard such as `if bx < 8:` needs only eight lanes for 32 blocks. If only block 0 issues requests, guard the whole sequence with `if bx == 0:` and keep the default lane.
+- In a framework, use `dist.CommRW(..., handles=rows)` with one row per lane. Each row has one handle per group rank and a zero at the local rank. For rank 0 in a two-rank group the rows are `((0, h0), (0, h1), ...)`. The original flat handle list works for a single lane. Peer bases remain one-dimensional.
+- A context with L lanes on P ranks requires L × (P − 1) independent channels per rank. At bind time the adapter checks for duplicate handles and underlying SQ/CQ addresses. Multi-lane mode requires CANN's `hcomm_res_entity_defs.h` and sufficient queue capacity. Rebuild both TileLang and the distributed Host adapter after updating. Multi-block CommRW images use manifest version 4. Single-block binaries keep their existing launch layout.
 
 ### Follow one tile through the kernel
 
@@ -196,14 +212,14 @@ HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5
 ## Kernel and host contract
 
 * Keep the local grid positional. Only an explicit `mesh=` selects a distributed mesh launch. `T.Kernel(B)` and `T.MixedKernel(B, sids=2)` keep their local bindings and ordinary compilation path.
-* Use `T.Kernel(B, mesh=(P,)) as (rank, bx)` or `T.MixedKernel(B, mesh=(P,)) as (rank, bx, sid)`. A two-dimensional mesh prefixes `(row, col)` instead of `rank`. Independent UB_MEM pulls can partition work across both AIVs. CommRW requires one issuer per rank, so use `T.MixedKernel(1, sids=1, mesh=(P,))` with `T.Vector(1)`. Schedule AIC/AIV handoffs explicitly.
+* Use `T.Kernel(B, mesh=(P,)) as (rank, bx)` or `T.MixedKernel(B, mesh=(P,)) as (rank, bx, sid)`. A two-dimensional mesh prefixes `(row, col)` instead of `rank`. Independent UB_MEM pulls can partition work across both AIVs. CommRW allows one issuer per block, so use `T.MixedKernel(B, sids=1, mesh=(P,))` with `T.Vector(1)` and `lane=bx`. Schedule AIC/AIV handoffs explicitly.
 * Use `T.copy(T.remote(src, peer=p), ub)` for UB_MEM. It issues a direct MTE2 load. Use a compact, nonempty region with 32-byte aligned length and offsets. Insert the pipeline dependency before consuming or overwriting the UB tile. Multiple blocks can own disjoint tiles.
-* Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. One AIV owns the submission queues, one lane per peer. No raw queue manipulation is required.
+* Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. Each communicating AIV owns its lane to each peer. No raw queue manipulation is required.
 * `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.dump_plan()`. It lists static sites before loop expansion.
 * Use `T.write(ch, value, T.remote(Control[i], peer=p))` for a scalar and `T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Ready[i], peer=p), epoch))` for a region with a same-peer notification. Both submit immediately. The notification orders only that region. To cover several writes, drain them first, write the epoch separately and drain again.
 * For standalone runs, allocate independent uint64 values with `dist.alloc_window` and nonzero epochs with `dist.alloc_signal`. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
-* For standalone runs, select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp")))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
-* Unsupported standalone mesh configurations include multiple CTP submitter blocks, SIMT communication, remote MTE3 stores and direct remote L1 reads. For multiple processes use [rank-local binding](#bind-an-existing-group-and-symmetric-tensor). The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
+* For standalone runs, select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp"), lanes=kernel.lanes))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
+* Unsupported standalone mesh configurations include concurrent CTP issuers sharing a lane, SIMT communication, remote MTE3 stores and direct remote L1 reads. For multiple processes use [rank-local binding](#bind-an-existing-group-and-symmetric-tensor). The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
 
 ## Migration from V2
 
