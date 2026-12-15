@@ -107,9 +107,11 @@ def atomic_store(dst, src, memory_order="seq_cst"):
     # the 64-bit exchange. An 8-byte DMA alone would not prove atomicity.
     _handoff("MTE3_S")
     _dsb()
-    index = tirx.Cast("int64", start) + dst.offsets[dst.peer]
-    gm = tirx.decl_buffer((8,), "uint8", data=dst.region.buffer.data, elem_offset=index)
-    _T.evaluate(_op("control_store", "void", tirx.address_of(gm[0]), epoch))
+    # Keep the displacement as a load in the expression tree. Putting a
+    # nested load in a synthetic buffer's elem_offset loses the UB view's
+    # own nonzero element offset when the address is flattened.
+    index = tirx.Cast("int64", span.min) + dst.offsets[dst.peer]
+    _T.evaluate(_op("control_store", "void", tirx.address_of(dst.region.buffer[index]), epoch))
 
 
 def atomic_add(dst, value, memory_order=None, return_prev=False, annotations=None):

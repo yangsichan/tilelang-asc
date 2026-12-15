@@ -65,3 +65,19 @@ def test_reject_invalid_copy():
         T.copy(remote, tirx.decl_buffer((64,), "uint8", scope="shared", elem_offset=1))
     with pytest.raises(ValueError, match="l2_cache_ctrl"):
         T.copy(ub, remote, transpose=True)
+
+
+def test_mapped_epoch_respects_sliced_ub_offset_table():
+    @T.prim_func
+    def kernel(X: T.Tensor((1024,), "uint8"), Off: T.Tensor((8,), "int64")):
+        with T.Kernel(8) as bx:
+            arena = T.alloc_shared((4096,), "uint8")
+            offsets = tirx.decl_buffer((8,), "int64", data=arena.data, elem_offset=384)
+            T.copy(Off, offsets)
+            T.ascend_pipe_barrier("PIPE_ALL")
+            T.atomic_store(T.remote(X[64:72], peer=bx, peer_offsets=offsets), 1, memory_order="release")
+
+    with tilelang.tvm.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False}):
+        src = tilelang.lower(kernel, target="ascend", runtime_only=True).kernel_source
+    (store,) = [line for line in src.splitlines() if "tl_epoch_ptr =" in line]
+    assert "384" in store and "block_idx" in store
