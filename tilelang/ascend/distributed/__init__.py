@@ -223,7 +223,7 @@ def alloc_local(shape, dtype, *, mesh):
 
 
 def launch(kernel, *args, ctx=None, stream=None, mesh=None):
-    """Enqueue an AOT kernel on the selected Host backend."""
+    """Enqueue a Jetty JIT kernel or a compatible AOT image on its Host backend."""
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
     if isinstance(ctx, MeshContext):

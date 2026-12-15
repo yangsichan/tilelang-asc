@@ -11,7 +11,7 @@ from tvm import tirx
 from tilelang.ascend.transform.distributed_mc2 import verify_mc2_protocol
 from tilelang.ascend.transform.distributed_p0 import has_distributed_calls
 from tilelang.ascend.transform.distributed_jetty import lower_distributed_hcomm_to_jetty, lower_distributed_to_hcomm
-from tilelang.backend.module import create_backend_context
+from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
 from tilelang.env import TILELANG_TEMPLATE_PATH
@@ -33,7 +33,9 @@ class P0Source:
     jetty_requires_validation: bool = False
 
 
-def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
+def export_source(
+    func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain", backend_context: BackendContext | None = None
+) -> P0Source:
     """Export one native kernel. RELAX polling is opt-in, for compilation only.
 
     No generic TileLang launcher may use the resulting ABI. Its final
@@ -57,7 +59,7 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             raise ValueError("Mesh export requires T.Kernel with 2 to 16 ranks")
     elif shape:
         raise ValueError("T.Kernel requires backend='aiv_ub_mem_mesh'")
-    context = create_backend_context("ascend", None, "auto")
+    context = backend_context if backend_context is not None else create_backend_context("ascend", None, "auto")
     with context.target:
         _, device, _, _, _ = lower_to_host_device_ir(func, context)
         device = _prepare_device_codegen_mod(device)

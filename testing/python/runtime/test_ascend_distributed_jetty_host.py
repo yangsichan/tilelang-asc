@@ -1,5 +1,7 @@
 import pytest
 
+import tilelang
+
 from tilelang.ascend import distributed as dist
 from tilelang.ascend.distributed import _jetty
 
@@ -257,14 +259,20 @@ def test_jetty_kernel_reuse_across_domains(configure, monkeypatch):
         sources.append(artifact.source)
         return b"test-image"
 
-    @T.prim_func
-    def read_next(Src: T.Tensor((8,), "int32"), Dst: T.Tensor((8,), "int32")):
-        with T.Kernel(1):
-            T.wait(T.get(T.remote(Src[:], peer=(T.rank() + 1) % T.world_size()), Dst[:]))
+    monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-3510")
+
+    @tilelang.jit(target="ascend", execution_backend="jetty", pass_configs={"tl.ascend.experimental_jetty": True})
+    def make_kernel():
+        @T.prim_func
+        def read_next(Src: T.Tensor((8,), "int32"), Dst: T.Tensor((8,), "int32")):
+            with T.Kernel(1):
+                T.wait(T.get(T.remote(Src[:], peer=(T.rank() + 1) % T.world_size()), Dst[:]))
+
+        return read_next
 
     monkeypatch.setattr(codegen, "compile_device", compile_image)
-    kernel = dist.compile_jetty(read_next, experimental=True)
-    assert kernel.world_size is None
+    kernel = make_kernel()
+    assert isinstance(kernel, tilelang.JITKernel)
     assert configure.calls == []
     for size, outgoing in ((2, 0), (4, 2)):
         dist.configure_hccl(rank=1, world_size=size, root_info=bytes(dist.ROOT_INFO_BYTES))
@@ -273,7 +281,7 @@ def test_jetty_kernel_reuse_across_domains(configure, monkeypatch):
             src = dist.alloc_window((8,), "int32", ctx=ctx)
             dst = dist.alloc_window((8,), "int32", ctx=ctx)
             assert configure.calls[-1] == "open"
-            dist.wait(dist.launch(kernel, dst, src, ctx=ctx))
+            dist.wait(dist.launch(kernel, src, dst, ctx=ctx))
             assert configure.routes == (outgoing, 0)
             assert configure.last_layout == ((dst.offset, dst.nbytes), (src.offset, src.nbytes))
         finally:

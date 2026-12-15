@@ -83,6 +83,9 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_WARP_SPECIALIZED = "tl.disable_warp_specialized"
     """Disable warp specialization optimization. Default: False"""
 
+    TL_ASCEND_EXPERIMENTAL_JETTY = "tl.ascend.experimental_jetty"
+    """Allow hardware-validation-only operations in the Jetty compiler."""
+
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 

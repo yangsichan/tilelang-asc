@@ -133,7 +133,7 @@ def _merge_func_compile_args(
 def compile(
     func: PrimFunc[_KP, _T] = None,
     out_idx: list[int] | int | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None = None,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
     verbose: bool | None = None,
@@ -149,7 +149,7 @@ def compile(
         The TileLang TIR function to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -237,7 +237,7 @@ def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask
 def _par_compile_process(
     funcs: list[PrimFunc[_KP, _T]],
     out_idx: list[int] | int | None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None,
     target: TargetLike | None,
     target_host: TargetLike | None,
     verbose: bool | None,
@@ -259,7 +259,7 @@ def _par_compile_process(
 
     cache_dir = os.pathsep.join(env.get_cache_read_dirs())
     cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
-    if not cache.supports_disk_cache:
+    if cache is None or not cache.supports_disk_cache:
         raise ValueError(
             f'executor="process" does not support execution_backend="{backend_context.execution_backend.name}" '
             "because it does not persist kernels to the disk cache"
@@ -356,7 +356,7 @@ def _par_compile_process(
 def par_compile(
     funcs: Iterable[PrimFunc[_KP, _T]],
     out_idx: list[int] | int | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None = None,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
     verbose: bool | None = None,
@@ -375,7 +375,7 @@ def par_compile(
         The TileLang TIR functions to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -550,7 +550,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
     """
 
     out_idx: list[int] | int | None
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None
     target: TargetLike | None
     target_host: TargetLike | None
     verbose: bool | None
@@ -616,11 +616,16 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         return "lazy" if is_lazy_style else "eager"
 
     def initialize_jit_mode(self, *args: _P.args, **kwargs: _P.kwargs) -> Literal["lazy", "eager"]:
-        if self.mode == "auto":
-            self.mode = self._infer_jit_mode(*args, **kwargs)
-        self.func.set_mode(self.mode)
-        if self.mode == "eager" and self.out_idx is not None:
-            raise ValueError("out_idx is only supported in lazy mode. In eager mode, use T.empty() to declare output tensors instead.")
+        mode = self._infer_jit_mode(*args, **kwargs) if self.mode == "auto" else self.mode
+        if mode == "eager":
+            from tilelang import env
+
+            if (self.execution_backend or env.get_default_execution_backend()).lower() == "jetty":
+                raise ValueError("Jetty JIT requires a lazy factory returning a PrimFunc. Submit the result with dist.launch().")
+            if self.out_idx is not None:
+                raise ValueError("out_idx is only supported in lazy mode. In eager mode, use T.empty() to declare output tensors instead.")
+        self.mode = mode
+        self.func.set_mode(mode)
         return self.mode
 
     def par_compile(
@@ -761,8 +766,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
 
         # infer mode early, before argument resolution needs it
         if self.mode == "auto":
-            self.mode = self._infer_jit_mode(*args, **kwargs)
-            self.func.set_mode(self.mode)
+            self.initialize_jit_mode(*args, **kwargs)
 
         call_form_key = None
         if self.is_lazy_mode() and self._can_use_call_form_cache(has_tune_params):
@@ -792,7 +796,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             return kernel
 
 
-ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"]
+ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"]
 
 
 @overload
@@ -846,6 +850,9 @@ def jit(
         Host target for cross-compilation.
     execution_backend : ExecutionBackend | None
         Backend for kernel execution.
+        With `target="ascend"`, select `"jetty"` for a distributed kernel built
+        from a lazy PrimFunc factory. Submit its registered windows with
+        `tilelang.ascend.distributed.launch(kernel, *windows, ctx=ctx)`.
     verbose : bool | None
         Enable verbose compilation output.
     pass_configs : dict[str, Any] | None

@@ -125,10 +125,16 @@ def jetty_root_info(*, library=None):
 
 def compile_jetty(func, *, experimental=False):
     """Compile a static one-SQ Jetty kernel and derive its device window ABI."""
+    kernel, _ = _build_jetty(func, experimental=experimental)
+    return kernel
+
+
+def _build_jetty(func, *, experimental=False, backend_context=None):
+    """Compile once and retain the same export's device parameter order for JIT."""
     from ..transform.distributed_jetty import collect_jetty_peers
     from .codegen import compile_device, export_source
 
-    artifact = export_source(func, backend="jetty")
+    artifact = export_source(func, backend="jetty", backend_context=backend_context)
     specs = {}
     for param in func.params:
         buf = func.buffer_map.get(param)
@@ -154,10 +160,11 @@ def compile_jetty(func, *, experimental=False):
         raise ValueError("Jetty cannot map the original buffers to the device ABI")
     peers = collect_jetty_peers(func)
     image = bytes(compile_device(artifact, experimental_jetty=experimental))
-    return JettyKernel(
+    kernel = JettyKernel(
         image, tuple(specs[k] for k in artifact.device_params), artifact.symbol,
         peers=peers, launch_abi=_LAUNCH_ABI,
     )
+    return kernel, artifact
 
 
 class _JettyWorld:
@@ -262,6 +269,13 @@ class _JettyWorld:
         if launch_error is not None:
             raise ValueError(launch_error)
         self.require(idle=True)
+        if not isinstance(kernel, JettyKernel):
+            from tilelang.jit.adapter.jetty import JettyKernelAdapter
+            from tilelang.jit.kernel import JITKernel
+
+            if isinstance(kernel, JITKernel) and isinstance(kernel.adapter, JettyKernelAdapter):
+                args = kernel.adapter.order_windows(args)
+                kernel = kernel.adapter.jetty_kernel
         if not isinstance(kernel, JettyKernel) or not 0 < len(args) <= _MAX_PARAMS:
             raise ValueError("Expected a private CTP AIBIN and 1 to 16 windows")
         if kernel.world_size is not None and kernel.world_size != self.size:
@@ -277,15 +291,15 @@ class _JettyWorld:
             raise ValueError("This CTP spike reuses only one loaded binary per context")
         layout = tuple((win.offset, win.shape, win.dtype) for win in args)
         if self.kernel is not None:
-            return layout, None
+            return kernel, args, layout, None
         if kernel.launch_abi is None and self.size == 2 and not kernel.peers:
             # Trusted legacy images use the unchanged record prefix and the only possible peer.
-            return layout, (1, 0)
+            return kernel, args, layout, (1, 0)
         if kernel.launch_abi != _LAUNCH_ABI:
             raise ValueError("Recompile the Jetty image for the current launch ABI")
         from ..transform.distributed_jetty import resolve_jetty_peers
 
-        return layout, resolve_jetty_peers(kernel.peers, self.size)
+        return kernel, args, layout, resolve_jetty_peers(kernel.peers, self.size)
 
     def _bind(self, kernel, image, routes, bind_local=None):
         """Bind once, after all ranks agree on the image, window layout and routes."""
@@ -310,7 +324,7 @@ class _JettyWorld:
 
     def launch(self, kernel, args, *, launch_error=None):
         with self._collective("preflight"):
-            layout, routes = self._validate_launch(kernel, args, launch_error)
+            kernel, args, layout, routes = self._validate_launch(kernel, args, launch_error)
             if self.kernel is None:
                 image = kernel._image()
                 digest = sha256(image).hexdigest()
@@ -328,7 +342,7 @@ class _JettyWorld:
         """Prebind a Jetty kernel and a trusted pointer-only local epilogue once."""
         with self._collective("pair-preflight"):
             windows, local = tuple(windows), tuple(local)
-            layout, routes = self._validate_launch(jetty, windows)
+            jetty, windows, layout, routes = self._validate_launch(jetty, windows)
             if self.kernel is not None or type(blocks) is not int or not 1 <= blocks <= 64:
                 raise ValueError("Pair preparation requires a fresh CTP context and 1 to 64 blocks")
             if not isinstance(epilogue, JettyKernel) or not 0 < len(local) <= _MAX_PARAMS:

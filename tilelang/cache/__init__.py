@@ -30,9 +30,10 @@ _dispatch_map: dict[str, KernelCache] = {
     "torch": TorchKernelCache(),
 }
 
-_ascend_dispatch_map: dict[str, KernelCache] = {
+_ascend_dispatch_map: dict[str, KernelCache | None] = {
     "tvm_ffi": AscendTVMFFIKernelCache(),
     "cython": AscendCythonKernelCache(),
+    "jetty": None,  # A Jetty device image has no generic host library to cache.
 }
 
 # The legacy "pto" launcher reuses the generic Cython cache layout.
@@ -45,7 +46,7 @@ _pto_dispatch_map: dict[str, KernelCache] = {
 def _resolve_cache_dispatch(
     target: TargetLike | None,
     target_host: TargetLike | None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None,
     verbose: bool | None,
 ):
     if target is None:
@@ -90,7 +91,7 @@ def cached(
     *args,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None = None,
     verbose: bool | None = None,
     pass_configs: dict | None = None,
     compile_flags: list[str] | str | None = None,
@@ -99,6 +100,15 @@ def cached(
     Caches and reuses compiled kernels (using KernelCache class).
     """
     cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
+    if cache is None:
+        return JITKernel(
+            func,
+            out_idx=out_idx,
+            backend_context=backend_context,
+            verbose=verbose,
+            pass_configs=pass_configs,
+            compile_flags=compile_flags,
+        )
     return cache.cached(
         func,
         out_idx,

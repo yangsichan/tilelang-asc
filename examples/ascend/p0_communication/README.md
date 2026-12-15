@@ -34,10 +34,23 @@ The native adapter does not build or launch arbitrary Host code. The selected
 CANN runtime must match the SDK used to build TileLang; a compatible peer link
 and a successful HCCL channel initialization are still required.
 
-### Compile a distributed kernel and bind it at launch
+### Compile with Jetty lazy JIT and launch on a communication domain
 
-Compile the PrimFunc with `dist.compile_jetty` or `dist.compile_mesh`.
-Pass the communication domain to `dist.launch(kernel, *windows, ctx=ctx)`.
+Select `execution_backend="jetty"` on the existing `@tilelang.jit` decorator.
+Calling the decorated function produces a `JITKernel` without opening a domain.
+Launch it with windows in the original PrimFunc parameter order. The example
+below assumes `read_next` is a distributed PrimFunc with two window parameters.
+
+```python
+@tilelang.jit(target="ascend", execution_backend="jetty",
+              pass_configs={"tl.ascend.experimental_jetty": True})
+def make_kernel():
+    return read_next
+
+kernel = make_kernel()
+# ctx is the result of dist.init(config=cfg). Both windows belong to ctx.
+dist.wait(dist.launch(kernel, src, dst, ctx=ctx))
+```
 
 Jetty reads `T.world_size()` at runtime by default. The same image can be
 bound in another supported domain when its window and peer requirements match.
@@ -52,7 +65,7 @@ Rank, device IDs, addresses and channel handles remain runtime values.
 
 The experimental flag opts in to hardware-validation-only operations such as
 Jetty Read. Compilation is local to the calling process. Coordinate errors
-before collective launch.
+before collective launch. This backend has no persistent JIT cache.
 The BF16 example uses the offline `dist.compile_jetty` entry point to send one
 device image to all ranks. For standalone Mesh, use `dist.compile_mesh` with
 the static mesh geometry in the PrimFunc.

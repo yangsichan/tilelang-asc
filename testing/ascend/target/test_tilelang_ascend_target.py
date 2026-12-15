@@ -57,7 +57,7 @@ def test_target_kind_is_authoritative_for_ascend():
 def test_ascend_backend_registries_use_native_kind():
     target = Target("ascend")
     assert get_backend("ascend").get_device_codegen(target).name == "ascend"
-    assert set(get_backend("ascend").allowed_execution_backends(target)) == {"cython", "tvm_ffi"}
+    assert set(get_backend("ascend").allowed_execution_backends(target)) == {"cython", "tvm_ffi", "jetty"}
     assert get_backend("ascend").resolve_execution_backend("auto", target).name == "tvm_ffi"
     assert tvm.ffi.get_global_func("target.build.ascend", allow_missing=True) is not None
 

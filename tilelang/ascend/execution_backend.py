@@ -5,7 +5,7 @@ from tilelang.backend.execution_backend import ExecutionBackendSpec
 from .host_profile import maybe_wrap_host_profile
 
 # Plain Ascend prefers tvm_ffi -- it is listed first, so execution_backend="auto"
-# resolves to it -- and also accepts cython.
+# resolves to it. Jetty's private launch ABI is selected explicitly.
 ASCEND_EXECUTION_BACKENDS = [
     ExecutionBackendSpec(
         "tvm_ffi",
@@ -21,6 +21,7 @@ ASCEND_EXECUTION_BACKENDS = [
         wrap_callable=maybe_wrap_host_profile,
     ),
     ExecutionBackendSpec("cython"),
+    ExecutionBackendSpec("jetty"),
 ]
 
 # PTO prefers tvm_ffi -- it is listed first, so execution_backend="auto"
