@@ -59,3 +59,16 @@ def test_independent_commrw_lanes():
     assert "#define TL_V3_CTP_LANES 32" in a.source
     assert a.plan == ("write", "drain", "wait_until")
     assert tuple(a.device_params[i] for i in a.signal_params) == ("Ready",)
+
+
+@pytest.mark.parametrize("broadcast", [True, False])
+def test_ep8_deepep_exchange(broadcast):
+    from examples.ascend.distributed_v3 import ep8_transport as wire
+
+    words = wire.PACK if broadcast else wire.PARTIAL
+    a = export_source(wire.exchange(words, broadcast), backend="aiv_ub_mem_mesh")
+    assert a.mesh_shape == (8,)
+    assert a.blocks == a.lanes == 32
+    assert a.protocols == ("ub_ctp",)
+    assert a.plan == ("atomic_load", "write", "drain", "wait_until", "write", "drain", "wait_until")
+    assert {a.device_params[i] for i in a.signal_params} == {"Step", "Ready", "Done"}

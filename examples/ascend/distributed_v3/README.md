@@ -11,6 +11,8 @@ For inference integration, start with the two-worker example. Each process submi
 | [Sharded linear layer](hybrid_gemm.py) | UB_MEM pull and UB_CTP write with notification | A vector core exchanges tiles while a cube core runs two GEMMs |
 | [MC2 collectives](mc2_collectives.py) | Six group operations | [Fixed and variable layouts](#mc2-collective-tasks), repeated work and completion |
 | [MegaMoE EP2 decode](ep2_decode.py) | Caller-owned UB_MEM mapping | [DeepInfer comparison](#compare-with-deepinfer) with routing, quantization, GEMMs and combine |
+| [MegaMoE EP8 decode](ep8_megamoe.py) | One mixed UB_MEM kernel | [Compare against DeepGEMM-Ascend](#eight-rank-deepinfer-comparisons) using the native fixture |
+| [DeepEP EP8](ep8_deepep.py) | 32 UB_CTP lanes per peer | [Compare expanded dispatch and combine](#eight-rank-deepinfer-comparisons) against DeepEP-Ascend |
 
 ## Bind an existing group and symmetric tensor
 
@@ -189,6 +191,39 @@ Execution requires the DeepInfer symmetric buffer layout from DeepGEMM-Ascend `f
 Before the first call, verify that the last 256 bytes of the mapping are reserved exclusively for this protocol. Zero them on both ranks and synchronize both ranks before launching. The host adapter checks the allocation and input layout. It does not register memory or initialize peer slots. Recreate the workspace collectively before progress counters wrap. Delayed consumers and all-empty route stress still require separate validation.
 
 In the DeepInfer harness, use `MegaMoECase.run_fused(..., low_latency=True)` as the baseline and `ep2_decode.fp8_fp4_mega_moe(..., low_latency=True)` for TileLang. Use the same inputs, routes, transformed weights and activation clamp for each pair. Keep separate output tensors and zero-initialized expert counters. Before timing, compare the BF16 outputs and all 48 local expert counts on both ranks.
+
+## Eight-rank DeepInfer comparisons
+
+The two drivers use one process per device and the first 64-token decode shape in the [DeepGEMM-Ascend fixture](https://github.com/deepseek-ai/DeepGEMM-Ascend/blob/fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7/tests/test_mega_moe.py). Each rank owns 48 of the 384 routed experts. A token has six distinct routes. Both drivers use the fixture's uniform gate, MXFP8 data of shape `[64, 5120]`, packed INT16 scales of shape `[64, 80]`, INT64 indices and FP32 routing weights of shape `[64, 6]`. Both produce BF16 outputs of shape `[64, 5120]`.
+
+* **MegaMoE** uses a single 32-block mixed kernel, two vector subblocks per block and the original framework's UB_MEM mappings. The [shared decode implementation](ep2_decode.py) includes MXFP4 routed weights, one MXFP8 shared expert, intermediate size 2304, SwiGLU with clamp 7, and FP32 accumulation. The driver calls `MegaMoECase.run_fused(low_latency=True)` on the same inputs and transformed weights. It checks the route histogram before launching. Each expert has 128 rows, so a more skewed input can exceed this example's capacity. Use the pinned 250 MiB symmetric layout with the last 1024 bytes reserved and initially zero. The sample checks two consecutive epochs and poisons the native return slots before running TileLang.
+* **DeepEP** uses [32 concurrent issuers](ep8_transport.py) to exchange packed tokens, then [builds the expert layout and reduces results](ep8_routes.py). Dispatch broadcasts the local packet and expands matching routes on the receiver. It reserves 15,360 rows with 256-row expert alignment and column-major scales. Only valid rows are defined. Compare them by source token and top-k index because row order within an expert can vary. Combine uses the original DeepEP test's already-weighted synthetic expert rows and a BF16 shared-expert bias. It adds rows on the expert rank, returns one BF16 partial per source token and rank, and reduces in last-slot order. The dense return exchange includes unused slots. Only valid partials are read. There is no expert GEMM in these two measurements.
+
+### Run on a single eight-device host
+
+Build TileLang and the Ascend distributed host adapter. The CommRW images use the CANN 9.2.1 mesh compiler. In that environment, from the repository root run
+
+```bash
+ex=examples/ascend/distributed_v3
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 ASCEND_NPU_ARCH=dav-3510 python "$ex/ep8_transport.py"
+```
+
+Leave the resulting `ep8_kernels` directory in the working directory. For execution use the Torch NPU environment for [DeepInfer 68f0edb](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df), including its DeepGEMM-Ascend `fd5d22d`, DeepEP-Ascend `f5ea304`, TileLang and the matching CANN compiler. Point `DG` to the vendor DeepGEMM-Ascend source tree. Both native libraries must support the host's actual network topology. A single-layer 950DT may need host-side link selection through the HCCL rank graph. The scripts use the native Python interfaces and do not patch vendor packages.
+
+```bash
+export PYTHONPATH="$DG/tests:$PYTHONPATH"
+export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_BUFFSIZE=32 HCCL_OP_EXPANSION_MODE=AIV
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ASCEND_NPU_ARCH=dav-3510
+ex=examples/ascend/distributed_v3
+for op in megamoe deepep; do
+    python -m torch.distributed.run --standalone --nproc-per-node=8 "$ex/ep8_$op.py" \
+        --warmup 8 --samples 32 --repeat 16 --output ep8_results
+done
+```
+
+DeepEP runs with `do_expand=True`, `do_cpu_sync=False`, deferred epilogues, and a flexible page size. The TileLang driver borrows a dedicated HCCL group, its communication buffer and 224 exclusive channels per rank. The tensor view uses Torch NPU's private storage API. The communication group must remain alive and exclusive to this transport until finalization. The world group handles measurement barriers separately.
+
+The [paired driver](ep8_bench.py) alternates the order of the two implementations, records NPU events on each rank's stream and divides the elapsed time by the batch repeat count. It takes the maximum across ranks for each sample before computing p50 and p95. Event windows include gaps in submission, packing and all kernels in the measured call. Inputs, synthetic expert results, JIT compilation, group initialization and verification are outside the window. Use `--samples 0` for correctness checks only.
 
 ## Run the mesh tests
 

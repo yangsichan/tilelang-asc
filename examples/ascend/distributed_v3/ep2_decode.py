@@ -1,4 +1,4 @@
-"""Single mixed EP2 decode kernel, with a caller-owned symmetric mapping.
+"""Shared EP2 and EP8 mixed decode kernel, with a caller-owned symmetric mapping.
 
 See README.md for the exact layout, zero-initialization and reuse protocol.
 Run this module to compile the three decode sizes offline.
@@ -15,7 +15,10 @@ import tilelang.ascend.language as T
 # Byte offsets from the checked workspace layout, verified against live input views.
 SIZE, X, SF, IDX, WEIGHT, OUT = 260046848, 34166272, 34493952, 34504192, 34507264, 254525440
 H, I, K, CAP, LOCAL = 5120, 2304, 6, 64, 48
-# A top-k without replacement routes at most two ranks times CAP tokens to an expert.
+# 128 physical rows per expert. EP2 fits by construction. EP8 first checks
+# the histogram of the static benchmark inputs on every rank.
+EP8 = (262144000, 35530240, 35857920, 35868160, 35871232, 255926272)
+LAYOUT = {2: (SIZE, X, SF, IDX, WEIGHT, OUT), 8: EP8}
 ROWS = (LOCAL + 1) * 128
 READY, DONE = SIZE - 256, SIZE - 128
 JIT = {
@@ -118,26 +121,29 @@ def _arrive(c, phase):
 
 
 @T.macro
-def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, sf, stats):
+def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, sf, stats, world, x_base, sf_base, ids_base, wt_base):
     experts = T.view(arena, (24576,), "int64")
     probs = T.view(arena, (49152,), "float32")
-    for peer in T.serial(2):
-        T.copy(T.remote(buf[IDX : IDX + 3072], peer=peer, peer_offsets=offsets), arena[peer * 3072 : peer * 3072 + 3072])
-        T.copy(T.remote(buf[WEIGHT : WEIGHT + 1536], peer=peer, peer_offsets=offsets), arena[6144 + peer * 1536 : 7680 + peer * 1536])
+    for peer in T.serial(world):
+        T.copy(T.remote(buf[ids_base : ids_base + 3072], peer=peer, peer_offsets=offsets), arena[peer * 3072 : peer * 3072 + 3072])
+        T.copy(
+            T.remote(buf[wt_base : wt_base + 1536], peer=peer, peer_offsets=offsets),
+            arena[world * 3072 + peer * 1536 : world * 3072 + 1536 + peer * 1536],
+        )
     _fence("MTE2_S")
     # Shared rows need no top-k lookup. Divide that long run over the grid.
     if bx == 0:
         counts[LOCAL] = T.uint32(tokens)
     for token in T.serial(bx, tokens, 32):
         r = LOCAL * 128 + token
-        u = X + token * H
-        v = SF + token * 160
-        T.copy(buf[u : u + H], arena[16384:21504])
-        T.copy(buf[v : v + 160], arena[21504:21664])
+        u = x_base + token * H
+        v = sf_base + token * 160
+        T.copy(buf[u : u + H], arena[40960:46080])
+        T.copy(buf[v : v + 160], arena[46080:46240])
         route[r] = T.float32(1)
         _fence("MTE2_MTE3")
-        T.copy(arena[16384:21504], x[r, :])
-        T.copy(arena[21504:21664], sf[r, :])
+        T.copy(arena[40960:46080], x[r, :])
+        T.copy(arena[46080:46240], sf[r, :])
         _fence("MTE3_MTE2")
 
     # Six outstanding input rows, with a separate full/empty event per slot.
@@ -146,31 +152,31 @@ def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, 
     # A lane per (peer, token) compacts the matched top-k positions in UB.
     records = T.view(arena, (49152,), "int32")
     for e in T.serial(bx, LOCAL, 32):
-        records[3072] = 0
+        records[9216] = 0
         _fence("S_V")
-        with T.SimtVF(threads=128):
+        with T.SimtVF(threads=world * CAP):
             tx = T.get_thread_binding(0)
-            if tx % CAP < tokens:
+            if tx < world * CAP and tx % CAP < tokens:
                 for t in T.unroll(6):
                     pos = tx * K + t
                     if experts[pos] == rank * LOCAL + e:
-                        idx = T.alloc_var("int32", T.atomic_add(records[3072], 1, return_prev=True))
+                        idx = T.alloc_var("int32", T.atomic_add(records[9216], 1, return_prev=True))
                         if idx < 128:
-                            records[3073 + idx] = pos
+                            records[9217 + idx] = pos
                             dest[e * 128 + idx] = (tx // 64 * 7 + t) * 64 + tx % 64
-                            route[e * 128 + idx] = probs[1536 + pos]
+                            route[e * 128 + idx] = probs[world * 768 + pos]
         _fence("V_S")
-        count = T.min(128, records[3072])
+        count = T.min(128, records[9216])
         for row in T.serial(count):
-            code = records[3073 + row]
+            code = records[9217 + row]
             p = code // 384
             j = code % 384
             r = e * 128 + row
             token = j // K
-            u = X + token * H
-            v = SF + token * 160
+            u = x_base + token * H
+            v = sf_base + token * 160
             slot = row % 6
-            ub = 16384 + slot * 5280
+            ub = 40960 + slot * 5280
             T.ascend_wait_flag("MTE3_MTE2", slot)
             T.copy(T.remote(buf[u : u + H], peer=p, peer_offsets=offsets), arena[ub : ub + H])
             T.copy(T.remote(buf[v : v + 160], peer=p, peer_offsets=offsets), arena[ub + H : ub + 5280])
@@ -350,7 +356,7 @@ def _activate(bx, counts, c, epoch, route, arena, act, scales, clamp):
 
 
 @T.macro
-def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank):
+def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank, output_base):
     # Each completed FIX represents 1/20 of an expert. Retire a stripe two
     # rounds later, when every block has had a chance to issue all its parts.
     T.ascend_cross_core_set_flag(4, "PIPE_S", 17)
@@ -374,7 +380,7 @@ def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank):
                     r = e * 128 + row
                     addr = T.if_then_else(e == LOCAL, (rank * 7 + 6) * 64 + row, dest[r])
                     peer = addr // 448
-                    p = OUT + addr % 448 * 10240
+                    p = output_base + addr % 448 * 10240
                     slot = (job // 32 + row // 20) % 4
                     base = slot * 10240
                     T.ascend_wait_flag("MTE3_MTE2", slot)
@@ -392,9 +398,9 @@ def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank):
 
 
 @T.macro
-def _combine(tokens, bx, buf, arena, y):
-    ids = T.Buffer((CAP, K), "int64", data=buf.data, elem_offset=IDX // 8)
-    src = T.Buffer(((K + 1) * CAP, H), "bfloat16", data=buf.data, elem_offset=OUT // 2)
+def _combine(tokens, bx, buf, arena, y, ids_base, output_base):
+    ids = T.Buffer((CAP, K), "int64", data=buf.data, elem_offset=ids_base // 8)
+    src = T.Buffer(((K + 1) * CAP, H), "bfloat16", data=buf.data, elem_offset=output_base // 2)
     scratch = T.view(arena, (98304,), "bfloat16")
     for token in T.serial(bx, tokens, 32):
         count = T.alloc_var("int32", 0)
@@ -411,11 +417,15 @@ def _combine(tokens, bx, buf, arena, y):
 
 
 @tilelang.jit(**JIT)
-def fused(tokens: int):
+def fused(tokens: int, world: int = 2):
+    size, x_base, sf_base, ids_base, wt_base, output_base = LAYOUT[world]
+    ready = size - world * 128
+    done = ready + world * 64
+
     @T.prim_func
     def main(
-        buf: T.Tensor((SIZE,), "uint8"),
-        off: T.Tensor((2,), "int64"),
+        buf: T.Tensor((size,), "uint8"),
+        off: T.Tensor((world,), "int64"),
         c: T.Tensor((2048,), "uint32"),
         counts: T.Tensor((49,), "uint32"),
         dest: T.Tensor((ROWS,), "int32"),
@@ -542,49 +552,82 @@ def fused(tokens: int):
                     for j in T.unroll(3):
                         T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", j)
                 else:
-                    offsets = T.Buffer((2,), "int64", data=arena.data, elem_offset=24000)
+                    offsets = T.Buffer((world,), "int64", data=arena.data, elem_offset=24000)
 
-                    flags = T.Buffer((32,), "uint64", data=buf.data, elem_offset=READY // 8)
+                    flags = T.Buffer((world * 16,), "uint64", data=buf.data, elem_offset=ready // 8)
                     results = T.view(result, (ROWS, H * 2), "uint8")
                     T.copy(off, offsets)
                     _fence("MTE2_S")
-                    if bx == 0:
-                        T.atomic_store(T.remote(buf[READY : READY + 8], peer=1 - rank, peer_offsets=offsets), epoch, memory_order="release")
-                    T.wait_until(flags[0], epoch, cond="eq")
-                    _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, sf, stats)
+                    # One sender per peer, with separate cache lines for every rank.
+                    if bx < world and bx != rank:
+                        T.atomic_store(
+                            T.remote(buf[ready + rank * 64 : ready + rank * 64 + 8], peer=bx, peer_offsets=offsets),
+                            epoch,
+                            memory_order="release",
+                        )
+                    for p in T.serial(world):
+                        if p != rank:
+                            T.wait_until(flags[p * 8], epoch, cond="eq")
+                    _dispatch(
+                        tokens,
+                        bx,
+                        rank,
+                        c,
+                        buf,
+                        offsets,
+                        arena,
+                        counts,
+                        dest,
+                        route,
+                        x,
+                        sf,
+                        stats,
+                        world,
+                        x_base,
+                        sf_base,
+                        ids_base,
+                        wt_base,
+                    )
                     _join(c, 0, epoch)
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 16)
                     _activate(bx, counts, c, epoch, route, arena, act, scales, clamp)
                     _arrive(c, 2)
-                    _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank)
+                    _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank, output_base)
                     _arrive(c, 3)
                     _join(c, 3, epoch)
-                    if bx == 0:
+                    if bx < world and bx != rank:
                         T.ascend_pipe_barrier("PIPE_MTE3")
-                        T.atomic_store(T.remote(buf[DONE : DONE + 8], peer=1 - rank, peer_offsets=offsets), epoch, memory_order="release")
-                    T.wait_until(flags[16], epoch, cond="eq")
-                    _combine(tokens, bx, buf, arena, y)
+                        T.atomic_store(
+                            T.remote(buf[done + rank * 64 : done + rank * 64 + 8], peer=bx, peer_offsets=offsets),
+                            epoch,
+                            memory_order="release",
+                        )
+                    for p in T.serial(world):
+                        if p != rank:
+                            T.wait_until(flags[(world + p) * 8], epoch, cond="eq")
+                    _combine(tokens, bx, buf, arena, y, ids_base, output_base)
 
     return main
 
 
 @lru_cache(maxsize=64)
-def _kernels(n):
-    return fused(n)
+def _kernels(n, world=2):
+    return fused(n, world)
 
 
 def _workspace(b, dev):
     """Keep the scratch allocation local. Only the input and result slots are symmetric."""
     import torch
 
-    rank = b.group.rank()
+    rank, world = b.group.rank(), b.group.size()
+    size, data, scales, indices, weights, _ = LAYOUT[world]
     buf = b.buffer.view(torch.uint8).flatten()
     ptrs = tuple(int(p) for p in b.handle.buffer_ptrs)
-    if buf.numel() != SIZE or len(ptrs) != 2 or ptrs[rank] != buf.data_ptr() or any(p <= 0 or p % 32 for p in ptrs):
-        raise ValueError("Unexpected EP2 SymmBuffer allocation")
-    for t, off in ((b.x, X), (b.x_sf, SF), (b.topk_idx, IDX), (b.topk_weights, WEIGHT)):
+    if buf.numel() != size or len(ptrs) != world or ptrs[rank] != buf.data_ptr() or any(p <= 0 or p % 32 for p in ptrs):
+        raise ValueError("Unexpected SymmBuffer allocation")
+    for t, off in ((b.x, data), (b.x_sf, scales), (b.topk_idx, indices), (b.topk_weights, weights)):
         if t.data_ptr() - ptrs[rank] != off or not t.is_contiguous():
-            raise ValueError("Incompatible EP2 input layout")
+            raise ValueError("Incompatible input layout")
     key = (ptrs, rank, dev)
     saved = getattr(b, "_mixed_ep2", None)
     if saved is None or saved[0] != key:
@@ -631,7 +674,8 @@ def _weights(pair, width, k, routed, device):
     )
 
 
-def fp8_fp4_mega_moe(
+def _decode(
+    world,
     y,
     l1_weights,
     l2_weights,
@@ -643,11 +687,9 @@ def fp8_fp4_mega_moe(
     *,
     low_latency=True,
 ):
-    """EP2 decode with matching invocation order and token count on both ranks.
-
-    Before first use, reserve and zero the final 256 bytes on both ranks
-    and synchronize the ranks. Use one stream per rank. Each valid expert
-    may occur at most once per token. See the example README for details.
+    """Use matching token counts and launch order. Reserve 128 bytes per rank
+    at the end of each symmetric buffer and initialize them to zero. The EP8
+    caller checks the routing histogram before reusing its fixed inputs.
     """
     import torch
 
@@ -667,9 +709,9 @@ def fp8_fp4_mega_moe(
             b.hidden,
             b.intermediate_hidden,
         )
-        != (2, 96, 1, K, CAP, H, I)
+        != (world, LOCAL * world, 1, K, CAP, H, I)
     ):
-        raise ValueError("Expected EP2, H5120/I2304, 96+1 experts, Top-6, capacity 64")
+        raise ValueError("Expected matching group, H5120/I2304, 48 local + 1 shared experts, Top-6, capacity 64")
     stats = cumulative_local_expert_recv_stats
     if (
         dev.type != "npu"
@@ -700,8 +742,40 @@ def fp8_fp4_mega_moe(
         epoch = b._mixed_seq + 1
         if epoch >= 1 << 27:
             raise OverflowError("Recreate the symmetric workspace before progress counters wrap")
-        _kernels(n)(buf, *work, *w1, *sh1, *w2, *sh2, y, stats.view(-1), clamp, b.group.rank(), epoch)
+        _kernels(n, world)(buf, *work, *w1, *sh1, *w2, *sh2, y, stats.view(-1), clamp, b.group.rank(), epoch)
         b._mixed_seq = epoch
+
+
+def fp8_fp4_mega_moe(
+    y,
+    l1_weights,
+    l2_weights,
+    sym_buffer,
+    shared_l1_weights,
+    shared_l2_weights,
+    cumulative_local_expert_recv_stats,
+    activation_clamp=None,
+    *,
+    low_latency=True,
+):
+    """Run EP2 with matching token counts and invocation order on both ranks.
+
+    Before first use, reserve and zero the final 256 bytes on both ranks
+    and synchronize the ranks. Use one stream per rank. Each valid expert
+    may occur at most once per token. See the example README for details.
+    """
+    return _decode(
+        2,
+        y,
+        l1_weights,
+        l2_weights,
+        sym_buffer,
+        shared_l1_weights,
+        shared_l2_weights,
+        cumulative_local_expert_recv_stats,
+        activation_clamp,
+        low_latency=low_latency,
+    )
 
 
 if __name__ == "__main__":
