@@ -14,6 +14,37 @@ STRIDE = 344064  # padded so that every lane sends whole cache lines
 
 
 @tilelang.jit(**JIT)
+def pack():
+    @T.prim_func
+    def pack_planes(
+        x: T.Tensor((327680,), "uint8"),
+        sf: T.Tensor((10240,), "uint8"),
+        ids: T.Tensor((3072,), "uint8"),
+        probs: T.Tensor((1536,), "uint8"),
+        tx: T.Tensor((STRIDE,), "uint8"),
+        step: T.Tensor((8,), "int64"),
+        epoch: T.int64,
+    ):
+        with T.Kernel(32) as bx:
+            scratch = T.alloc_shared((10752,), "uint8")
+            if bx == 0:
+                step[0] = epoch
+            T.copy(x[bx * 10240 : bx * 10240 + 10240], scratch[:10240])
+            T.copy(sf[bx * 320 : bx * 320 + 320], scratch[10240:10560])
+            T.copy(ids[bx * 96 : bx * 96 + 96], scratch[10560:10656])
+            if bx < 16:
+                T.copy(probs[bx * 96 : bx * 96 + 96], scratch[10656:10752])
+            _fence("MTE2_MTE3")
+            T.copy(scratch[:10240], tx[bx * 10240 : bx * 10240 + 10240])
+            T.copy(scratch[10240:10560], tx[327680 + bx * 320 : 328000 + bx * 320])
+            T.copy(scratch[10560:10656], tx[337920 + bx * 96 : 338016 + bx * 96])
+            if bx < 16:
+                T.copy(scratch[10656:10752], tx[340992 + bx * 96 : 341088 + bx * 96])
+
+    return pack_planes
+
+
+@tilelang.jit(**JIT)
 def make_layout():
     @T.prim_func
     def layout(
@@ -112,8 +143,12 @@ def local_sum():
         y: T.Tensor((ROWS, H), "bfloat16"),
         slots: T.Tensor((512, 6), "int32"),
         tx: T.Tensor((512, H), "bfloat16"),
+        step: T.Tensor((8,), "int64"),
+        epoch: T.int64,
     ):
         with T.Kernel(32) as bx:
+            if bx == 0:
+                step[0] = epoch
             scratch = T.alloc_shared((6 * H,), "bfloat16")
             for t in T.serial(bx, 512, 32):
                 count = T.alloc_var("int32", 0)
@@ -167,5 +202,5 @@ def final_sum():
 
 
 if __name__ == "__main__":
-    for factory in (make_layout, expand, local_sum, final_sum):
+    for factory in (pack, make_layout, expand, local_sum, final_sum):
         print(len(factory().get_kernel_source()), flush=True)

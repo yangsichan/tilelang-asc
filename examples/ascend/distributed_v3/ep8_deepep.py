@@ -18,14 +18,9 @@ class TileEP:
         self.ids = ids
         self.layout, self.expand = routes.make_layout(), routes.expand()
         self.local, self.final = routes.local_sum(), routes.final_sum()
-        self.parts = []
-        data = transport.ops[0][1][0].view(torch.uint8).flatten()
-        start = 0
-        for plane in (*x, ids, weights):
-            source = plane.view(torch.uint8).flatten()
-            self.parts.append((data[start : start + source.numel()], source))
-            start += source.numel()
-        assert start == 342528
+        self.pack = routes.pack()
+        self.planes = tuple(plane.view(torch.uint8).flatten() for plane in (*x, ids, weights))
+        self.packet = transport.tx[0].view(torch.uint8).flatten()
 
         def alloc(*dims, dtype):
             return torch.empty(dims, dtype=dtype, device="npu")
@@ -37,19 +32,18 @@ class TileEP:
         self.x = alloc(routes.ROWS, H, dtype=torch.uint8)
         self.sf = alloc(80, routes.ROWS, dtype=torch.int16)
         self.y = alloc(N, H, dtype=torch.bfloat16)
-        self.partial = transport.ops[1][1][0].view(torch.bfloat16).view(512, H)
+        self.partial = transport.tx[1].view(torch.bfloat16).view(512, H)
+
+        self.output = (self.x.view(torch.float8_e4m3fn), self.sf.t()), self.w, self.slots
 
     def dispatch(self):
-        for dst, src in self.parts:
-            dst.copy_(src)
-        packets = self.tr.send(0).view(torch.uint8).view(8, routes.STRIDE)
+        packets = self.tr.send(0, self.pack, *self.planes, self.packet)
         self.layout(packets, self.slots, self.psum, self.stats, self.w, self.tr.rank)
         self.expand(packets, self.slots, self.x, self.sf)
-        return (self.x.view(torch.float8_e4m3fn), self.sf.t()), self.w, self.slots
+        return self.output
 
     def combine(self, expert, bias):
-        self.local(expert, self.slots, self.partial)
-        rx = self.tr.send(1).view(torch.bfloat16).view(8, N, H)
+        rx = self.tr.send(1, self.local, expert, self.slots, self.partial)
         self.final(rx, self.ids, bias, self.y)
         return self.y
 
@@ -184,6 +178,28 @@ def run(args):
         paired(args, "combine", combine, candidate)
         sync()
         assert torch.equal(y.cpu(), ref_y.cpu())
+
+        # Change all packet planes and the expert data across both receive
+        # slots, including a reuse of the first slot. Keep the bound views.
+        for step in range(3):
+            new_x = make_npu_fp8((N, H), 24000 + rank + 8 * step)
+            new_ids, new_weights = make_topk(N, K, E, 25000 + rank + 8 * step, num_ranks=8)
+            for dst, src in zip((*x, ids, weights), (*new_x, new_ids, new_weights), strict=True):
+                dst.view(torch.uint8).copy_(src.view(torch.uint8))
+            sync()
+            ref = dispatch()
+            got = tile.dispatch()
+            sync()
+            verify_dispatch(ref, got, ref[2], stats, tile)
+            values.neg_()
+            ref_expert = expert_output(canonical(ref[2]), values)
+            expert = expert_output(tile.slots.cpu(), values)
+            sync()
+            ref_y = combine()
+            y = candidate()
+            sync()
+            torch.testing.assert_close(ref_y.cpu().view(torch.int16), y.cpu().view(torch.int16), rtol=0, atol=0)
+        print("exact on three changed batches", rank, flush=True)
     finally:
         tr.close()
         dist.destroy_process_group(group)

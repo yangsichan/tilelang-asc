@@ -8,40 +8,39 @@ import tilelang.ascend.language as T
 from tilelang.ascend import distributed as mesh
 
 WORLD, LANES = 8, 32
-# int32 words per block. Pad the FP8, scale, index and weight planes to a cache line.
-PACK, PARTIAL = 2688, 5120
+STRIPES = LANES // WORLD
+# int32 words per stripe. Pad the FP8, scale, index and weight planes to a cache line.
+PACK, PARTIAL = 21504, 40960
 
 
 def exchange(words, broadcast):
     @T.prim_func
     def send(
-        Tx: T.Tensor((1 if broadcast else WORLD, LANES, words), "int32"),
-        Rx: T.Tensor((WORLD, LANES, words), "int32"),
+        Tx: T.Tensor((1 if broadcast else WORLD, STRIPES, words), "int32"),
+        Rx: T.Tensor((WORLD, STRIPES, words), "int32"),
         Step: T.Tensor((8,), "uint64"),
-        Ready: T.Tensor((WORLD, LANES, 8), "uint64"),
-        Done: T.Tensor((WORLD, LANES, 8), "uint64"),
+        Done: T.Tensor((WORLD, STRIPES, 8), "uint64"),
     ):
         with T.Kernel(LANES, mesh=(WORLD,)) as (rank, bx):
-            epoch = T.atomic_load(Step[0], memory_order="relaxed", scope="window")
-            # A peer may only reuse our receive buffer after our consumer has finished.
-            for i in T.serial(1, WORLD):
-                peer = (rank + i) % WORLD
-                ch = T.channel(peer, protocol="ub_ctp", lane=bx)
-                T.write(ch, epoch, T.remote(Ready[rank, bx, 0], peer=peer))
-                T.drain(ch)
-            for i in T.serial(1, WORLD):
-                peer = (rank + i) % WORLD
-                T.wait_until(Ready[peer, bx, 0], epoch, cond="eq", scope="window")
+            peer = bx // STRIPES
+            part = bx % STRIPES
+            if peer == rank:
+                scratch = T.alloc_shared((words,), "int32")
+                T.copy(Tx[0 if broadcast else peer, part, :], scratch)
+                T.ascend_set_flag("MTE2_MTE3", 0)
+                T.ascend_wait_flag("MTE2_MTE3", 0)
+                T.copy(scratch, Rx[rank, part, :])
+            else:
+                epoch = T.atomic_load(Step[0], memory_order="relaxed", scope="window")
                 ch = T.channel(peer, protocol="ub_ctp", lane=bx)
                 T.write(
                     ch,
-                    Tx[0 if broadcast else peer, bx, :],
-                    T.remote(Rx[rank, bx, :], peer=peer),
-                    notify=(T.remote(Done[rank, bx, 0], peer=peer), epoch),
+                    Tx[0 if broadcast else peer, part, :],
+                    T.remote(Rx[rank, part, :], peer=peer),
+                    notify=(T.remote(Done[rank, part, 0], peer=peer), epoch),
                 )
                 T.drain(ch)
-            for i in T.serial(1, WORLD):
-                T.wait_until(Done[(rank + i) % WORLD, bx, 0], epoch, cond="eq", scope="window")
+                T.wait_until(Done[peer, part, 0], epoch, cond="eq", scope="window")
 
     return send
 
@@ -95,26 +94,29 @@ class Transport:
             view.view(torch.int32).zero_()
             return view, mesh.bind_window(self.ctx, view, signal=signal)
 
-        self.ops = []
+        self.tx, self.steps, self.ops = [], [], []
         for kernel, words, peers in zip(kernels, (PACK, PARTIAL), (1, WORLD), strict=True):
-            views = [
-                alloc((peers, LANES, words)),
-                alloc((WORLD, LANES, words)),
-                alloc((8,), True),
-                alloc((WORLD, LANES, 8), True),
-                alloc((WORLD, LANES, 8), True),
-            ]
-            self.ops.append((kernel, tuple(x[0] for x in views), tuple(x[1] for x in views)))
+            tx, src = alloc((peers, STRIPES, words))
+            step, token = alloc((8,), True)
+            self.tx.append(tx)
+            self.steps.append(step.view(torch.int64))
+            slots = []
+            # Each peer sends round n+1 only after its stream consumed round n.
+            # Waiting for all n+1 packets therefore makes slot n safe to reuse at n+2.
+            for _ in range(2):
+                rx, dst = alloc((WORLD, STRIPES, words))
+                _, done = alloc((WORLD, STRIPES, 8), True)
+                view = rx.view(torch.uint8).view(WORLD, -1) if peers == 1 else rx.view(torch.bfloat16).view(WORLD, 64, -1)
+                slots.append((kernel, (src, dst, token, done), view))
+            self.ops.append(slots)
         self.seq = [0, 0]
 
-    def send(self, i):
-        import torch
-
-        kernel, (tx, rx, step, *unused), windows = self.ops[i]
-        self.seq[i] += 1
-        step.view(dtype=torch.int64).fill_(self.seq[i])
-        rx[self.rank].copy_(tx[0 if i == 0 else self.rank])
+    def send(self, i, produce, *args):
+        seq = self.seq[i]
+        kernel, windows, rx = self.ops[i][seq % 2]
+        produce(*args, self.steps[i], seq + 1)
         mesh.launch(kernel, *windows, ctx=self.ctx)
+        self.seq[i] = seq + 1
         return rx
 
     def close(self):

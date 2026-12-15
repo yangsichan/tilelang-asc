@@ -70,5 +70,5 @@ def test_ep8_deepep_exchange(broadcast):
     assert a.mesh_shape == (8,)
     assert a.blocks == a.lanes == 32
     assert a.protocols == ("ub_ctp",)
-    assert a.plan == ("atomic_load", "write", "drain", "wait_until", "write", "drain", "wait_until")
-    assert {a.device_params[i] for i in a.signal_params} == {"Step", "Ready", "Done"}
+    assert a.plan == ("atomic_load", "write", "drain", "wait_until")
+    assert {a.device_params[i] for i in a.signal_params} == {"Step", "Done"}

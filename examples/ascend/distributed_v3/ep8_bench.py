@@ -75,7 +75,8 @@ def paired(args, name, native, tilelang):
             samples=args.samples,
             p50_us=p50.tolist(),
             p95_us=p95.tolist(),
-            ratio=float(p50[1] / p50[0]),
+            ratio=float(p50[1] / p50[0]),  # TileLang time divided by DeepInfer time
+            relative_performance=float(p50[0] / p50[1]),
         )
         print(json.dumps(result), flush=True)
         args.output.mkdir(exist_ok=True, parents=True)

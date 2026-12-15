@@ -20,6 +20,7 @@ H, I, K, CAP, LOCAL = 5120, 2304, 6, 64, 48
 EP8 = (262144000, 35530240, 35857920, 35868160, 35871232, 255926272)
 LAYOUT = {2: (SIZE, X, SF, IDX, WEIGHT, OUT), 8: EP8}
 ROWS = (LOCAL + 1) * 128
+SHARED_READY = 54  # progress line after the routed expert and dispatch counters
 READY, DONE = SIZE - 256, SIZE - 128
 JIT = {
     "target": "ascend",
@@ -96,7 +97,7 @@ def _unpack_fp4(src, dst, fbase, zbase):
         alternating = T.reinterpret(T.simd.vdup(T.uint16(4), "uint16"), "int8x256")
         right = T.simd.vdup(T.int8(2), "int8")
         keep = T.simd.vdup(T.int8(-100), "int8")
-        for i in range(32):
+        for i in range(16):
             for j in T.unroll(8):
                 val = T.simd.vld(src[fbase + i * 1024 + j * 128], dist="US_B8")
                 bits = T.simd.vand(T.simd.vshr(T.simd.vshl(val, alternating, mask), right, mask), keep, mask)
@@ -121,16 +122,7 @@ def _arrive(c, phase):
 
 
 @T.macro
-def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, sf, stats, world, x_base, sf_base, ids_base, wt_base):
-    experts = T.view(arena, (24576,), "int64")
-    probs = T.view(arena, (49152,), "float32")
-    for peer in T.serial(world):
-        T.copy(T.remote(buf[ids_base : ids_base + 3072], peer=peer, peer_offsets=offsets), arena[peer * 3072 : peer * 3072 + 3072])
-        T.copy(
-            T.remote(buf[wt_base : wt_base + 1536], peer=peer, peer_offsets=offsets),
-            arena[world * 3072 + peer * 1536 : world * 3072 + 1536 + peer * 1536],
-        )
-    _fence("MTE2_S")
+def _stage_shared(tokens, bx, c, buf, arena, counts, route, x, sf, x_base, sf_base):
     # Shared rows need no top-k lookup. Divide that long run over the grid.
     if bx == 0:
         counts[LOCAL] = T.uint32(tokens)
@@ -146,6 +138,17 @@ def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, 
         T.copy(arena[46080:46240], sf[r, :])
         _fence("MTE3_MTE2")
 
+    _arrive(c, SHARED_READY)
+
+
+@T.macro
+def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, sf, stats, world, x_base, sf_base, ids_base):
+    experts = T.view(arena, (24576,), "int64")
+    probs = T.view(arena, (49152,), "float32")
+    for peer in T.serial(world):
+        # The 64x6 int64 indices and FP32 probabilities are adjacent.
+        T.copy(T.remote(buf[ids_base : ids_base + 4608], peer=peer, peer_offsets=offsets), arena[peer * 4608 : peer * 4608 + 4608])
+    _fence("MTE2_S")
     # Six outstanding input rows, with a separate full/empty event per slot.
     for slot in T.unroll(6):
         T.ascend_set_flag("MTE3_MTE2", slot)
@@ -159,12 +162,12 @@ def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, 
             if tx < world * CAP and tx % CAP < tokens:
                 for t in T.unroll(6):
                     pos = tx * K + t
-                    if experts[pos] == rank * LOCAL + e:
+                    if experts[tx // CAP * 576 + tx % CAP * K + t] == rank * LOCAL + e:
                         idx = T.alloc_var("int32", T.atomic_add(records[9216], 1, return_prev=True))
                         if idx < 128:
                             records[9217 + idx] = pos
                             dest[e * 128 + idx] = (tx // 64 * 7 + t) * 64 + tx % 64
-                            route[e * 128 + idx] = probs[world * 768 + pos]
+                            route[e * 128 + idx] = probs[tx // CAP * 1152 + 768 + tx % CAP * K + t]
         _fence("V_S")
         count = T.min(128, records[9216])
         for row in T.serial(count):
@@ -198,32 +201,38 @@ def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, 
 
 @T.macro
 def _weights_to_l1(bx, counts, c, epoch, k, tiles, w, arena, panel):
-    # Two UB slots, three L1 credits. Both shared and decoded panels are NZ.
+    # Three 32 KiB packed tiles and three 32 KiB expanded half-panels.
+    # Carry the stage across jobs so an uneven K loop does not reset it.
     packed = T.view(arena, (196608,), "int8")
-    nz = T.view(arena, (3, 65536), "uint8")
-    for job in T.serial(bx, 49 * tiles, 32):
+    nz = T.view(arena, (6, 32768), "uint8")
+    for job in T.serial(bx, LOCAL * tiles, 32):
         if k == H and job == bx + 32 * 18:
             T.wait_until(c[1696], epoch * 16)
         e = job // tiles
-        if e != LOCAL and T.atomic_load(counts[e], memory_order="relaxed") != 0:
+        if T.atomic_load(counts[e], memory_order="relaxed") != 0:
             for z in T.serial(k // 256):
-                stage = z % 3
-                slot = z % 2
-                base = 65536 + slot * 65536
+                stage = (job // 32 * (k // 256) + z) % 3
+                slot = stage
                 p = job * k * 128 + z * 32768
                 T.ascend_wait_flag("V_MTE2", slot)
                 T.copy(w[p : p + 32768], arena[slot * 32768 : slot * 32768 + 32768], l2_cache_ctrl="NOTALLOC_KEEP")
                 T.ascend_set_flag("MTE2_V", slot)
                 T.ascend_wait_flag("MTE2_V", slot)
-                T.ascend_wait_flag("MTE3_V", slot)
-                _unpack_fp4(packed, arena, slot * 32768, base)
-                T.ascend_set_flag("V_MTE2", slot)
-                T.ascend_set_flag("V_MTE3", slot)
-                T.ascend_wait_flag("V_MTE3", slot)
-                T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", stage)
-                T.ascend_nd2nz_post_copy(panel[stage, 0, 0], nz[1 + slot, 0], 256, 256, src_pitch=256, dst_pitch=256, dtype="float8_e4m3fn")
+                for half in T.unroll(2):
+                    part = (2 * stage + half) % 3
+                    T.ascend_wait_flag("MTE3_V", part)
+                    _unpack_fp4(packed, arena, slot * 32768 + half * 16384, 98304 + part * 32768)
+                    if half == 1:
+                        T.ascend_set_flag("V_MTE2", slot)
+                    T.ascend_set_flag("V_MTE3", half)
+                    T.ascend_wait_flag("V_MTE3", half)
+                    if half == 0:
+                        T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", stage)
+                    T.ascend_nd2nz_post_copy(
+                        panel[stage, 0, half * 128], nz[3 + part, 0], 256, 128, src_pitch=256, dst_pitch=256, dtype="float8_e4m3fn"
+                    )
+                    T.ascend_set_flag("MTE3_V", part)
                 T.ascend_cross_core_set_flag(4, "PIPE_MTE3", stage)
-                T.ascend_set_flag("MTE3_V", slot)
 
 
 @T.macro
@@ -232,7 +241,12 @@ def _linear(
 ):
     # Eight contiguous 32-byte-wide panels already have physical NZ order.
     shared_l1 = T.view(shared_panel, (2, 2048, 32), "uint8")
-    for job in T.serial(bx, 49 * tiles, 32):
+    # Start with a single grid round for the shared expert, then run the
+    # 48 routed experts. The unused columns of that first round stay idle.
+    for order in T.serial(bx, 32 + LOCAL * tiles, 32):
+        if first and order == bx + 32:
+            _join(c, 0, epoch)
+        job = (order + LOCAL * tiles) % (32 + LOCAL * tiles)
         if k == H and job == bx + 32 * 18:
             T.wait_until(c[1696], epoch * 16)
         e = job // tiles
@@ -242,12 +256,12 @@ def _linear(
             # experts have been quantized on every block.
             if job == bx + 24 * 20:
                 _join(c, 2, epoch)
-        valid = T.min(128, T.int32(T.atomic_load(counts[e], memory_order="relaxed")))
-        if valid > 0:
+        valid = T.min(128, T.int32(T.atomic_load(counts[T.min(LOCAL, e)], memory_order="relaxed")))
+        if valid > 0 and (order >= 32 or bx < tiles):
             start = e * 128
             m = T.min(8, T.max(1, T.ceildiv(valid, 16))) * 16
             for z in T.serial(k // 256):
-                st = z % 3
+                st = (job // 32 * (k // 256) + z) % 3
                 bank = z % 2
                 T.ascend_wait_flag("MTE1_MTE2", st)
                 if e == LOCAL:
@@ -332,7 +346,8 @@ def _activate(bx, counts, c, epoch, route, arena, act, scales, clamp):
     sf = T.view(arena, (98304,), "int16")
     values = T.view(arena, (98304,), "bfloat16")
     block_out = T.view(arena, (1536, 128), "uint8")
-    for job in T.serial(bx, 49 * 18, 32):
+    for order in T.serial(bx, 32 + LOCAL * 18, 32):
+        job = (order + LOCAL * 18) % (32 + LOCAL * 18)
         if job >= 24 * 18 and job < 24 * 18 + 32:
             _arrive(c, 1)
         if job == bx + 32 * 18:
@@ -340,8 +355,8 @@ def _activate(bx, counts, c, epoch, route, arena, act, scales, clamp):
         e = job // 18
         col = job % 18
         start = e * 128
-        valid = T.min(128, T.int32(T.atomic_load(counts[e], memory_order="relaxed")))
-        if valid > 0:
+        valid = T.min(128, T.int32(T.atomic_load(counts[T.min(LOCAL, e)], memory_order="relaxed")))
+        if valid > 0 and (order >= 32 or bx < 18):
             T.copy(route[start : start + valid], rt[32768 : 32768 + valid])
             _fence("MTE2_V")
             T.ascend_cross_core_wait_flag(4, "PIPE_V", 0)
@@ -356,14 +371,17 @@ def _activate(bx, counts, c, epoch, route, arena, act, scales, clamp):
 
 
 @T.macro
-def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank, output_base):
+def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, output_base):
     # Each completed FIX represents 1/20 of an expert. Retire a stripe two
     # rounds later, when every block has had a chance to issue all its parts.
-    T.ascend_cross_core_set_flag(4, "PIPE_S", 17)
+    # Retire the local shared output before processing the routed tiles.
+    if bx < 20:
+        T.ascend_cross_core_wait_flag(4, "PIPE_S", 1)
+        T.ascend_cross_core_set_flag(4, "PIPE_S", 17)
     for slot in T.unroll(4):
         T.ascend_set_flag("MTE3_MTE2", slot)
-    for job in T.serial(bx, 49 * 20 + 64, 32):
-        if job < 49 * 20:
+    for job in T.serial(bx, LOCAL * 20 + 64, 32):
+        if job < LOCAL * 20:
             issued = job // 20
             if T.atomic_load(counts[issued], memory_order="relaxed") != 0:
                 T.ascend_cross_core_wait_flag(4, "PIPE_S", 1)
@@ -378,7 +396,7 @@ def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank, output
                 T.wait_until(c[128 + e * 32], epoch * 20)
                 for row in T.serial(col, valid, 20):
                     r = e * 128 + row
-                    addr = T.if_then_else(e == LOCAL, (rank * 7 + 6) * 64 + row, dest[r])
+                    addr = dest[r]
                     peer = addr // 448
                     p = output_base + addr % 448 * 10240
                     slot = (job // 32 + row // 20) % 4
@@ -398,7 +416,7 @@ def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank, output
 
 
 @T.macro
-def _combine(tokens, bx, buf, arena, y, ids_base, output_base):
+def _combine(tokens, bx, buf, arena, result, y, ids_base, output_base):
     ids = T.Buffer((CAP, K), "int64", data=buf.data, elem_offset=ids_base // 8)
     src = T.Buffer(((K + 1) * CAP, H), "bfloat16", data=buf.data, elem_offset=output_base // 2)
     scratch = T.view(arena, (98304,), "bfloat16")
@@ -408,7 +426,8 @@ def _combine(tokens, bx, buf, arena, y, ids_base, output_base):
             if ids[token, slot] != -1:
                 T.copy(src[slot * CAP + token, :], scratch[count * H : count * H + H])
                 count += 1
-        T.copy(src[K * CAP + token, :], scratch[count * H : count * H + H])
+        # Shared rows never leave this rank. The final join covers their FIX writes.
+        T.copy(result[LOCAL * 128 + token, :], scratch[count * H : count * H + H])
         _fence("MTE2_V")
         _combine_sum(scratch, count + 1, H)
         _fence("V_MTE3")
@@ -419,6 +438,7 @@ def _combine(tokens, bx, buf, arena, y, ids_base, output_base):
 @tilelang.jit(**JIT)
 def fused(tokens: int, world: int = 2):
     size, x_base, sf_base, ids_base, wt_base, output_base = LAYOUT[world]
+    assert wt_base == ids_base + CAP * K * 8
     ready = size - world * 128
     done = ready + world * 64
 
@@ -474,7 +494,7 @@ def fused(tokens: int, world: int = 2):
                     T.ascend_set_flag("MTE1_MTE2", i)
                     T.ascend_set_flag("MTE1_MTE2", i + 3)
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE1", i)
-                _join(c, 0, epoch)
+                _join(c, SHARED_READY, epoch)
                 _linear(
                     True,
                     bx,
@@ -541,12 +561,12 @@ def fused(tokens: int, world: int = 2):
             with T.Vector():
                 if sid == 0:
                     _join(c, 0, epoch)
-                    for j in T.unroll(2):
+                    for j in T.unroll(3):
                         T.ascend_set_flag("V_MTE2", j)
                         T.ascend_set_flag("MTE3_V", j)
                     _weights_to_l1(bx, counts, c, epoch, H, 18, w1, arena, panel)
                     _weights_to_l1(bx, counts, c, epoch, I, 20, w2, arena, panel)
-                    for j in T.unroll(2):
+                    for j in T.unroll(3):
                         T.ascend_wait_flag("V_MTE2", j)
                         T.ascend_wait_flag("MTE3_V", j)
                     for j in T.unroll(3):
@@ -565,6 +585,7 @@ def fused(tokens: int, world: int = 2):
                             epoch,
                             memory_order="release",
                         )
+                    _stage_shared(tokens, bx, c, buf, arena, counts, route, x, sf, x_base, sf_base)
                     for p in T.serial(world):
                         if p != rank:
                             T.wait_until(flags[p * 8], epoch, cond="eq")
@@ -586,13 +607,13 @@ def fused(tokens: int, world: int = 2):
                         x_base,
                         sf_base,
                         ids_base,
-                        wt_base,
                     )
                     _join(c, 0, epoch)
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 16)
+                    T.ascend_cross_core_set_flag(4, "PIPE_S", 17)
                     _activate(bx, counts, c, epoch, route, arena, act, scales, clamp)
                     _arrive(c, 2)
-                    _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank, output_base)
+                    _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, output_base)
                     _arrive(c, 3)
                     _join(c, 3, epoch)
                     if bx < world and bx != rank:
@@ -605,7 +626,7 @@ def fused(tokens: int, world: int = 2):
                     for p in T.serial(world):
                         if p != rank:
                             T.wait_until(flags[(world + p) * 8], epoch, cond="eq")
-                    _combine(tokens, bx, buf, arena, y, ids_base, output_base)
+                    _combine(tokens, bx, buf, arena, result, y, ids_base, output_base)
 
     return main
 
@@ -674,7 +695,7 @@ def _weights(pair, width, k, routed, device):
     )
 
 
-def _decode(
+def _prepare_decode(
     world,
     y,
     l1_weights,
@@ -687,7 +708,9 @@ def _decode(
     *,
     low_latency=True,
 ):
-    """Use matching token counts and launch order. Reserve 128 bytes per rank
+    """Bind fixed storage for repeated calls on the current device and stream.
+
+    Use matching token counts and launch order. Reserve 128 bytes per rank
     at the end of each symmetric buffer and initialize them to zero. The EP8
     caller checks the routing histogram before reusing its fixed inputs.
     """
@@ -737,13 +760,20 @@ def _decode(
     sh1 = _weights(shared_l1_weights, 2 * I, H, False, dev)
     sh2 = _weights(shared_l2_weights, H, I, False, dev)
 
-    with torch.npu.device(dev):
-        buf, work = _workspace(b, dev)
+    buf, work = _workspace(b, dev)
+    kernel = _kernels(n, world)
+    args = (buf, *work, *w1, *sh1, *w2, *sh2, y, stats.view(-1), clamp, b.group.rank())
+
+    def launch():
+        # Only the storage and layout are fixed. Read fresh data and advance
+        # the cross-rank and local progress counters on every invocation.
         epoch = b._mixed_seq + 1
         if epoch >= 1 << 27:
             raise OverflowError("Recreate the symmetric workspace before progress counters wrap")
-        _kernels(n, world)(buf, *work, *w1, *sh1, *w2, *sh2, y, stats.view(-1), clamp, b.group.rank(), epoch)
+        kernel(*args, epoch)
         b._mixed_seq = epoch
+
+    return launch
 
 
 def fp8_fp4_mega_moe(
@@ -764,18 +794,21 @@ def fp8_fp4_mega_moe(
     and synchronize the ranks. Use one stream per rank. Each valid expert
     may occur at most once per token. See the example README for details.
     """
-    return _decode(
-        2,
-        y,
-        l1_weights,
-        l2_weights,
-        sym_buffer,
-        shared_l1_weights,
-        shared_l2_weights,
-        cumulative_local_expert_recv_stats,
-        activation_clamp,
-        low_latency=low_latency,
-    )
+    import torch
+
+    with torch.npu.device(y.device):
+        return _prepare_decode(
+            2,
+            y,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            shared_l1_weights,
+            shared_l2_weights,
+            cumulative_local_expert_recv_stats,
+            activation_clamp,
+            low_latency=low_latency,
+        )()
 
 
 if __name__ == "__main__":
