@@ -1,10 +1,102 @@
-# Ascend 950DT distributed V3 · MegaMoE EP2 decode
+# Ascend 950DT distributed V3 examples
 
-[ep2_decode.py](ep2_decode.py) implements the TileLang side of the [DeepInfer comparison](#compare-with-deepinfer). Run the file directly for an [offline compilation check](#compile-and-check-the-example). Running the comparison on two NPUs requires an external DeepInfer installation and its test harness.
+Start with the two-rank mesh kernels. Each script contains a device function and a NumPy check for both ranks. The MC2 examples use a framework communication group. The larger MegaMoE example uses DeepInfer's symmetric allocation.
 
-## JIT kernels with a borrowed UB_MEM mapping
+| Example | Communication | Computation |
+| --- | --- | --- |
+| [Peer add](ub_mem_add.py) | UB_MEM pull into UB | Four blocks each add a row of 64 FP32 values |
+| [ReduceScatter](ub_ctp_reduce_scatter.py) | UB_CTP reads with one commit | Each rank adds two nonadjacent rows to its local rows |
+| [Sharded linear layer](hybrid_gemm.py) | UB_MEM pull and UB_CTP write with notification | A vector core exchanges tiles while a cube core runs two GEMMs |
+| [MC2 collectives](mc2_collectives.py) | Six group operations | [Fixed and variable layouts](#mc2-collective-tasks), repeated work and completion |
+| [MegaMoE EP2 decode](ep2_decode.py) | Caller-owned UB_MEM mapping | [DeepInfer comparison](#compare-with-deepinfer) with routing, quantization, GEMMs and combine |
 
-The TileLang implementation schedules one mixed kernel with 32 blocks, one AIC and two AIVs per block. AIV0 supplies weights, AIC performs both MX GEMMs, and AIV1 dispatches, activates, quantizes, returns and combines rows. FC1 passes its accumulator to AIV1 through FIX. FC2 stores local GM tiles, then AIV1 returns completed experts while later experts are running. All device code is written in TileLang.
+## Run the mesh examples
+
+Use a dav-3510 TileLang build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`. Source the matching CANN 9.2.1 environment. Run from the repository root. Without device IDs, the scripts compile device binaries and print the communication plan without initializing a mesh.
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0 ASCEND_NPU_ARCH=dav-3510
+ex=examples/ascend/distributed_v3
+python "$ex/ub_mem_add.py"
+python "$ex/ub_ctp_reduce_scatter.py"
+python "$ex/hybrid_gemm.py"
+```
+
+For a hardware check, select two idle, mutually connected NPUs. This example assigns device 2 to rank 0 and device 3 to rank 1. A single Python process manages both ranks. The [shared driver](_mesh_example.py) enables the protocols requested by the compiled kernel and finalizes the mesh after each check.
+
+```bash
+export HCCL_NPU_SOCKET_PORT_RANGE=auto
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for case in ub_mem_add ub_ctp_reduce_scatter hybrid_gemm; do
+    python "$ex/$case.py" --devices 2 3
+done
+```
+
+### Follow one tile through the kernel
+
+1. **Peer add.** Both ranks start with a different `X[4, 64]`. Block `i` loads row `i` from each rank. Both loads use MTE2, the memory transfer engine that reads into the on-chip unified buffer (UB). The `MTE2_V` event lets the SIMD addition consume the rows. The `V_MTE3` event lets the writeback engine store the result. Both ranks finish with the same four sums.
+2. **ReduceScatter.** Each rank needs only half the sums. Rank 0 owns rows 0 and 2, rank 1 owns rows 1 and 3. A single block stages the two remote reads with `commit=False`, then issues them together with `T.commit(ch)`. The local destination `Inbox` is a registered window in global memory (GM). After `T.drain(ch)`, the block copies it into UB and adds its own rows. Each rank returns a `[2, 64]` tensor.
+3. **Sharded linear layer.** Rank `r` starts with `X_r[32, 64]` and one weight shard `W_r[64, 64]`. Its vector core (AIV) pulls the other input while its cube core (AIC) computes the local product. Cross-core flag 2 tells the AIC it can read `PeerX`. Flag 3 tells the AIV it can send the second GEMM result back. Each rank gets two vertically stacked tiles, `X_r @ W_0.T` followed by `X_r @ W_1.T`. Each writer owns a different 32-row slice.
+
+In the third example, `T.drain(ch)` completes the outgoing write. `T.wait_until(Ready[0], 1, cond="eq", scope="window")` waits for the incoming tile. The check uses a fresh zeroed signal for one launch. To reuse the buffers, agree on a new epoch and ensure all readers have finished with the old tile.
+
+## MC2 collective tasks
+
+[mc2_collectives.py](mc2_collectives.py) defines six independent kernels for two ranks. Each uses one AIV. Run the following commands in the same offline environment as the mesh examples. The default selection compiles all supported cases for the specified engine. A positional case name selects one kernel.
+
+```bash
+python "$ex/mc2_collectives.py" --engine ccu
+python "$ex/mc2_collectives.py" --engine aicpu_ts
+python "$ex/mc2_collectives.py" all_gather --engine ccu
+```
+
+Every task has three steps. Prepare a work handle, call `T.mc2_commit(work)` to submit a round, then call `T.mc2_wait(work)` before consuming that round's result. With `repeat=2`, the same handle needs two commits and two waits. Keep the calls in a straight-line schedule and use the same collective order on both ranks.
+
+| Case | FP32 input per rank | Result per rank |
+| --- | --- | --- |
+| `all_gather` | Two rounds of 64 elements | `[2, 2, 64]` ordered by source rank, round, element |
+| `all_reduce` | `[64]` | Each rank gets the same elementwise sum |
+| `reduce_scatter` | `[2, 64]` | Rank `r` gets row `r` of the sum |
+| `all_to_all` | `[2, 64]` indexed by destination | `[2, 64]` indexed by source |
+| `all_to_all_varlen` | `[128]` and four tables | `[128]` with segment locations specified by the receive tables |
+| `all_to_all_v_write` | `[2, 64]` and two tables | Two 256-byte slots in the group's receive window, CCU only |
+
+**Variable exchange.** Each table has two contiguous `uint64` entries, indexed by peer. Counts and displacements are in elements. This example exchanges 96 elements with the peer and keeps 32 locally. Each send count must match the corresponding receive count.
+
+| Rank | Send counts | Send displacements | Receive counts | Receive displacements |
+| --- | --- | --- | --- | --- |
+| 0 | `[32, 96]` | `[0, 32]` | `[32, 96]` | `[0, 32]` |
+| 1 | `[96, 32]` | `[0, 96]` | `[96, 32]` | `[0, 96]` |
+
+**Window write.** All sizes and offsets are in bytes. Set `send_offsets=[0, 256]` and `send_sizes=[256, 256]` on both ranks. The self transfer uses `local_data_size=256`. The framework must reserve at least 512 writable bytes per rank. Sender 0 writes at offset 0 and sender 1 at 256. The AI CPU engine in CANN 9.2.1 cannot run this case.
+
+### Launch from a framework
+
+Call `run` once on each rank with a bound group and local contiguous NPU tensors in the kernel's argument order. The helper initializes a context, compiles the chosen kernel, waits for the host launch and finalizes the context. The following check assumes the framework has selected the local NPU and supplied `group` with the [binding below](#framework-binding).
+
+```python
+import torch
+from examples.ascend.distributed_v3 import mc2_collectives as mc2
+
+x = torch.full((64,), group.rank() + 1, device="npu", dtype=torch.float32)
+y = torch.empty_like(x)
+mc2.run(group, "all_reduce", x, y, engine="ccu")
+torch.testing.assert_close(y, torch.full_like(y, 3.0))
+```
+
+### Framework binding
+
+Offline export and device compilation require only the matching SDK. Launch requires a framework adapter. A bare HCCL handle or unmodified process group does not provide the context, tiling and engine service. The [host test](../../../testing/python/runtime/test_ascend_distributed_mc2.py) illustrates this boundary with a mock.
+
+* The group supplies `rank()`, `size()` and `bind_tilelang_mc2(engine=...)`. The latter returns a session with a local NPU `device` index. The engine is `ccu` or `aicpu_ts`.
+* `session.validate(artifact)` checks collective, engine and layout support. `artifact.plan` lists preparations in order. The device source is in `artifact.source`.
+* `session.launch(artifact, binary, ordered_tensors, sequence=...)` verifies agreement across ranks including dynamic counts, binds any receive window, prepares tiling and workspace, and enqueues the AIBIN on the framework stream. Append a GM pointer to the [launch record](../../../src/tl_templates/ascend/distributed_mc2.h) after the device-ordered tensor pointers. The record contains the context, a pointer to one `Mc2InitTiling` followed by one `Mc2CcTiling` per preparation, and up to 16 GM addresses in device order.
+* Retain all adapter-owned resources through the returned request's `wait()`. `dist.finalize` waits for outstanding launches and calls `session.close()`. The framework retains ownership of the group and tensors.
+
+## MegaMoE EP2 with a borrowed UB_MEM mapping
+
+[ep2_decode.py](ep2_decode.py) schedules one mixed kernel with 32 blocks, one AIC and two AIVs per block. AIV0 supplies weights, AIC performs both MX GEMMs, and AIV1 dispatches, activates, quantizes, returns and combines rows. FC1 passes its accumulator to AIV1 through FIX. FC2 stores local GM tiles, then AIV1 returns completed experts while later experts are running. All device code is written in TileLang.
 
 DeepInfer owns the symmetric mapping for this example. The [standalone mesh tests](#run-the-mesh-tests) use a separate allocation model.
 
@@ -44,14 +136,14 @@ In the DeepInfer harness, use `MegaMoECase.run_fused(..., low_latency=True)` as 
 
 ## Run the mesh tests
 
-The separate standalone mesh tests use CANN 9.2.1 on dav-3510. Each rank runs in the same process with its own ACL stream. A kernel can use HCCL UB_MEM peer mappings and UB_CTP CommRW channels on a single registered HCCL arena.
-
-Source the CANN environment, use a TileLang build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`, and put the source root on `PYTHONPATH`. The four-rank case also needs `ml_dtypes`. Select idle, mutually connected devices and launch one Python process from the repository root.
+Use the environment above for the offline tests. The four-rank device case also needs `ml_dtypes`. Select idle, mutually connected devices before running the hardware commands.
 
 ```bash
 export HCCL_NPU_SOCKET_PORT_RANGE=auto
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-python -m pytest -q testing/ascend/target/test_distributed_v3.py
+python -m pytest -q testing/ascend/target/test_distributed_{v3,v3_examples,mc2}.py
+
+# Optional hardware checks
 for case in pull exchange batch hybrid; do
     python testing/ascend/target/test_distributed_v3.py "$case" 2 3
 done
@@ -72,35 +164,6 @@ HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5
 * Select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp")))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
 * Unsupported standalone mesh configurations include multiple CTP submitter blocks, SIMT communication, remote MTE3 stores, direct remote L1 reads, and cross-process V3 launches. The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
 
-## MC2 collective tasks
-
-Use a separate kernel with an explicit mesh and one AIV per rank. The [compiler examples](../../../testing/ascend/target/test_distributed_mc2.py) show all six operations. A single preparation with `repeat=K` needs K commits and K waits on that handle. Use a straight-line schedule, with each wait following a matching commit. Fixed-size buffers use rank-major, then repeat-major order. The variable exchange uses uint64 counts and displacements in elements. Only the CCU window write takes byte offsets and sizes and runs once.
-
-```python
-@T.prim_func
-def gather(x: T.Tensor((64,), "float32"), y: T.Tensor((128,), "float32")):
-    with T.Kernel(1, mesh=(2,)) as (rank, bx):
-        work = T.mc2_all_gather(x, y)
-        T.mc2_commit(work)
-        T.mc2_wait(work)
-
-ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
-try:
-    kernel = dist.compile_kernel(gather, ctx=ctx)
-    dist.wait(dist.launch(kernel, x, y, ctx=ctx))
-finally:
-    dist.finalize(ctx=ctx)
-```
-
-### Framework binding
-
-Offline export and device compilation require only the matching SDK. Launch requires a framework adapter. A bare HCCL handle or unmodified process group does not provide the context, tiling and engine service. The [host test](../../../testing/python/runtime/test_ascend_distributed_mc2.py) illustrates this boundary with a mock.
-
-* The group supplies `rank()`, `size()` and `bind_tilelang_mc2(engine=...)`. The latter returns a session with a local NPU `device` index. The engine is `ccu` or `aicpu_ts`.
-* `session.validate(artifact)` checks collective, engine and layout support. `artifact.plan` lists preparations in order. The device source is in `artifact.source`.
-* `session.launch(artifact, binary, ordered_tensors, sequence=...)` verifies agreement across ranks including dynamic counts, binds any receive window, prepares tiling and workspace, and enqueues the AIBIN on the framework stream. Append a GM pointer to the [launch record](../../../src/tl_templates/ascend/distributed_mc2.h) after the device-ordered tensor pointers. The record contains the context, a pointer to one `Mc2InitTiling` followed by one `Mc2CcTiling` per preparation, and up to 16 GM addresses in device order.
-* Retain all adapter-owned resources through the returned request's `wait()`. `dist.finalize` waits for outstanding launches and calls `session.close()`. The framework retains ownership of the group and tensors.
-
-### Migration from V2
+## Migration from V2
 
 Legacy Jetty programs can import `from tilelang.ascend.language import legacy as T`. V3 uses `from tilelang.ascend import language as T` and requires an explicit `protocol="ub_ctp"` on each channel. Recompile previous CommRW images to generate the updated signal metadata.
