@@ -459,6 +459,8 @@ TVM_DLL const Op &ascend_read_gm_bypass_dcache();
 
 // Mutable control words must never be hoisted or commoned.
 TVM_DLL const Op &ascend_control_load();
+TVM_DLL const Op &ascend_control_store();
+TVM_DLL const Op &ascend_checked_uint64();
 TVM_DLL const Op &ascend_wait_control();
 TVM_DLL const Op &ascend_data_barrier();
 

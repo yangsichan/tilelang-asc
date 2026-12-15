@@ -2,7 +2,7 @@ import pytest
 
 from examples.ascend.p0_communication.jetty_explicit_protocol import jetty_protocol
 from testing.ascend.fixtures.distributed.jetty_protocol import make_jetty_protocol
-from tilelang.ascend import language as T
+from tilelang.ascend.language import legacy as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
 
 

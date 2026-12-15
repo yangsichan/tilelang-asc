@@ -14,11 +14,13 @@ from collections.abc import Callable
 
 from ._hccl import ROOT_INFO_BYTES, Hccl
 from ._jetty import InitConfig, JettyKernel, JettyWindow, JettyWork, _JettyWorld, compile_jetty, jetty_root_info
+from ._mc2 import Mc2Config, Mc2Context, Mc2Run
 from ._mesh import Mesh as MeshContext
 from ._mesh import MeshBuffer, MeshWork, compile_mesh, finalize_mesh, init_mesh as _init_mesh, load_mesh, require_no_standalone_mesh
 
 __all__ = [
     "InitConfig",
+    "Mc2Config",
     "JettyKernel",
     "configure_hccl",
     "init",
@@ -144,6 +146,11 @@ def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False
 
     if strict is not True:
         raise NotImplementedError("Distributed compilation has no implicit protocol fallback")
+    if isinstance(ctx, Mc2Context):
+        if specialize_world_size or experimental:
+            raise ValueError("MC2 takes the rank count and engine from its context")
+        with _lock:
+            return ctx.compile(func)
     if isinstance(ctx, MeshContext):
         if specialize_world_size:
             raise ValueError("Mesh geometry is already static in the PrimFunc")
@@ -159,13 +166,18 @@ def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False
     return _compile_jetty(func, experimental=experimental, world_size=world_size)
 
 
-def init(*, stream=None, config=None):
+def init(*, stream=None, config=None, mc2=None):
     """Bind a single logical world and an actual current-device stream."""
     global _world, _generation
     with _lock:
         require_no_standalone_mesh()
         if _world is not None:
             raise RuntimeError("A distributed world is already active")
+        if mc2 is not None:
+            if not isinstance(mc2, Mc2Config) or stream is not None or config is not None:
+                raise TypeError("Pass mc2=dist.Mc2Config(...) alone")
+            _world = Mc2Context(mc2)
+            return _world
         if _launch is None:
             raise RuntimeError("The launcher must call dist.configure_hccl before dist.init")
         if config is not None:
@@ -201,6 +213,8 @@ def init(*, stream=None, config=None):
 def _active():
     if _world is None:
         raise RuntimeError("No active distributed world")
+    if isinstance(_world, Mc2Context):
+        raise TypeError("MC2 uses framework-owned tensors and communication resources")
     if _world.native.device() != _world.device:
         raise RuntimeError("The current ACL device does not match the active world")
     return _world
@@ -263,6 +277,11 @@ def launch(kernel, *args, ctx=None, stream=None, mesh=None):
     """Enqueue an AOT kernel on the selected Host backend."""
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
+    if isinstance(ctx, Mc2Context):
+        if stream is not None:
+            raise ValueError("The framework MC2 session owns the stream")
+        with _lock:
+            return ctx.launch(kernel, args)
     if isinstance(ctx, MeshContext):
         mesh, ctx = ctx, None
     if mesh is not None:
@@ -287,7 +306,7 @@ def alloc_signal(shape, *, ctx=None):
             raise NotImplementedError("signal is not supported by the UB_MEM Pull-only mesh backend")
         import numpy as np
 
-        buf = ctx._buffer(shape, "uint64", shared=True)
+        buf = ctx._buffer(shape, "uint64", shared=True, signal=True)
         try:
             zeros = np.zeros(buf.shape, dtype=np.uint64)
             for rank in range(len(ctx.devices)):
@@ -345,6 +364,9 @@ def _complete(world, work):
 
 def wait(work):
     """Observe this generation's exact saved completion (or failure)."""
+    if isinstance(work, Mc2Run):
+        with _lock:
+            return work.wait()
     if isinstance(work, JettyWork):
         with _lock:
             if _world is not work._world:
@@ -400,6 +422,12 @@ def finalize(*, ctx=None, mesh=None):
     with _lock:
         if ctx is not None and ctx is not _world:
             raise ValueError("Expected the active dist.init context")
+        if isinstance(_world, Mc2Context):
+            try:
+                _world.close()
+            finally:
+                _world = None
+            return
         if isinstance(_world, _JettyWorld):
             _world.close()
             _world = None

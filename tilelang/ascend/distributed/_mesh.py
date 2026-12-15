@@ -103,6 +103,7 @@ class MeshBuffer:
     dtype: str
     _pointers: tuple[int, ...]
     _offset: int | None
+    _signal: bool = False
 
     @property
     def nbytes(self):
@@ -133,6 +134,8 @@ class MeshKernel:
     _mixed: bool
     protocols: tuple[str, ...] = ("ub_mem",)
     _plan: tuple = ()
+    _signals: tuple = ()
+    _zeros: tuple = ()
 
     def dump_plan(self):
         """Static sites before control flow expansion, not dynamic invocation counts."""
@@ -142,8 +145,8 @@ class MeshKernel:
             mixed=self._mixed,
             operations=self._plan,
             comm_workspace_bytes=512 if "ub_ctp" in self.protocols else 0,
-            waits=tuple(op for op in self._plan if op in {"drain", "batch_drain", "poll"}),
-            explicit_commits=sum(op in {"commit", "batch_commit"} for op in self._plan),
+            waits=tuple(op for op in self._plan if op in {"drain", "wait_until"}),
+            explicit_commits=sum(op == "commit" for op in self._plan),
         )
 
 
@@ -270,7 +273,7 @@ class Mesh:
         self._allocations.append((dev, out.value))
         return out.value
 
-    def _buffer(self, shape, dtype, *, shared):
+    def _buffer(self, shape, dtype, *, shared, signal=False):
         with self._lock:
             self._require(idle=True)
             shape = tuple(shape)
@@ -301,7 +304,7 @@ class Mesh:
                 if cursor + aligned > self._arena_bytes:
                     raise MemoryError("Insufficient HCCL buffer capacity for this mesh window")
                 pointers = tuple(w[0] + cursor for w in self._windows)
-                buf = MeshBuffer(self, shape, dtype, pointers, cursor)
+                buf = MeshBuffer(self, shape, dtype, pointers, cursor, signal)
                 self._arena[buf] = (cursor, aligned)
             else:
                 start = len(self._allocations)
@@ -381,6 +384,10 @@ class Mesh:
             order = tuple(bindings[name] for name in spec.device_params)
             if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in spec.region_params):
                 raise ValueError("CTP communication regions require registered windows")
+            if any(not order[i]._signal for i in spec._signals):
+                raise ValueError("Window waits, samples and notifications require dist.alloc_signal")
+            if any(order[i]._signal for i in spec._zeros):
+                raise ValueError("Zero is reserved for signal initialization. Use dist.alloc_window for control values")
             count = len(order)
             work = MeshWork(self)
             try:
@@ -391,6 +398,10 @@ class Mesh:
                     for i in spec.region_params:
                         buf = order[i]
                         locals_[i], bytes_[i] = buf._pointers[rank], buf.nbytes
+                        # Self is never a remote peer. In the V3 ABI only, use
+                        # the otherwise empty self entry as the signal tag.
+                        if spec._plan and buf._signal:
+                            peers[i * size + rank] = 1
                         if spec.device_params[i] in kernel._remote:
                             for peer, base in enumerate(self._windows[rank][2]):
                                 if peer != rank:
@@ -601,15 +612,21 @@ def _compile_mesh(func, *, output=None, mesh=None):
         artifact.mixed,
     )
     if artifact.plan:
-        kernel = replace(kernel, protocols=artifact.protocols, _plan=artifact.plan)
+        kernel = replace(
+            kernel, protocols=artifact.protocols, _plan=artifact.plan, _signals=artifact.signal_params, _zeros=artifact.zero_params
+        )
     if output is not None:
         path = Path(output)
         path.write_bytes(binary)
         path.with_suffix(path.suffix + ".json").write_text(
             json.dumps(
                 {
-                    "version": 2 if kernel._plan else 1,
-                    **({"protocols": kernel.protocols, "plan": kernel._plan} if kernel._plan else {}),
+                    "version": 3 if kernel._plan else 1,
+                    **(
+                        {"protocols": kernel.protocols, "plan": kernel._plan, "signals": kernel._signals, "zeros": kernel._zeros}
+                        if kernel._plan
+                        else {}
+                    ),
                     "backend": "aiv_ub_mem_mesh",
                     "binary_sha256": hashlib.sha256(binary).hexdigest(),
                     "symbol": kernel.symbol,
@@ -660,7 +677,7 @@ def load_mesh(path):
     path = Path(path)
     binary = path.read_bytes()
     manifest = json.loads(path.with_suffix(path.suffix + ".json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("version") not in (1, 2) or manifest.get("backend") != "aiv_ub_mem_mesh":
+    if not isinstance(manifest, dict) or manifest.get("version") not in (1, 2, 3) or manifest.get("backend") != "aiv_ub_mem_mesh":
         raise ValueError("Unsupported mesh artifact version or backend")
     if hashlib.sha256(binary).hexdigest() != manifest.get("binary_sha256"):
         raise ValueError("AIBIN and mesh manifest digest mismatch")
@@ -676,16 +693,31 @@ def load_mesh(path):
             frozenset(manifest["remote"]),
             manifest["mixed"],
         )
-        if manifest["version"] == 2:
+        if manifest["version"] in (2, 3):
             paths, plan = tuple(manifest["protocols"]), tuple(manifest["plan"])
             required = set()
             if "pull" in plan:
                 required.add("ub_mem")
-            if set(plan) - {"pull", "acquire", "poll", "read_signal"}:
+            if manifest["version"] == 2:
+                # The previous binary ABI did not tag the self peer entry.
+                if set(plan) - {"pull"}:
+                    raise ValueError("Recompile this pre-V3 CommRW artifact before loading")
+                signals, zeros = (), ()
+            else:
+                signals, zeros = tuple(manifest["signals"]), tuple(manifest["zeros"])
+                types = {name: dtype for name, _, dtype in kernel._parameters}
+                if set(signals) & set(zeros) or any(
+                    type(i) is not int or i not in kernel.region_params or types[kernel.device_params[i]] != "uint64"
+                    for i in signals + zeros
+                ):
+                    raise ValueError("Invalid signal window metadata")
+            if set(plan) - {"pull", "write", "read", "commit", "drain", "wait_until", "atomic_load"}:
+                raise ValueError("Unknown V3 operation in mesh plan")
+            if set(plan) - {"pull"}:
                 required.add("ub_ctp")
             if not paths or set(paths) != required or "ub_ctp" in paths and kernel.blocks != 1:
                 raise ValueError("Invalid mesh protocol metadata")
-            kernel = replace(kernel, protocols=paths, _plan=plan)
+            kernel = replace(kernel, protocols=paths, _plan=plan, _signals=signals, _zeros=zeros)
         return kernel
     except (KeyError, TypeError, OverflowError) as exc:
         raise ValueError("Malformed mesh manifest") from exc

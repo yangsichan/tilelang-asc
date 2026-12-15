@@ -59,7 +59,10 @@ def run(args):
     print(args.path, kernel.dump_plan(), flush=True)
     ctx = dist.init_mesh(args.devices, (2,), config=dist.InitConfig(protocols=kernel.protocols, arena_bytes=1 << 20))
     try:
-        buffers = {name: dist.alloc_window(shape, dtype, ctx=ctx) for name, shape, dtype in kernel._parameters}
+        buffers = {
+            name: (dist.alloc_signal(shape, ctx=ctx) if dtype == "uint64" else dist.alloc_window(shape, dtype, ctx=ctx))
+            for name, shape, dtype in kernel._parameters
+        }
         zero = np.zeros(buffers["Flag"].shape, dtype=buffers["Flag"].dtype)
 
         def launch(key):

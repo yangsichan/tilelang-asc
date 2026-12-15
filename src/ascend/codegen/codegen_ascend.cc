@@ -692,7 +692,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       if (call->op.same_as(tl::ascend_nd2nz_post_copy())) {
         has_nd2nz_post_copy = true;
       }
-      if (call->op.same_as(tl::ascend_control_load()) ||
+      if (call->op.same_as(tl::ascend_checked_uint64()) ||
+          call->op.same_as(tl::ascend_control_load()) ||
           call->op.same_as(tl::ascend_wait_control()) ||
           call->op.same_as(tl::ascend_read_gm_bypass_dcache()) ||
           call->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
@@ -1999,8 +2000,14 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
     os << ")";
     return true;
   }
-  if (name == "mc2_all_gather") {
-    ICHECK_EQ(op->args.size(), 2U);
+  const char *collective =
+      name == "mc2_all_gather"          ? "AllGather"
+      : name == "mc2_all_reduce"        ? "AllReduce"
+      : name == "mc2_reduce_scatter"    ? "ReduceScatter"
+      : name == "mc2_all_to_all"        ? "AllToAll"
+      : name == "mc2_all_to_all_varlen" ? "AllToAllV"
+                                        : nullptr;
+  if (collective) {
     const auto *region = op->args[0].as<CallNode>();
     ICHECK(region && DistributedP0Op(region) == "region");
     const auto *base = region->args[0].as<VarNode>();
@@ -2008,11 +2015,29 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
     const auto *ptr = base->type_annotation.as<PointerTypeNode>();
     ICHECK(ptr);
     const auto *element = ptr->element_type.as<PrimTypeNode>();
-    ICHECK(element && (element->dtype == DataType::Int(32) ||
-                       element->dtype == DataType::Float(32)));
-    os << "tl_p0_context.AllGather(" << PrintExpr(op->args[0]) << ", "
-       << PrintExpr(op->args[1]) << ", AscendC::HCCL_DATA_TYPE_"
-       << (element->dtype.is_float() ? "FP32" : "INT32") << ")";
+    ICHECK(element);
+    auto dtype = element->dtype;
+    const char *suffix = dtype == DataType::Float(32)    ? "FP32"
+                         : dtype == DataType::Int(32)    ? "INT32"
+                         : dtype == DataType::Float(16)  ? "FP16"
+                         : dtype == DataType::BFloat(16) ? "BFP16"
+                                                         : nullptr;
+    ICHECK(suffix) << "Unsupported MC2 element type";
+    os << "tl_p0_context." << collective << "(" << PrintExpr(op->args[0])
+       << ", " << PrintExpr(op->args[1]) << ", AscendC::HCCL_DATA_TYPE_"
+       << suffix;
+    for (size_t i = 2; i < op->args.size(); ++i) {
+      os << ", ";
+      if (i == 2 && (name == "mc2_all_reduce" || name == "mc2_reduce_scatter")) {
+        const auto *reduction = op->args[i].as<IntImmNode>();
+        ICHECK(reduction && reduction->value >= 0 && reduction->value < 4);
+        static const char *const ops[] = {"SUM", "PROD", "MAX", "MIN"};
+        os << "AscendC::HCCL_REDUCE_" << ops[reduction->value];
+      } else {
+        os << PrintExpr(op->args[i]);
+      }
+    }
+    os << ")";
     return true;
   }
   const char *method = name == "v3_pull" ? "Pull"
@@ -2020,16 +2045,11 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
                        : name == "v3_write" ? "Write"
                        : name == "v3_commit" ? "Commit"
                        : name == "v3_drain" ? "Drain"
-                       : name == "v3_notify" ? "Notify"
                        : name == "v3_write_notify" ? "WriteNotify"
-                       : name == "v3_acquire" ? "Acquire"
                        : name == "v3_write_value" ? "WriteValue"
                        : name == "v3_read_signal" ? "ReadSignal"
-                       : name == "v3_batch_read" ? "BatchRead"
-                       : name == "v3_batch_write" ? "BatchWrite"
-                       : name == "v3_batch_commit" ? "BatchCommit"
-                       : name == "v3_batch_drain" ? "BatchDrain"
                        : name == "v3_poll" ? "Poll"
+                       : name == "mc2_all_to_all_v_write" ? "AllToAllVWrite"
                        : name == "mc2_commit" ? "Commit"
                        : name == "mc2_wait" ? "Wait"
                        : name == "jetty_read"     ? "EnqueueRead"
@@ -2345,31 +2365,27 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     this->PrintIndent();
     this->stream << "asc_sync_data_barrier("
                  << (kind->value ? "DSB_UB" : "DSB_DDR") << ");\n";
+  } else if (op->op.same_as(tl::ascend_checked_uint64())) {
+    os << "tl::checked_control_value(" << PrintExpr(op->args[0]) << ")";
   } else if (op->op.same_as(tl::ascend_wait_control())) {
-    // Exact uint64 epoch, or a non-wrapping sum of uint32 progress shards.
-    ICHECK_GE(op->args.size(), 3U);
+    // One exact uint64 epoch or a monotonic uint32 counter.
+    ICHECK_EQ(op->args.size(), 3U);
     const auto *kind = op->args[0].as<IntImmNode>();
     ICHECK(kind && (kind->value == 0 || kind->value == 1));
     bool exact = kind->value == 0;
-    ICHECK(!exact || op->args.size() == 3);
     auto target = PrintExpr(op->args[1]);
-    std::ostringstream sum;
-    for (size_t i = 2; i < op->args.size(); ++i) {
-      const auto *addr = op->args[i].as<CallNode>();
-      ICHECK(addr && addr->op.same_as(tirx::builtin::address_of()));
-      const auto *load = addr->args[0].as<BufferLoadNode>();
-      ICHECK(load && load->indices.size() == 1);
-      ICHECK(load->dtype == DataType::UInt(exact ? 64 : 32));
-      if (i > 2)
-        sum << " + ";
-      sum << "(uint64_t)tl::read_gm_bypass_dcache("
-          << GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0])
-          << ")";
-    }
+    const auto *addr = op->args[2].as<CallNode>();
+    ICHECK(addr && addr->op.same_as(tirx::builtin::address_of()));
+    const auto *load = addr->args[0].as<BufferLoadNode>();
+    ICHECK(load && load->indices.size() == 1);
+    ICHECK(load->dtype == DataType::UInt(exact ? 64 : 32));
+    auto ptr = GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0]);
     this->PrintIndent();
-    this->stream << "{ const uint64_t tl_wait_start = asc_get_system_cycle(); "
-                 << "while ((" << sum.str() << ")" << (exact ? " != " : " < ")
-                 << "(uint64_t)(" << target << ")) { "
+    this->stream << "{ const uint64_t tl_target = " << target << "; "
+                 << (exact ? "if (!tl_target) trap(); " : "if (tl_target > UINT32_MAX) trap(); ")
+                 << "const uint64_t tl_wait_start = asc_get_system_cycle(); "
+                 << "while (tl::read_gm_bypass_dcache(" << ptr << ")"
+                 << (exact ? " != " : " < ") << "tl_target) { "
                  << "if ((uint64_t)asc_get_system_cycle() - tl_wait_start "
                     ">= 60000000000ULL) trap(); } }\n";
   } else if (op->op.same_as(tl::ascend_control_load()) ||
@@ -2383,7 +2399,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << "tl::read_gm_bypass_dcache("
        << GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0])
        << ")";
-  } else if (op->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
+  } else if (op->op.same_as(tl::ascend_control_store()) ||
+             op->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
     // ascend_write_gm_bypass_dcache(address_of(BufferLoad), value)
     ICHECK_EQ(op->args.size(), 2);
     const auto *addr = op->args[0].as<CallNode>();
@@ -2398,6 +2415,13 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
         GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0]);
     std::string value = this->PrintExpr(op->args[1]);
     this->PrintIndent();
+    if (op->op.same_as(tl::ascend_control_store())) {
+      this->stream << "{ auto* tl_epoch_ptr = (__gm__ uint64_t*)(" << ptr
+                   << "); const uint64_t tl_epoch = " << value
+                   << "; if (((uint64_t)tl_epoch_ptr & 7) || !tl_epoch) trap(); "
+                      "(void)asc_atomic_exch(tl_epoch_ptr, tl_epoch); }\n";
+      return;
+    }
     this->stream << "tl::write_gm_bypass_dcache(" << ptr << ", " << value
                  << ");\n";
   }
@@ -2879,7 +2903,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
         const auto *order = op->args[2].as<IntImmNode>();
         TVM_FFI_CHECK(order && order->value == 0, ValueError)
             << "Ascend scalar atomics support relaxed order only. Use "
-               "T.progress_add to order a progress update after DMA.";
+               "T.atomic_add with release ordering to order a progress update after DMA.";
       }
       out << ")";
     };

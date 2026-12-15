@@ -15,7 +15,8 @@ import time
 import numpy as np
 
 import tilelang
-from tilelang.ascend import distributed as dist, language as T
+from tilelang.ascend import distributed as dist
+from tilelang.ascend.language import legacy as T
 from tilelang.contrib.bisheng import compile_ascend
 from tilelang.env import TILELANG_TEMPLATE_PATH
 

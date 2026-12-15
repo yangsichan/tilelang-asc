@@ -80,6 +80,8 @@ See [HCCL NPU socket port settings](https://www.hiascend.com/document/detail/en/
 
 ## Two-card Jetty and MoE
 
+V2 Jetty examples use `from tilelang.ascend.language import legacy as T`. The [V3 API](../distributed_v3/README.md) uses explicit CommRW channels.
+
 Use a CANN SDK with matching Jetty device headers (for example, the
 Jetty-capable 9.3 builds). The TileLang build provides the reusable Jetty
 Host library. These programs require two healthy logical devices with a
@@ -126,9 +128,7 @@ commands above are unchanged.
 ## Compiler regression tests
 
 Earlier AOT/legacy control kernels used by compiler regressions live under
-`testing/ascend/fixtures/distributed/`; they are not example launchers. MC2
-currently has [compiler tests](../../../testing/ascend/target/test_distributed_mc2.py),
-not a runnable collective Host example.
+`testing/ascend/fixtures/distributed/`; they are not example launchers. See the [MC2 framework binding](../distributed_v3/README.md#framework-binding) and [collective compiler tests](../../../testing/ascend/target/test_distributed_mc2.py).
 
 ### DeepEP-style fixed-route BF16 Combine (EP2, EP4 and EP8)
 

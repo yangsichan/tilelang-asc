@@ -33,6 +33,8 @@ class P0Source:
     jetty_requires_validation: bool = False
     protocols: tuple[str, ...] = ("ub_mem",)
     plan: tuple[str, ...] = ()
+    signal_params: tuple[int, ...] = ()
+    zero_params: tuple[int, ...] = ()
 
 
 def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, backend: str = "ain") -> P0Source:
@@ -57,6 +59,9 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
     if mesh:
         if not shape or len(shape) > 2 or any(v < 1 for v in shape) or not 2 <= prod(shape) <= 16:
             raise ValueError("Mesh export requires T.Kernel or T.MixedKernel with explicit mesh= and 2 to 16 ranks")
+    elif mc2:
+        if shape and not 2 <= prod(shape) <= 2**31 - 1:
+            raise ValueError("MC2 requires at least two ranks")
     elif shape:
         raise ValueError("A launch with mesh= requires backend='aiv_ub_mem_mesh'")
     if not has_distributed_calls(func):
@@ -70,6 +75,7 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         (kernel,) = device.functions.values()
         window_params = set()
         remote_params = set()
+        signals, zeros = set(), set()
         unsupported = set()
         jetty_requires_validation = False
 
@@ -84,7 +90,10 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             if (
                 mc2
                 and name.startswith("tl.distributed.")
-                and not (name.startswith("tl.distributed.mc2_") or name == "tl.distributed.region")
+                and not (
+                    name.startswith("tl.distributed.mc2_")
+                    or name in {"tl.distributed.region", "tl.distributed.rank", "tl.distributed.world_size"}
+                )
             ):
                 raise ValueError("MC2 pilot cannot mix AIV communication and MC2 tasks")
             if not jetty and name.startswith("tl.distributed.jetty_"):
@@ -99,6 +108,12 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                         break
                 else:
                     raise ValueError("Mesh remote regions must use a kernel parameter")
+            if name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}:
+                signals.add(node.args[0].args[0])
+            elif name == "tl.distributed.v3_write_notify":
+                signals.add(node.args[3].args[0].args[0])
+            elif name == "tl.distributed.v3_write_value" and isinstance(node.args[2], tirx.IntImm) and int(node.args[2]) == 0:
+                zeros.add(node.args[1].args[0].args[0])
             if name == "tl.distributed.region":
                 for i, param in enumerate(kernel.params):
                     if node.args[0].same_as(param):
@@ -106,6 +121,8 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                         break
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
+        if signals & zeros:
+            raise ValueError("Signal epochs must be nonzero")
         plan, protocols = (), ("ub_mem",)
         if any(n.startswith("tl.distributed.v3_") for n in unsupported):
             if not mesh:
@@ -119,20 +136,21 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
             def forbid_legacy(node):
                 if isinstance(node, tirx.Call) and isinstance(node.op, tvm.ir.Op):
                     n = node.op.name
-                    if n in {"tl.distributed.get", "tl.distributed.wait"}:
-                        raise ValueError("V3 cannot use legacy Mesh scratch UB")
+                    if n.startswith("tl.distributed.hcomm_") or n in {"tl.distributed.get", "tl.distributed.wait"}:
+                        raise ValueError("V3 cannot use legacy Mesh scratch UB or Jetty operations")
 
             tirx.stmt_functor.post_order_visit(kernel.body, forbid_legacy)
-            unsupported = {
-                n
-                for n in unsupported
-                if not n.startswith("tl.distributed.v3_")
-                and n not in {"tl.distributed.hcomm_acquire", "tl.distributed.hcomm_poll", "tl.distributed.hcomm_read_signal"}
-            }
+            unsupported = {n for n in unsupported if not n.startswith("tl.distributed.v3_")}
             [(gvar, _)] = device.functions.items()
             device = tvm.IRModule({gvar: kernel})
         if mc2:
-            verify_mc2_protocol(kernel.body)
+            # Legacy standalone EP2 exports have no mesh. The host MC2
+            # entry point always requires explicit geometry.
+            world = prod(shape) if shape else 2
+            plan = verify_mc2_protocol(kernel.body, world)
+            if mc2 != "ccu" and "mc2_all_to_all_v_write" in plan:
+                raise NotImplementedError("MC2 window writes require CCU on Ascend 950")
+            protocols = ()
             [(gvar, _)] = device.functions.items()
             device = tvm.IRModule({gvar: kernel.with_attr("tl.distributed.mc2", mc2)})
         if ub_mem and unsupported:
@@ -161,6 +179,8 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
 
                 tirx.stmt_functor.post_order_visit(lowered_kernel.body, check_target_feature)
             source = str(build(device, allow_relaxed_polling))
+            if mc2:
+                source = f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n" + source
         if ub_mem:
             include = "<tl_templates/ascend/distributed_p0.h>"
             if source.count(include) != 1:
@@ -170,8 +190,6 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
                 header = "distributed_v3"
                 if "ub_ctp" in protocols:
                     source = "#define TL_V3_COMM_RW 1\n" + source
-                if "batch_commit" in plan:
-                    source = "#define TL_V3_BATCH 1\n" + source
             source = source.replace(include, f"<tl_templates/ascend/{header}.h>")
             source = source.replace("ascend_gemm_l1<", "tl::dist_p0::GemmConservative<")
     return P0Source(
@@ -188,6 +206,8 @@ def export_source(func: tirx.PrimFunc, *, allow_relaxed_polling: bool = False, b
         jetty and jetty_requires_validation,
         protocols,
         plan,
+        tuple(i for i, param in enumerate(kernel.params) if param in signals),
+        tuple(i for i, param in enumerate(kernel.params) if param in zeros),
     )
 
 
@@ -253,8 +273,8 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
         # The SDK reads the scalar tiling buffer through its internal types.
         # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
         options.append("-fno-strict-aliasing")
-    jetty_921 = (artifact.backend == "jetty" or bool(artifact.plan)) and (version == "9.2.1" or version.startswith("9.2.1."))
-    if jetty_921 or (artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3.")):
+    needs_921_workaround = (artifact.backend == "jetty" or bool(artifact.plan)) and (version == "9.2.1" or version.startswith("9.2.1."))
+    if needs_921_workaround or (artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3.")):
         # These Bisheng/libstdc++ combinations reject constrained std::pair
         # assignment in CCE device compilation.
         # Disable the library feature test, not C++20 syntax.

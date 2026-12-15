@@ -73,6 +73,8 @@ def prepare_distributed_p0(func, _mod, _ctx):
         mutates_remotely = name.removeprefix(_PREFIX) in {
             "wait_until",
             "wait_signal",
+            "v3_poll",
+            "v3_read_signal",
             "hcomm_poll",
             "hcomm_read_signal",
             "jetty_read_signal",

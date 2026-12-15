@@ -72,7 +72,7 @@ def mega_moe(path="hybrid"):
                 if ctp_input:
                     T.read(ch, T.remote(X[:, :], peer=peer), Pack[:M, :])
                     T.drain(ch)
-                    T.acquire(Pack[:M, :])
+
                     T.copy(Pack[:M, :], x[peer * M : peer * M + M, :])
                 else:
                     T.copy(T.remote(X[:, :], peer=peer), x[peer * M : peer * M + M, :])
@@ -97,16 +97,15 @@ def mega_moe(path="hybrid"):
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 4)
                     T.ascend_cross_core_wait_flag(4, "PIPE_S", 5)
                 if ctp_output:
-                    T.write_notify(
+                    T.write(
                         ch,
                         Expert[rank * ROWS : rank * ROWS + ROWS, :],
                         T.remote(Expert[rank * ROWS : rank * ROWS + ROWS, :], peer=peer),
-                        signal=T.remote(Flag[0], peer=peer),
-                        epoch=1,
+                        notify=(T.remote(Flag[0], peer=peer), 1),
                     )
                     T.drain(ch)
-                    T.poll(Flag[0], 1)
-                    T.acquire(Expert[peer * ROWS : peer * ROWS + ROWS, :])
+                    T.wait_until(Flag[0], 1, cond="eq", scope="window")
+
                     T.copy(Expert, values)
                 else:
                     # Both launches start with zero flags. Publish after both FC2 stores.

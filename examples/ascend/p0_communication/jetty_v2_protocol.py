@@ -1,6 +1,6 @@
 """Two-rank EP2 v2 litmus: queue batches, signals and both kinds of Read."""
 
-from tilelang.ascend import language as T
+from tilelang.ascend.language import legacy as T
 
 
 @T.prim_func

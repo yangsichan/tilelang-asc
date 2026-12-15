@@ -4,7 +4,7 @@
  * writes (either scalar BufferStore or MTE copy) into explicit
  * ascend_read/write_gm_bypass_dcache Call nodes.
  *
- * Pure-read global buffers keep their normal BufferLoad (dcache path).
+ * Read-only inputs use dcache unless another agent may publish to them.
  */
 
 #include <tvm/ffi/reflection/registry.h>
@@ -45,6 +45,7 @@ std::unordered_set<const VarNode *>
 CollectGlobalWriteBufferVars(const PrimFunc &f) {
   std::unordered_set<const VarNode *> write_vars;
 
+  bool external_writes = false;
   PostOrderVisit(f->body, [&](const ObjectRef &n) {
     if (const auto *store = n.as<BufferStoreNode>()) {
       if (IsGlobalBufferVar(store->buffer->data)) {
@@ -52,18 +53,13 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
       }
     }
     if (const auto *call = n.as<CallNode>()) {
-      if (call->op.same_as(ascend_data_barrier())) {
-        // DSB orders accesses but cannot invalidate old cache lines. Treat
-        // scalar consumers of an acquired allocation as mutable, including
-        // aliases and read-only kernel parameters.
-        for (size_t i = 1; i < call->args.size(); ++i) {
-          const auto *ptr = call->args[i].as<CallNode>();
-          ICHECK(ptr && ptr->op.same_as(builtin::tvm_access_ptr()));
-          const auto *data = ptr->args[1].as<VarNode>();
-          ICHECK(data && IsGlobalBufferVar(GetRef<Var>(data)));
-          write_vars.insert(data);
-        }
-        return;
+      // A waiter need not name the payload. An external writer can change
+      // even a read-only parameter, including views of the same allocation.
+      if (const auto *op = call->op.as<OpNode>()) {
+        external_writes |= call->op.same_as(ascend_wait_control()) ||
+                           op->name == "tl.distributed.v3_poll" ||
+                           op->name == "tl.distributed.v3_read" ||
+                           op->name == "tl.distributed.mc2_wait";
       }
       if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
           !call->op.same_as(ascend_copy_matrix_cc_to_gm())) {
@@ -87,6 +83,14 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
     }
   });
 
+  if (external_writes) {
+    PostOrderVisit(f->body, [&](const ObjectRef &n) {
+      if (const auto *load = n.as<BufferLoadNode>()) {
+        if (IsGlobalBufferVar(load->buffer->data))
+          write_vars.insert(load->buffer->data.get());
+      }
+    });
+  }
   return write_vars;
 }
 

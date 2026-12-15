@@ -2,7 +2,7 @@
 
 import pytest
 
-from tilelang.ascend import language as T
+from tilelang.ascend.language import legacy as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
 from tilelang.ascend.transform.distributed_jetty import lower_distributed_hcomm_to_jetty, lower_distributed_to_hcomm
 from tilelang.backend.module import create_backend_context

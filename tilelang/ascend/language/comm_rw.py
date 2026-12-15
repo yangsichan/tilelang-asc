@@ -15,28 +15,6 @@ from . import _communication as impl
 class Channel:
     peer: tirx.PrimExpr
     workspace: tirx.Buffer
-    batch: bool = False
-
-
-@dataclass(frozen=True)
-class Batch:
-    member: Channel
-
-    def __getitem__(self, peer):
-        if not arith.Analyzer().can_prove(self.member.peer == peer):
-            raise ValueError("Unknown peer for this CommRW batch")
-        return self.member
-
-
-def comm_batch(channels, *, workspace):
-    """Use one SDK batch handle on a dedicated channel and a 512-byte UB buffer."""
-    channels = impl._unwrap(channels)
-    if len(channels) != 1:
-        raise NotImplementedError("Native batch currently requires one channel")
-    ch = impl._unwrap(channels[0])
-    if not isinstance(ch, Channel) or ch.batch:
-        raise TypeError("Expected a single ordinary CommRW channel")
-    return _T.meta_var(Batch(Channel(ch.peer, _workspace(workspace), True)))
 
 
 def _workspace(workspace):
@@ -60,11 +38,13 @@ def emit(name, *args):
 
 def control(name, ch):
     ch = impl._unwrap(ch)
-    if isinstance(ch, Batch):
-        ch, name = ch.member, "batch_" + name
-    elif not isinstance(ch, Channel) or ch.batch:
-        raise TypeError("Commit and drain require an ordinary channel or the whole batch")
-    emit(name, access_ptr(ch.workspace, "rw"), ch.peer)
+    if not isinstance(ch, Channel):
+        raise TypeError("Commit and drain require a CommRW channel")
+    args = (access_ptr(ch.workspace, "rw"), ch.peer)
+    if name == "drain":
+        # Default to the conservative read handoff until prepare_v3 proves a write-only prefix.
+        args += (tirx.const(1, "int32"),)
+    emit(name, *args)
 
 
 def _peer(ch, value, signal=False):
@@ -87,11 +67,7 @@ def transfer(op, ch, remote, local, commit, signal=None, epoch=None):
         raise ValueError("CommRW transfers must be nonempty")
     reading = op == "read"
     args = (access_ptr(ch.workspace, "rw"), impl._operand(ref, "r" if reading else "w"), to_tile_region(region, "w" if reading else "r"))
-    if ch.batch:
-        if commit is not None or op not in ("read", "write"):
-            raise ValueError("Batch members only support staged reads and writes")
-        emit("batch_" + op, *args)
-    elif op == "write_notify":
+    if op == "write_notify":
         flag = _peer(ch, signal, signal=True)
         emit(op, *args, impl._operand(flag, "w"), impl._integer(epoch, "uint64", "epoch", 1, 2**64 - 1))
     else:

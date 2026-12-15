@@ -1,6 +1,6 @@
 """Two-rank MoE dispatch/combine spike using only the public Ascend communication primitives."""
 
-from tilelang.ascend import language as T
+from tilelang.ascend.language import legacy as T
 
 
 @T.prim_func

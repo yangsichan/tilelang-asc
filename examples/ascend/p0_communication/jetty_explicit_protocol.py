@@ -1,6 +1,6 @@
 """Exercise all explicit Jetty operations using the existing two-rank runner."""
 
-from tilelang.ascend import language as T
+from tilelang.ascend.language import legacy as T
 
 
 @T.prim_func

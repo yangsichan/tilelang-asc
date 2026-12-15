@@ -89,17 +89,19 @@ def _integer(value, dtype, name, lo, hi):
         raise ValueError(f"{name} is outside [{lo}, {hi}]")
     if dtype == "int32" and value.dtype != "int32":
         raise TypeError(f"{name} must be int32")
+    if dtype == "uint64" and str(value.dtype).startswith("int") and not isinstance(value, tirx.IntImm):
+        return tirx.call_intrin("uint64", tirx.op.Op.get("tl.ascend_checked_uint64"), value)
     return value if value.dtype == dtype else tirx.Cast(dtype, value)
 
 
-def _region(value, *, signal):
+def _region(value, *, signal, table=False):
     r = to_buffer_region(value)
     if r.buffer.scope() != "global":
         raise ValueError("P0 communication requires a GM buffer")
     dtype = str(r.buffer.dtype)
-    if signal and dtype != "uint64":
-        raise TypeError("A signal slot must be uint64")
-    if not signal and dtype not in _DATA_DTYPES:
+    if (signal or table) and dtype != "uint64":
+        raise TypeError("A signal slot must be uint64" if signal else "An MC2 table must be uint64")
+    if not (signal or table) and dtype not in _DATA_DTYPES:
         raise TypeError("Unsupported communication data type")
     analyzer = arith.Analyzer()
     for bound, dim in zip(r.region, r.buffer.shape):
@@ -133,7 +135,7 @@ def remote(region, *, peer, peer_offsets=None):
     The table and mapping must remain valid until all copies complete. The
     caller owns the dynamic index bounds, 32-byte alignment, inter-rank
     ordering and visibility. No mesh registration or signals are emitted.
-    Use compact 1-D uint8 slices for T.copy between GM and UB. T.publish
+    Use compact 1-D uint8 slices for T.copy between GM and UB. T.atomic_store
     accepts an aligned 8-byte control slot in the same mapping. Both
     operations require a manually synchronized AIV schedule.
     """

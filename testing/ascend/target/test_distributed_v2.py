@@ -1,6 +1,6 @@
 import pytest
 
-from tilelang.ascend import language as T
+from tilelang.ascend.language import legacy as T
 from tilelang.ascend.distributed.codegen import export_source
 
 

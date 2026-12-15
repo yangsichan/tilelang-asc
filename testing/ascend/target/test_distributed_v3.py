@@ -39,7 +39,8 @@ def test_commrw():
     assert artifact.plan == ("write", "write", "commit", "drain", "read", "drain")
     assert artifact.protocols == ("ub_ctp",)
     assert artifact.source.count(".Commit(") == 1
-    assert artifact.source.count(".Drain(") == 2
+    drains = [line for line in artifact.source.splitlines() if ".Drain(" in line]
+    assert len(drains) == 2 and ", 0)" in drains[0] and ", 1)" in drains[1]
 
 
 def test_reject_empty_commit():
@@ -66,10 +67,9 @@ def hybrid(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.
         T.ascend_wait_flag("MTE2_MTE3", 0)
         T.copy(ub, Y[:])
         T.ascend_pipe_barrier("PIPE_ALL")
-        T.write_notify(ch, Y[:], T.remote(Z[:], peer=p), signal=T.remote(Flag[0], peer=p), epoch=7)
+        T.write(ch, Y[:], T.remote(Z[:], peer=p), notify=(T.remote(Flag[0], peer=p), 7))
         T.drain(ch)
-        T.poll(Flag[0], 7)
-        T.acquire(Z[:])
+        T.wait_until(Flag[0], 7, cond="eq", scope="window")
 
 
 def test_hybrid():
@@ -84,16 +84,47 @@ def batch(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.T
         ws = T.alloc_shared((512,), "uint8")
         p = 1 - rank
         ch = T.channel(p, protocol="ub_ctp", workspace=ws)
-        b = T.comm_batch([ch], workspace=ws)
-        T.write(b[p], X[:], T.remote(Y[:], peer=p))
-        T.read(b[p], T.remote(X[:], peer=p), Z[:])
-        T.commit(b)
-        T.drain(b)
+        T.write(ch, X[:], T.remote(Y[:], peer=p), commit=False)
+        T.read(ch, T.remote(X[:], peer=p), Z[:], commit=False)
+        T.commit(ch)
+        T.drain(ch)
 
 
-def test_native_batch():
+def test_mixed_commit():
     a = export_source(batch, backend="aiv_ub_mem_mesh")
-    assert a.plan == ("batch_write", "batch_read", "batch_commit", "batch_drain")
+    assert a.plan == ("write", "read", "commit", "drain")
+    assert ", 1)" in next(line for line in a.source.splitlines() if ".Drain(" in line)
+
+
+def test_independent_work_after_commit():
+    @T.prim_func
+    def kernel(x: T.Tensor((8,), "int32"), y: T.Tensor((8,), "int32"), z: T.Tensor((1,), "int32")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            p = 1 - rank
+            ch = T.channel(p, protocol="ub_ctp")
+            T.write(ch, x[:], T.remote(y[:], peer=p), commit=False)
+            T.commit(ch)
+            z[0] = rank + 3
+            T.drain(ch)
+
+    assert export_source(kernel, backend="aiv_ub_mem_mesh").plan == ("write", "commit", "drain")
+
+
+def test_retired_v3_forms():
+    for name in (
+        "comm_batch",
+        "write_notify",
+        "write_value",
+        "publish",
+        "progress_add",
+        "acquire",
+        "release",
+        "poll",
+        "read_signal",
+        "notify",
+        "queue",
+    ):
+        assert not hasattr(T, name)
 
 
 def test_undrained():
@@ -118,16 +149,15 @@ def all_peers(
             p = (rank + i + 1) % 4
             ch = T.channel(p, protocol="ub_ctp", workspace=ws)
             T.write(ch, X[:], T.remote(Y[rank, :], peer=p))
-            T.release(ch)
-            T.write_value(ch, T.remote(F[rank, 1], peer=p), 17)
             T.drain(ch)
-            T.notify(ch, T.remote(F[rank, 0], peer=p), rank + 1)
+            T.write(ch, 17, T.remote(F[rank, 1], peer=p))
+            T.drain(ch)
+            T.write(ch, rank + 1, T.remote(F[rank, 0], peer=p))
             T.drain(ch)
         for i in T.serial(3):
             p = (rank + i + 1) % 4
-            T.poll(F[p, 0], p + 1)
-            T.acquire(Y[p, :])
-            Seen[p] = T.read_signal(F[p, 1])
+            T.wait_until(F[p, 0], p + 1, cond="eq", scope="window")
+            Seen[p] = T.atomic_load(F[p, 1], "relaxed", scope="window")
 
 
 def test_multi_peer():
@@ -187,13 +217,58 @@ def test_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(codegen, "compile_device", lambda a: image)
     path = tmp_path / "hybrid.aibin"
     compiled = dist.compile_mesh(hybrid, output=path)
-    assert dist.load_mesh(path).dump_plan() == compiled.dump_plan()
+    loaded = dist.load_mesh(path)
+    assert loaded.dump_plan() == compiled.dump_plan()
+    assert loaded._signals == (loaded.device_params.index("Flag"),)
     meta = path.with_suffix(".aibin.json")
     manifest = json.loads(meta.read_text())
     manifest["protocols"] = ["ub_mem"]
     meta.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="protocol metadata"):
         dist.load_mesh(path)
+
+
+def test_write_value_and_region_are_distinct():
+    @T.prim_func
+    def kernel(x: T.Tensor((8,), "int32"), y: T.Tensor((8,), "int32"), control: T.Tensor((1,), "uint64")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            p = 1 - rank
+            ch = T.channel(p, protocol="ub_ctp")
+            T.write(ch, x[0:1], T.remote(y[0:1], peer=p))
+            T.drain(ch)
+            T.write(ch, x[0], T.remote(control[0], peer=p))
+            T.drain(ch)
+            T.write(ch, 0, T.remote(control[0], peer=p))
+            T.drain(ch)
+
+    a = export_source(kernel, backend="aiv_ub_mem_mesh")
+    assert a.source.count(".Write(") == 1 and a.source.count(".WriteValue(") == 2
+    assert "checked_control_value" in a.source
+    assert a.zero_params == (a.device_params.index("control"),)
+    assert a.plan == ("write", "drain") * 3
+
+
+@pytest.mark.parametrize("case", ["scalar", "notify", "epoch", "peer", "combined"])
+def test_invalid_immediate_writes(case):
+    with pytest.raises((ValueError, TypeError), match="immediate|epoch|peer|without notify"):
+
+        @T.prim_func
+        def kernel(x: T.Tensor((8,), "int32"), y: T.Tensor((8,), "int32"), f: T.Tensor((1,), "uint64")):
+            with T.Kernel(1, mesh=(2,)) as (rank, bx):
+                p = 1 - rank
+                ch = T.channel(p, protocol="ub_ctp")
+                if case == "scalar":
+                    T.write(ch, 1, T.remote(f[0], peer=p), commit=False)
+                elif case == "combined":
+                    T.write(ch, 1, T.remote(f[0], peer=p), notify=(T.remote(f[0], peer=p), 1))
+                else:
+                    T.write(
+                        ch,
+                        x[:],
+                        T.remote(y[:], peer=p),
+                        commit=case != "notify",
+                        notify=(T.remote(f[0], peer=rank if case == "peer" else p), 0 if case == "epoch" else 1),
+                    )
 
 
 def _test_peers(devices):
@@ -232,7 +307,10 @@ def _device_test(func, devices):
     print(kernel.dump_plan(), flush=True)
     ctx = dist.init_mesh(devices, (2,), protocols=kernel.protocols)
     try:
-        args = [dist.alloc_window(shape, dtype, ctx=ctx) for _, shape, dtype in kernel._parameters]
+        args = [
+            (dist.alloc_signal(shape, ctx=ctx) if dtype == "uint64" else dist.alloc_window(shape, dtype, ctx=ctx))
+            for _, shape, dtype in kernel._parameters
+        ]
         for i in range(4):
             x = np.arange(512, dtype=np.float32).reshape(2, *args[0].shape) + i * 2000
             for rank in range(2):

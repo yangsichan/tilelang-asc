@@ -107,13 +107,14 @@ def _fence(event):
 
 
 @T.macro
-def _join(c, phase, epoch, data):
-    T.acquire(data, consumer="mte2", after=(c[phase * 32], epoch * 32))
+def _join(c, phase, epoch):
+    T.wait_until(c[phase * 32], epoch * 32)
 
 
 @T.macro
 def _arrive(c, phase):
-    T.progress_add(c[phase * 32], pipes=("S", "MTE3"), engine="scalar")
+    _fence("MTE3_S")
+    T.atomic_add(c[phase * 32], 1, memory_order="release")
 
 
 @T.macro
@@ -183,7 +184,8 @@ def _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, 
         if e < 32:
             _arrive(c, 0)
         else:
-            T.progress_add(c[1696], pipes=("S", "MTE3"), engine="scalar")
+            _fence("MTE3_S")
+            T.atomic_add(c[1696], 1, memory_order="release")
     for slot in T.unroll(6):
         T.ascend_wait_flag("MTE3_MTE2", slot)
 
@@ -195,7 +197,7 @@ def _weights_to_l1(bx, counts, c, epoch, k, tiles, w, arena, panel):
     nz = T.view(arena, (3, 65536), "uint8")
     for job in T.serial(bx, 49 * tiles, 32):
         if k == H and job == bx + 32 * 18:
-            T.acquire(counts, consumer="mte2", after=(c[1696], epoch * 16))
+            T.wait_until(c[1696], epoch * 16)
         e = job // tiles
         if e != LOCAL and T.atomic_load(counts[e], memory_order="relaxed") != 0:
             for z in T.serial(k // 256):
@@ -226,14 +228,14 @@ def _linear(
     shared_l1 = T.view(shared_panel, (2, 2048, 32), "uint8")
     for job in T.serial(bx, 49 * tiles, 32):
         if k == H and job == bx + 32 * 18:
-            T.acquire(counts, consumer="mte2", after=(c[1696], epoch * 16))
+            T.wait_until(c[1696], epoch * 16)
         e = job // tiles
         col = job % tiles
         if not first:  # noqa: SIM102 - specialize the phase before testing the runtime job.
             # The first half of Linear2 can run as soon as the first 24
             # experts have been quantized on every block.
             if job == bx + 24 * 20:
-                _join(c, 2, epoch, x)
+                _join(c, 2, epoch)
         valid = T.min(128, T.int32(T.atomic_load(counts[e], memory_order="relaxed")))
         if valid > 0:
             start = e * 128
@@ -328,7 +330,7 @@ def _activate(bx, counts, c, epoch, route, arena, act, scales, clamp):
         if job >= 24 * 18 and job < 24 * 18 + 32:
             _arrive(c, 1)
         if job == bx + 32 * 18:
-            T.acquire(counts, consumer="mte2", after=(c[1696], epoch * 16))
+            T.wait_until(c[1696], epoch * 16)
         e = job // 18
         col = job % 18
         start = e * 128
@@ -361,13 +363,13 @@ def _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank):
                 T.ascend_cross_core_wait_flag(4, "PIPE_S", 1)
                 T.ascend_cross_core_set_flag(4, "PIPE_S", 17)
             # An empty expert still advances its generation.
-            T.progress_add(c[128 + issued * 32], pipes=("S",), engine="scalar")
+            T.atomic_add(c[128 + issued * 32], 1, memory_order="release")
         if job >= 64:
             e = (job - 64) // 20
             col = (job - 64) % 20
             valid = T.int32(T.atomic_load(counts[e], memory_order="relaxed"))
             if col < valid:
-                T.acquire(results, consumer="mte2", after=(c[128 + e * 32], epoch * 20))
+                T.wait_until(c[128 + e * 32], epoch * 20)
                 for row in T.serial(col, valid, 20):
                     r = e * 128 + row
                     addr = T.if_then_else(e == LOCAL, (rank * 7 + 6) * 64 + row, dest[r])
@@ -462,7 +464,7 @@ def fused(tokens: int):
                     T.ascend_set_flag("MTE1_MTE2", i)
                     T.ascend_set_flag("MTE1_MTE2", i + 3)
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE1", i)
-                _join(c, 0, epoch, x)
+                _join(c, 0, epoch)
                 _linear(
                     True,
                     bx,
@@ -490,7 +492,7 @@ def fused(tokens: int):
                     acc,
                 )
                 T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16)
-                _join(c, 1, epoch, act)
+                _join(c, 1, epoch)
                 _linear(
                     False,
                     bx,
@@ -528,7 +530,7 @@ def fused(tokens: int):
                     T.ascend_wait_flag("MTE1_MTE2", 6 + i)
             with T.Vector():
                 if sid == 0:
-                    _join(c, 0, epoch, counts)
+                    _join(c, 0, epoch)
                     for j in T.unroll(2):
                         T.ascend_set_flag("V_MTE2", j)
                         T.ascend_set_flag("MTE3_V", j)
@@ -541,37 +543,26 @@ def fused(tokens: int):
                         T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", j)
                 else:
                     offsets = T.Buffer((2,), "int64", data=arena.data, elem_offset=24000)
-                    tmp = T.Buffer((4,), "uint64", data=arena.data, elem_offset=24004)
+
                     flags = T.Buffer((32,), "uint64", data=buf.data, elem_offset=READY // 8)
                     results = T.view(result, (ROWS, H * 2), "uint8")
                     T.copy(off, offsets)
                     _fence("MTE2_S")
                     if bx == 0:
-                        T.publish(
-                            T.remote(buf[READY : READY + 8], peer=1 - rank, peer_offsets=offsets),
-                            epoch,
-                            pipes=("S",),
-                            covers=(),
-                            scratch=tmp,
-                        )
-                    T.acquire(buf[X : WEIGHT + 1536], consumer="mte2", after=(flags[0], epoch))
+                        T.atomic_store(T.remote(buf[READY : READY + 8], peer=1 - rank, peer_offsets=offsets), epoch, memory_order="release")
+                    T.wait_until(flags[0], epoch, cond="eq")
                     _dispatch(tokens, bx, rank, c, buf, offsets, arena, counts, dest, route, x, sf, stats)
-                    _join(c, 0, epoch, counts)
+                    _join(c, 0, epoch)
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE3", 16)
                     _activate(bx, counts, c, epoch, route, arena, act, scales, clamp)
                     _arrive(c, 2)
                     _push(bx, buf, offsets, arena, counts, dest, results, c, epoch, rank)
                     _arrive(c, 3)
-                    _join(c, 3, epoch, buf)
+                    _join(c, 3, epoch)
                     if bx == 0:
-                        T.publish(
-                            T.remote(buf[DONE : DONE + 8], peer=1 - rank, peer_offsets=offsets),
-                            epoch,
-                            pipes=("S", "MTE3"),
-                            covers=(T.remote(buf[OUT : OUT + 4587520], peer=1 - rank, peer_offsets=offsets),),
-                            scratch=tmp,
-                        )
-                    T.acquire(buf[OUT : OUT + 4587520], consumer="mte2", after=(flags[16], epoch))
+                        T.ascend_pipe_barrier("PIPE_MTE3")
+                        T.atomic_store(T.remote(buf[DONE : DONE + 8], peer=1 - rank, peer_offsets=offsets), epoch, memory_order="release")
+                    T.wait_until(flags[16], epoch, cond="eq")
                     _combine(tokens, bx, buf, arena, y)
 
     return main

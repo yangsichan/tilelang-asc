@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from tilelang.ascend import language as T
+from tilelang.ascend.language import legacy as T
 from tilelang.ascend.distributed.codegen import compile_device, export_source
 
 

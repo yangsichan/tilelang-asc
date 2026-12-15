@@ -40,6 +40,12 @@ class Context {
     Require(p >= 0 && p < WorldSize() && p != Rank());
   }
 
+  // The V3 host marks alloc_signal in the unused self peer entry.
+  __aicore__ bool IsSignal(Region r) const {
+    Require(r.index < 16);
+    return launch_->windows[r.index].peer[Rank()] == 1;
+  }
+
   __aicore__ GM_ADDR Address(Region r, int peer = -1, bool ctp = false) const {
     Require(r.index < 16 && r.width != 0);
     auto &window = launch_->windows[r.index];
@@ -83,34 +89,17 @@ public:
   }
 
   __aicore__ uint64_t ReadSignal(Region slot) const {
-    Require(slot.width == 8 && slot.count == 1);
+    Require(IsSignal(slot) && slot.width == 8 && slot.count == 1);
     return ::tl::read_gm_bypass_dcache(
         reinterpret_cast<__gm__ uint64_t *>(Address(slot)));
   }
 
   __aicore__ void Poll(Region slot, uint64_t epoch) const {
-    Require(slot.width == 8 && slot.count == 1 && epoch);
+    Require(IsSignal(slot) && slot.width == 8 && slot.count == 1 && epoch);
     auto flag = reinterpret_cast<__gm__ uint64_t *>(Address(slot));
     auto start = asc_get_system_cycle();
     while (::tl::read_gm_bypass_dcache(flag) != epoch)
       Require(asc_get_system_cycle() - start < 1000000000LL);
-    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-  }
-
-  __aicore__ void Acquire(Region region) const {
-    auto p = Address(region);
-    constexpr auto line = AscendC::CACHE_LINE_SIZE;
-    auto bytes = region.count * region.width;
-    Require(!(reinterpret_cast<uint64_t>(p) % line) && !(bytes % line));
-    AscendC::PipeBarrier<PIPE_ALL>();
-    AscendC::GlobalTensor<uint8_t> range;
-    range.SetGlobalBuffer(p);
-    for (uint64_t offset = 0; offset < bytes; offset += line)
-      AscendC::DataCacheCleanAndInvalid<uint8_t,
-                                        AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                        AscendC::DcciDst::CACHELINE_OUT>(
-          range[offset]);
-    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
   }
 
 #ifdef TL_V3_COMM_RW
@@ -159,68 +148,32 @@ public:
     auto h = Bind(ws, p);
     Require(comm_.Commit(h) == 0);
   }
-  __aicore__ void Drain(__ubuf__ uint8_t *ws, int p) {
+  __aicore__ void Drain(__ubuf__ uint8_t *ws, int p, bool reads) {
     auto h = Bind(ws, p);
     Require(comm_.Drain(h) == 0);
+    if (!reads)
+      return;
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(7);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(7);
   }
   __aicore__ void WriteValue(__ubuf__ uint8_t *ws, Remote target,
                              uint64_t value) {
     auto h = Bind(ws, target.peer);
-    Require(target.region.width == 8 && target.region.count == 1);
+    Require(target.region.width == 8 && target.region.count == 1 &&
+            (value || !IsSignal(target.region)));
     Require(comm_.WriteValueNbi(h, Address(target.region, target.peer, true),
                                 value) == 0);
-  }
-  __aicore__ void Notify(__ubuf__ uint8_t *ws, Remote flag, uint64_t epoch) {
-    Require(epoch);
-    WriteValue(ws, flag, epoch);
   }
   __aicore__ void WriteNotify(__ubuf__ uint8_t *ws, Remote r, Region x,
                               Remote flag, uint64_t epoch) {
     auto h = Bind(ws, r.peer);
-    Require(epoch && flag.peer == r.peer && flag.region.width == 8 &&
+    Require(epoch && flag.peer == r.peer && IsSignal(flag.region) && flag.region.width == 8 &&
             flag.region.count == 1);
     Require(comm_.WriteWithNotifyNbi(
                 h, Address(r.region, r.peer, true), Address(x), Size(r, x),
                 Address(flag.region, flag.peer, true), epoch) == 0);
   }
-#ifdef TL_V3_BATCH
-private:
-  // The verifier allows one live batch, backed by a single registered arena.
-  AscendC::BatchHandle<uint64_t> batch_{};
-  int batch_peer_ = -1;
-  __aicore__ void Stage(__ubuf__ uint8_t *ws, int peer, GM_ADDR addr) {
-    if (batch_peer_ == -1) {
-      auto channel = Bind(ws, peer);
-      AscendC::LocalTensor<uint8_t> buf(
-          AscendC::TPosition::VECCALC,
-          static_cast<uint32_t>(reinterpret_cast<uint64_t>(ws)), 512);
-      batch_ = comm_.MakeBatchHandle(channel, buf, 512, addr);
-      batch_peer_ = peer;
-    }
-    Require(peer == batch_peer_);
-  }
-
-public:
-  __aicore__ void BatchRead(__ubuf__ uint8_t *ws, Remote r, Region x) {
-    auto src = Address(r.region, r.peer, true);
-    Stage(ws, r.peer, src);
-    Require(comm_.ReadNbi(batch_, Address(x), src,
-                          static_cast<uint32_t>(Size(r, x))) == 0);
-  }
-  __aicore__ void BatchWrite(__ubuf__ uint8_t *ws, Remote r, Region x) {
-    auto dst = Address(r.region, r.peer, true);
-    Stage(ws, r.peer, dst);
-    Require(comm_.WriteNbi(batch_, dst, Address(x),
-                           static_cast<uint32_t>(Size(r, x))) == 0);
-  }
-  __aicore__ void BatchCommit(__ubuf__ uint8_t *, int peer) {
-    Require(peer == batch_peer_ && comm_.BatchCommit(batch_) == 0);
-  }
-  __aicore__ void BatchDrain(__ubuf__ uint8_t *, int peer) {
-    Require(peer == batch_peer_ && comm_.Drain(batch_) == 0);
-    batch_peer_ = -1;
-  }
-#endif
 #endif
 };
 } // namespace tl::dist_p0

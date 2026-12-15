@@ -18,7 +18,7 @@ done
 HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5 7
 ```
 
-[The test kernels](../../../testing/ascend/target/test_distributed_v3.py) exercise direct remote GM to UB on two blocks, ordinary deferred writes and a read, a native one-channel batch, a mixed-protocol round trip with write-with-notify, and four-rank BF16 all-peer writes plus signal reads. The real hardware cases are opt-in. The pytest cases exercise IR validation, export and manifest handling.
+[The test kernels](../../../testing/ascend/target/test_distributed_v3.py) exercise direct remote GM to UB on two blocks, ordinary deferred writes and a read, a group of reads and writes sharing one commit, a mixed-protocol round trip with write-with-notify, and four-rank BF16 all-peer writes plus signal reads. The real hardware cases are opt-in. The pytest cases exercise IR validation, export and manifest handling.
 
 ## Kernel and host contract
 
@@ -27,8 +27,8 @@ HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5
 * Use `T.copy(T.remote(src, peer=p), ub)` for UB_MEM. It issues a direct MTE2 load. Use a compact, nonempty region with 32-byte aligned length and offsets. Insert the pipeline dependency before consuming or overwriting the UB tile. Multiple blocks can own disjoint tiles.
 * Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. One AIV owns the submission queues, one lane per peer. No raw queue manipulation is required.
 * `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.dump_plan()`. It lists static sites before loop expansion.
-* `b = T.comm_batch([ch], workspace=ws)` uses the native SDK batch handle. Stage reads and writes on `b[p]`, then `T.commit(b)` and `T.drain(b)`. One active batch supports up to four single-segment requests, reserving two 64-byte WQEBBs each. Ordinary and native batch submission in one kernel are currently rejected.
-* `T.release(ch)` lowers to a drain before a separate `T.notify`. `T.write_notify` issues a committed data transfer with its own same-peer signal. `T.write_value` submits a uint64 scalar. Exact epochs start at one. Observe them with `T.poll` or sample with `T.read_signal`. Use `T.acquire` for exclusively owned whole cache lines before scalar consumption. A transport drain alone gives no permission to reuse a remote slot still in use by the receiver.
+* Use `T.write(ch, value, T.remote(Control[i], peer=p))` for a scalar and `T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Ready[i], peer=p), epoch))` for a region with a same-peer notification. Both submit immediately. The notification orders only that region. To cover several writes, drain them first, write the epoch separately and drain again.
+* Allocate independent uint64 values with `dist.alloc_window` and nonzero epochs with `dist.alloc_signal`. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
 * Select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp")))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
 * Unsupported standalone mesh configurations include multiple CTP submitter blocks, SIMT communication, remote MTE3 stores, direct remote L1 reads, and cross-process V3 launches. The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.
 
@@ -50,11 +50,10 @@ The offset table is a compact one-dimensional UB array of 1 to 256 signed int64 
 
 ### Ordering within a manually scheduled kernel
 
-* Each producer calls `T.progress_add(counter, pipes=("S", "MTE3"), engine="scalar")` after its last write. The uint32 counter lives in local GM. For `engine="mte3"`, reserve an aligned pair of uint32 words with a zero neighbour, plus a dedicated 8-element int32 UB scratch buffer. Use one engine per counter. Never reset or wrap a live counter.
-* One writer calls `T.publish(slot, epoch, pipes=("S", "MTE3"), covers=(payload,), scratch=tmp)` to send an exact epoch. Mapped publication uses a dedicated 4-element uint64 UB scratch buffer. Both scratch types require 32-byte alignment. A local uint64 publication uses no scratch. Start epochs at one. Join other writers before publication and prevent the next overwrite until the last reader has finished. The `covers` checks for a mapped publication include the peer, mapping and statically visible overlap. They cannot establish completion of other blocks or CTP channels.
-* `T.acquire(data, consumer="mte2", after=(control, target))` waits and orders the next read. A local uint64 control must match the exact epoch. A local uint32 counter or tuple of shards must reach the threshold by sum. Use `consumer="scalar"` for scalar GM loads. An explicit `after` always rechecks the predicate. DMA completion and buffer reuse still require pipeline events.
-* Use `T.atomic_load(c[i], memory_order="relaxed")` or `T.read_signal(f[i], scope="device")` to sample a control word. `T.wait_until(shards, threshold)` and `T.poll(f[i], epoch, scope="device")` only wait. None of these four operations acquires the payload. Omitting `scope` on a signal selects the existing window API.
-* Reserve event 7 for the internal S→MTE2, S→MTE3 and MTE3→S handoffs. Include all producing pipes in `pipes` and explicitly join any other producer first. A device wait traps after 60 billion system cycles. Ensure progress independently of this timeout.
+* A producer publishes a positive contribution to a local uint32 counter with `T.atomic_add(counter[i], 1, memory_order="release")`. Hand MTE3 results to the scalar pipe with an MTE3→S event first. For `annotations={"engine": "mte3"}` use a preceding MTE3 barrier, an aligned pair of counters with a zero neighbour and one engine per counter. The compiler provides scratch space. Prevent overflow and reset only after readers finish.
+* One writer publishes a nonzero uint64 epoch with `T.atomic_store(slot, epoch, memory_order="release")`. Use a naturally aligned local GM word or a writable, aligned 8-byte mapped slice. Mapped publication requires a mapping that supports scalar 64-bit atomic exchange. A DMA of eight bytes alone cannot provide this guarantee. The publisher must join other producers, keep payload and signal disjoint and prevent overwrites until readers finish.
+* `T.wait_until(count[i], target)` waits for one counter to reach the threshold. `T.wait_until(flag[i], epoch, cond="eq")` waits for an exact epoch. Both order subsequent scalar and MTE2 reads on this core. `T.atomic_load(word, "relaxed")` only samples. An unrelated consumer must wait independently or receive a cross-core event.
+* Reserve event 7 for the compiler's S→MTE2, S→MTE3 and MTE3→S handoffs. A device wait traps after 60 billion system cycles. The algorithm must guarantee progress.
 
 ### Compile and check the example
 
@@ -76,7 +75,7 @@ Before the first call, verify that the last 256 bytes of the mapping are reserve
 | Path | Dispatch | Return |
 | --- | --- | --- |
 | ub_mem | Direct peer pull into UB | Publish a local ready line, poll and pull the peer's results with MTE2 |
-| ub_ctp | CommRW read into GM, drain, acquire, load into UB | CommRW write-with-notify, drain, poll and acquire |
+| ub_ctp | CommRW read into GM, drain, load into UB | CommRW write with notification, drain, wait for the epoch |
 | hybrid | Direct peer pull into UB | Same CTP return |
 
 The operation sequence is dispatch, route gather, FC1, SwiGLU, FC2, exchange of expert results and weighted inverse gather. Each launch uses fresh flags. Both streams finish before the host resets them. The hand-written Ascend C control shares transport, GEMM microkernel, SIMD math helpers, ABI and host launcher with TileLang. This comparison measures the cost of expressing the schedule in TileLang. It does not establish parity with a separately tuned vendor MoE implementation.
@@ -106,3 +105,36 @@ The device metric is the longer of the two rank tasks on each launch, in microse
 | Hybrid | 41.745 / 51.869 | 41.590 / 53.670 | +0.37% |
 
 The largest absolute error across all three paths and both implementations was 4.18e-7 or less. The small timing differences between implementations are within the variation seen across runs. For these shapes UB_MEM had the lowest observed device median. Recheck larger widths, token counts, multiple queue owners and skewed traffic before selecting a protocol for a deployment.
+
+## MC2 collective tasks
+
+Use a separate kernel with an explicit mesh and one AIV per rank. The [compiler examples](../../../testing/ascend/target/test_distributed_mc2.py) show all six operations. A single preparation with `repeat=K` needs K commits and K waits on that handle. Use a straight-line schedule, with each wait following a matching commit. Fixed-size buffers use rank-major, then repeat-major order. The variable exchange uses uint64 counts and displacements in elements. Only the CCU window write takes byte offsets and sizes and runs once.
+
+```python
+@T.prim_func
+def gather(x: T.Tensor((64,), "float32"), y: T.Tensor((128,), "float32")):
+    with T.Kernel(1, mesh=(2,)) as (rank, bx):
+        work = T.mc2_all_gather(x, y)
+        T.mc2_commit(work)
+        T.mc2_wait(work)
+
+ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
+try:
+    kernel = dist.compile_kernel(gather, ctx=ctx)
+    dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+finally:
+    dist.finalize(ctx=ctx)
+```
+
+### Framework binding
+
+Offline export and device compilation require only the matching SDK. Launch requires a framework adapter. A bare HCCL handle or unmodified process group does not provide the context, tiling and engine service. The [host test](../../../testing/python/runtime/test_ascend_distributed_mc2.py) illustrates this boundary with a mock.
+
+* The group supplies `rank()`, `size()` and `bind_tilelang_mc2(engine=...)`. The latter returns a session with a local NPU `device` index. The engine is `ccu` or `aicpu_ts`.
+* `session.validate(artifact)` checks collective, engine and layout support. `artifact.plan` lists preparations in order. The device source is in `artifact.source`.
+* `session.launch(artifact, binary, ordered_tensors, sequence=...)` verifies agreement across ranks including dynamic counts, binds any receive window, prepares tiling and workspace, and enqueues the AIBIN on the framework stream. Append a GM pointer to the [launch record](../../../src/tl_templates/ascend/distributed_mc2.h) after the device-ordered tensor pointers. The record contains the context, a pointer to one `Mc2InitTiling` followed by one `Mc2CcTiling` per preparation, and up to 16 GM addresses in device order.
+* Retain all adapter-owned resources through the returned request's `wait()`. `dist.finalize` waits for outstanding launches and calls `session.close()`. The framework retains ownership of the group and tensors.
+
+### Migration from V2
+
+Legacy Jetty programs can import `from tilelang.ascend.language import legacy as T`. V3 uses `from tilelang.ascend import language as T` and requires an explicit `protocol="ub_ctp"` on each channel. Recompile previous CommRW images to generate the updated signal metadata.
