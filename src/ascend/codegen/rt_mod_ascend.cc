@@ -21,13 +21,12 @@ namespace codegen {
 
 namespace {
 
-std::string AscendCodeGen(IRModule mod, bool p0 = false, bool relaxed = false,
-                          int mesh_world = 0) {
+std::string AscendCodeGen(IRModule mod, int mesh_world = 0) {
   bool output_ssa = false;
   CodeGenTileLangAscend cg;
   cg.Init(output_ssa);
-  if (p0)
-    cg.EnableDistributedP0(relaxed, mesh_world);
+  if (mesh_world)
+    cg.EnableDistributedMesh(mesh_world);
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
 
   for (auto kv : mod->functions) {
@@ -137,18 +136,12 @@ ffi::Module BuildTileLangAscendWithoutCompile(IRModule mod, Target target) {
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef()
-      .def("target.source.tilelang_ascend_distributed_p0",
-           [](IRModule mod, bool relaxed) {
-             ICHECK_EQ(mod->functions.size(), 1U)
-                 << "Distributed P0 AOT exports exactly one device kernel";
-             return ffi::String(AscendCodeGen(mod, true, relaxed));
-           })
       .def("target.source.tilelang_ascend_distributed_mesh",
            [](IRModule mod, int world) {
-             ICHECK(world >= 2 && world <= 16) << "Invalid distributed mesh world size";
+             ICHECK(world >= 2) << "Invalid distributed mesh world size";
              ICHECK_EQ(mod->functions.size(), 1U)
                  << "Distributed mesh AOT exports exactly one device kernel";
-             return ffi::String(AscendCodeGen(mod, true, false, world));
+             return ffi::String(AscendCodeGen(mod, world));
            })
       .def("target.build.ascend", BuildTileLangAscend)
       .def("target.build.tilelang_ascend", BuildTileLangAscend)

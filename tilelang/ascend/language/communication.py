@@ -1,11 +1,10 @@
-"""Public Ascend communication DSL. Semantic levels share the same TIR."""
+"""Public Ascend communication DSL. Mesh operations and device progress."""
 
 from tvm import tirx
-from tvm.script import tirx as _T
 
 from . import _communication as _impl, comm_rw as _rw
 from .progress import atomic_add, atomic_load, atomic_store, wait_until
-from ._communication import get, put, rank, remote, signal, wait_signal, world_size
+from ._communication import rank, remote, world_size
 
 __all__ = (
     "atomic_load",
@@ -16,32 +15,11 @@ __all__ = (
     "rank",
     "world_size",
     "remote",
-    "get",
-    "put",
-    "wait",
-    "signal",
-    "wait_signal",
     "channel",
     "read",
     "write",
     "commit",
 )
-
-
-def wait(work):
-    """Wait for a Work's completion; only window Get also acquires payload."""
-    work = _impl._unwrap(work)
-    if not isinstance(work, _impl._Work):
-        raise TypeError("T.wait expects an AIV communication Work")
-    if work.kind in {"get", "put"}:
-        op = "wait"
-    elif work.kind in _impl._JETTY_STAGED:
-        op = "jetty_wait_transport"
-    elif work.kind in {"hcomm_read", "hcomm_write", "hcomm_notify", "signal_epoch"}:
-        op = "hcomm_wait_transport"
-    else:
-        raise TypeError("T.wait does not accept this communication Work kind")
-    _T.evaluate(_impl._call(op, "void", work.token))
 
 
 def channel(peer, *, protocol, workspace=None, owner=None, lane=0):

@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace tl::dist_p0_mesh {
+namespace tl::dist_mesh {
 inline void mesh_require(bool cond, const char *msg) {
   if (!cond) throw std::runtime_error(msg);
 }
@@ -96,4 +96,4 @@ inline Launch source_windows(HcclComm comm, int rank, int world, size_t min_byte
 }
 
 #undef TL_MESH_CHECK
-}  // namespace tl::dist_p0_mesh
+}  // namespace tl::dist_mesh

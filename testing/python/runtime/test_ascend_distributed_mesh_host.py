@@ -133,7 +133,11 @@ def test_compile_for_live_mesh(live, monkeypatch):
         @T.prim_func
         def copy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
             with T.Kernel(blocks, mesh=shape) as (rank, bx):
-                T.wait(T.get(T.remote(A[:], peer=1 - rank), B[:]))
+                tile = T.alloc_shared((8,), "int32")
+                T.copy(T.remote(A[:], peer=1 - rank), tile)
+                T.ascend_set_flag("MTE2_MTE3", 0)
+                T.ascend_wait_flag("MTE2_MTE3", 0)
+                T.copy(tile, B[:])
 
         return copy
 
@@ -213,7 +217,7 @@ def test_timeout_does_not_release_live_windows(live):
 def test_manifest_rejects_mixed_pair(tmp_path):
     binary = tmp_path / "test.aibin"
     binary.write_bytes(b"modified")
-    binary.with_suffix(".aibin.json").write_text('{"version": 1, "backend": "aiv_ub_mem_mesh", "binary_sha256": "bad"}')
+    binary.with_suffix(".aibin.json").write_text('{"version": 4, "backend": "aiv_ub_mem_mesh", "binary_sha256": "bad"}')
     with pytest.raises(ValueError, match="digest mismatch"):
         dist.load_mesh(binary)
 
@@ -269,7 +273,7 @@ def test_v3_unsupported_resources():
     with pytest.raises(ValueError, match="lane"):
         dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_ctp",), lanes=33))
     with pytest.raises(ValueError, match="protocols"):
-        dist.init_mesh([2, 0], (2,), config=dist.InitConfig("ubc_ctp", "hccl_comm", "per_peer"))
+        dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("unknown",)))
 
 
 def test_standalone_ctp_lanes(monkeypatch):
@@ -298,3 +302,12 @@ def test_standalone_ctp_lanes(monkeypatch):
         assert sum(call[0] == "submit" for call in fake.calls) == 2
     finally:
         dist.finalize(ctx=ctx)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_unsupported_manifest_versions(tmp_path, version):
+    binary = tmp_path / "old.aibin"
+    binary.write_bytes(b"untrusted")
+    binary.with_suffix(".aibin.json").write_text(f'{{"version": {version}, "backend": "aiv_ub_mem_mesh"}}')
+    with pytest.raises(ValueError, match="version"):
+        dist.load_mesh(binary)

@@ -2,7 +2,7 @@
 
 from tvm import arith, ir, tirx
 
-from .distributed_jetty import _name, _call
+from .distributed import _name
 
 _DATA = {"v3_read", "v3_write", "v3_write_notify", "v3_write_value"}
 _CONTROL = {"v3_commit", "v3_drain"}
@@ -144,9 +144,9 @@ def prepare_v3(kernel):
 
     def rewrite(node):
         if node in write_only_drains:
-            return _call(_name(node), node.dtype, [*node.args[:-1], tirx.const(0, "int32")], node.span)
+            return tirx.Call(node.dtype, node.op, [*node.args[:-1], tirx.const(0, "int32")], node.annotations, node.span)
         if node in tails:
-            return _call(_name(node), node.dtype, [*node.args[:-1], tirx.const(2, "int32")], node.span)
+            return tirx.Call(node.dtype, node.op, [*node.args[:-1], tirx.const(2, "int32")], node.annotations, node.span)
 
     body = tirx.stmt_functor.ir_transform(kernel.body, None, rewrite, ["tirx.Call"])
     paths = tuple(path for path in ("ub_mem", "ub_ctp") if path in protocols)

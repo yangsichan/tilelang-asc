@@ -339,7 +339,7 @@ std::string GetStringImmArg(const CallNode *op, size_t index,
                 << ") must be a StringImm, but got " << op->args[index];
   return value->value;
 }
-std::string_view DistributedP0Op(const CallNode *call) {
+std::string_view DistributedOp(const CallNode *call) {
   const auto *op = call->op.as<OpNode>();
   constexpr std::string_view prefix = "tl.distributed.";
   if (op == nullptr)
@@ -347,11 +347,6 @@ std::string_view DistributedP0Op(const CallNode *call) {
   std::string_view name(op->name.data(), op->name.size());
   return name.substr(0, prefix.size()) == prefix ? name.substr(prefix.size())
                                                  : std::string_view{};
-}
-
-bool IsDistributedP0Submit(std::string_view op) {
-  return op == "put" || op == "get" || op == "put_signal" || op == "signal" ||
-         op == "jetty_read" || op == "jetty_write" || op == "jetty_signal";
 }
 
 } // namespace
@@ -598,9 +593,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   has_gemm_l0_ = false;
   has_gemm_l1_ = false;
   has_philox_rng_ = false;
-  has_distributed_p0_ = false;
-  inside_p0_vector_ = false;
-  p0_param_index_.clear();
+  has_distributed_ = false;
+  inside_distributed_vector_ = false;
+  distributed_param_index_.clear();
   require_batch_mode_ = false;
   ascend_rng_state_var_.clear();
   unroll_factor_.clear();
@@ -622,22 +617,22 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_nd2nz_post_copy = false;
   bool has_cooperative_groups = false;
   int vector_count = 2;
-  bool incompatible_p0 = false, requires_relaxed = false;
+  bool incompatible_distributed = false;
   const bool v3 = f->HasNonzeroAttr("tl.distributed.v3");
   bool single_aiv_regions = true;
-  // Each UB_MEM pull uses the issuing AIV's own UB. CommRW and legacy
-  // transfers still require a single owner of their shared resources.
+  // Each UB_MEM pull uses the issuing AIV's own UB. CommRW needs a single
+  // owner per queue.
   bool independent_mesh_pulls = v3 && distributed_mesh_world_ != 0;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
     if (const auto *alloc = n.as<AllocBufferNode>()) {
       auto scope = GetPtrStorageScope(alloc->buffer->data);
-      incompatible_p0 |= !v3 && (scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__");
+      incompatible_distributed |= !v3 && (scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__");
     }
     if (const auto *attr = n.as<AttrStmtNode>()) {
-      incompatible_p0 |= attr->attr_key == tirx::attr::pragma_import_c;
+      incompatible_distributed |= attr->attr_key == tirx::attr::pragma_import_c;
     }
     if (const auto *block = n.as<SBlockNode>()) {
-      incompatible_p0 |= (!v3 && block->name_hint == "SIMD_VF") || block->name_hint == "SIMT_VF";
+      incompatible_distributed |= (!v3 && block->name_hint == "SIMD_VF") || block->name_hint == "SIMT_VF";
       if (block->name_hint == "CUBE")
         has_cube = true;
       else if (block->name_hint == "VECTOR") {
@@ -657,12 +652,11 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       }
     }
     if (const auto *call = n.as<CallNode>()) {
-      auto dist_op = DistributedP0Op(call);
-      has_distributed_p0_ |= !dist_op.empty();
+      auto dist_op = DistributedOp(call);
+      has_distributed_ |= !dist_op.empty();
       if (!dist_op.empty() && dist_op != "v3_pull" && dist_op != "remote" &&
           dist_op != "region" && dist_op != "rank" && dist_op != "world_size")
         independent_mesh_pulls = false;
-      requires_relaxed |= dist_op == "wait_until";
       if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
           call->op.same_as(tl::ascend_cross_core_wait_flag())) {
         ICHECK_EQ(call->args.size(), 3)
@@ -756,29 +750,26 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     kernel_mode_ = AscendKernelMode::kVector;
   }
 
-  if (has_distributed_p0_) {
-    const bool jetty = f->HasNonzeroAttr("tl.distributed.jetty");
+  if (has_distributed_) {
     const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
-    ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector) << "MC2 pilot requires one AIV";
-    ICHECK(!jetty || kernel_mode_ == AscendKernelMode::kVector)
-        << "Jetty P0 currently supports a single AIV, not mixed kernels";
-    ICHECK(enable_distributed_p0_)
-        << "Distributed P0 requires the explicit AscendC AOT source exporter; "
-           "the standard JIT launcher does not bind its HCCL windows.";
-    ICHECK(!requires_relaxed || allow_relaxed_p0_)
-        << "Distributed P0 strict wait_until requires a payload acquire; "
-           "CANN 9.2 AIN WaitSignal only supplies RELAX counter polling.";
-    ICHECK(!incompatible_p0)
-        << "Distributed P0 reserves UB for AIN and does not support VF, user UB allocations or imported C";
+    ICHECK(distributed_mesh_world_ >= 2)
+        << "Distributed mesh kernels require the explicit AscendC AOT exporter";
+    ICHECK(v3 != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
+    ICHECK(mc2 || distributed_mesh_world_ <= 16)
+        << "Mesh windows support at most 16 ranks";
+    ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector)
+        << "MC2 requires one AIV";
+    ICHECK(!incompatible_distributed)
+        << "Unsupported distributed kernel region (imported C, SIMT or MC2 user UB/VF)";
     ICHECK(kernel_mode_ != AscendKernelMode::kCube &&
            (kernel_mode_ != AscendKernelMode::kMix || single_aiv_regions ||
             independent_mesh_pulls))
         << "Distributed communication requires a vector kernel or "
            "T.MixedKernel(..., sids=1) with T.Vector(1). "
            "Only independent V3 mesh pulls support two active AIVs";
-    ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed P0 launch table capacity";
+    ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed mesh launch table capacity";
     auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
-    if (distributed_mesh_world_) {
+    if (v3) {
       ICHECK(grid && grid.value().count("blockIdx.x"))
           << "Distributed mesh requires a static local block grid";
       const auto *blocks = grid.value()["blockIdx.x"].as<IntImmNode>();
@@ -787,21 +778,19 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     } else {
       ICHECK(grid && grid.value().count("blockIdx.x") &&
              is_const_int(grid.value()["blockIdx.x"], 1))
-          << "Distributed P0 requires exactly one block";
+          << "MC2 requires exactly one block";
     }
-    name_supply_->ReserveName("tl_p0_launch");
-    name_supply_->ReserveName("tl_p0_context");
+    name_supply_->ReserveName("tl_dist_launch");
+    name_supply_->ReserveName("tl_dist_context");
     for (size_t i = 0; i < f->params.size(); ++i)
-      p0_param_index_[f->params[i].get()] = i;
+      distributed_param_index_[f->params[i].get()] = i;
     if (mc2) {
       ICHECK(mc2.value() == "aicpu_ts" || mc2.value() == "ccu");
       if (mc2.value() == "ccu")
         preamble_stream_ << "#define TL_MC2_CCU 1\n";
       preamble_stream_ << "#include <tl_templates/ascend/distributed_mc2.h>\n";
-    } else if (jetty) {
-      preamble_stream_ << "#include <tl_templates/ascend/distributed_jetty.h>\n";
     } else {
-      preamble_stream_ << "#include <tl_templates/ascend/distributed_p0.h>\n";
+      preamble_stream_ << "#include <tl_templates/ascend/distributed_v3.h>\n";
     }
   }
 
@@ -852,23 +841,23 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     }
     stream << ' ' << vid;
   }
-  if (has_distributed_p0_) {
+  if (has_distributed_) {
     if (!f->params.empty())
       stream << ", ";
-    stream << "__gm__ const tl::dist_p0::Launch *tl_p0_launch";
+    stream << "__gm__ const tl::dist_v3::Launch *tl_dist_launch";
   }
   stream << ") {\n";
   this->PreFunctionBody(f);
-  if (has_distributed_p0_) {
-    stream << "  tl::dist_p0::Context tl_p0_context(tl_p0_launch";
-    if (distributed_mesh_world_)
+  if (has_distributed_) {
+    stream << "  tl::dist_v3::Context tl_dist_context(tl_dist_launch";
+    if (v3)
       stream << ", " << distributed_mesh_world_;
     stream << ");\n";
   }
   int func_scope = this->BeginScope();
   this->PrintStmt(f->body);
-  if (has_distributed_p0_)
-    stream << "  tl_p0_context.Finish();\n";
+  if (has_distributed_)
+    stream << "  tl_dist_context.Finish();\n";
   this->EndScope(func_scope);
   this->PrintIndent();
   this->stream << "}\n\n";
@@ -1063,8 +1052,8 @@ void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
     return;
   }
   if (op->name_hint == "VECTOR") {
-    bool was_inside_vector = inside_p0_vector_;
-    inside_p0_vector_ = true;
+    bool was_inside_vector = inside_distributed_vector_;
+    inside_distributed_vector_ = true;
     if (kernel_mode_ == AscendKernelMode::kMix) {
       PrintIndent();
       stream << "if ASC_IS_AIV {\n";
@@ -1086,7 +1075,7 @@ void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
     } else {
       PrintStmt(op->body);
     }
-    inside_p0_vector_ = was_inside_vector;
+    inside_distributed_vector_ = was_inside_vector;
     return;
   }
   if (op->name_hint == "SIMD_VF") {
@@ -1953,24 +1942,24 @@ bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
   return true;
 }
 
-bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
+bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
                                                std::ostream &os) {
-  auto name = DistributedP0Op(op);
+  auto name = DistributedOp(op);
   if (name.empty())
     return false;
-  ICHECK(has_distributed_p0_ && IsOutsideVF());
+  ICHECK(has_distributed_ && IsOutsideVF());
   if (name == "rank" || name == "world_size") {
-    os << "tl_p0_context." << (name == "rank" ? "Rank()" : "WorldSize()");
+    os << "tl_dist_context." << (name == "rank" ? "Rank()" : "WorldSize()");
     return true;
   }
-  ICHECK(kernel_mode_ == AscendKernelMode::kVector || inside_p0_vector_)
-      << "Distributed P0 communication must execute inside T.Vector(1), not on the AIC";
+  ICHECK(kernel_mode_ == AscendKernelMode::kVector || inside_distributed_vector_)
+      << "Distributed mesh communication must execute inside T.Vector(1), not on the AIC";
   if (name == "region") {
     ICHECK_EQ(op->args.size(), 4U);
     const auto *base = op->args[0].as<VarNode>();
-    auto param = p0_param_index_.find(base);
-    ICHECK(base && param != p0_param_index_.end())
-        << "Distributed P0 windows must be backed by a GM kernel parameter";
+    auto param = distributed_param_index_.find(base);
+    ICHECK(base && param != distributed_param_index_.end())
+        << "Distributed mesh windows must be backed by a GM kernel parameter";
     const auto *ptr = base->type_annotation.as<PointerTypeNode>();
     ICHECK(ptr && ptr->storage_scope == "global");
     const auto *type = ptr->element_type.as<PrimTypeNode>();
@@ -1980,24 +1969,15 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
                     type->dtype == DataType::Float(16) ||
                     type->dtype == DataType::BFloat(16)))
         << "Unsupported distributed element type";
-    os << "tl::dist_p0::Region{" << param->second << ", " << type->dtype.bytes()
+    os << "tl::dist_v3::Region{" << param->second << ", " << type->dtype.bytes()
        << ", static_cast<uint64_t>(" << PrintExpr(op->args[1])
        << "), static_cast<uint64_t>(" << PrintExpr(op->args[2]) << ")}";
     return true;
   }
   if (name == "remote") {
     ICHECK_EQ(op->args.size(), 2U);
-    os << "tl::dist_p0::Remote{" << PrintExpr(op->args[0]) << ", "
+    os << "tl::dist_v3::Remote{" << PrintExpr(op->args[0]) << ", "
        << PrintExpr(op->args[1]) << "}";
-    return true;
-  }
-  if (name == "jetty_release") {
-    ICHECK_GT(op->args.size(), 1U);
-    // Every request remains an explicit use in the target TIR.
-    os << "tl_p0_context.Release(" << PrintExpr(op->args[0]);
-    for (size_t i = 1; i < op->args.size(); ++i)
-      os << ", " << PrintExpr(op->args[i]);
-    os << ")";
     return true;
   }
   const char *collective =
@@ -2009,7 +1989,7 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
                                         : nullptr;
   if (collective) {
     const auto *region = op->args[0].as<CallNode>();
-    ICHECK(region && DistributedP0Op(region) == "region");
+    ICHECK(region && DistributedOp(region) == "region");
     const auto *base = region->args[0].as<VarNode>();
     ICHECK(base);
     const auto *ptr = base->type_annotation.as<PointerTypeNode>();
@@ -2021,9 +2001,9 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
                          : dtype == DataType::Int(32)    ? "INT32"
                          : dtype == DataType::Float(16)  ? "FP16"
                          : dtype == DataType::BFloat(16) ? "BFP16"
-                                                         : nullptr;
+                                 : nullptr;
     ICHECK(suffix) << "Unsupported MC2 element type";
-    os << "tl_p0_context." << collective << "(" << PrintExpr(op->args[0])
+    os << "tl_dist_context." << collective << "(" << PrintExpr(op->args[0])
        << ", " << PrintExpr(op->args[1]) << ", AscendC::HCCL_DATA_TYPE_"
        << suffix;
     for (size_t i = 2; i < op->args.size(); ++i) {
@@ -2052,26 +2032,9 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
                        : name == "mc2_all_to_all_v_write" ? "AllToAllVWrite"
                        : name == "mc2_commit" ? "Commit"
                        : name == "mc2_wait" ? "Wait"
-                       : name == "jetty_read"     ? "EnqueueRead"
-                       : name == "jetty_write"  ? "EnqueueWrite"
-                       : name == "jetty_commit" ? "Publish"
-                       : name == "jetty_commit_batch" ? "PublishBatch"
-                       : name == "jetty_wait_transport" ? "WaitTransport"
-                       : name == "jetty_wait"   ? "WaitCompletion"
-                       : name == "jetty_signal" ? "EnqueueSignal"
-                       : name == "jetty_poll"   ? "PollGeneration"
-                       : name == "jetty_read_signal" ? "ReadSignal"
-                       : name == "jetty_quiet" ? "Quiet"
-                       : name == "jetty_acquire" ? "Acquire"
-                       : name == "put"          ? "Put"
-                       : name == "get"        ? "Get"
-                       : name == "put_signal" ? "PutSignal"
-                       : name == "signal"     ? "Signal"
-                       : name == "wait"       ? "Wait"
-                       : name == "wait_until" ? "PollRelaxed"
-                                               : nullptr;
-  ICHECK(method) << "Unsupported Distributed P0 intrinsic " << std::string(name);
-  os << "tl_p0_context." << method << "(";
+                       : nullptr;
+  ICHECK(method) << "Unsupported Distributed mesh intrinsic " << std::string(name);
+  os << "tl_dist_context." << method << "(";
   for (size_t i = 0; i < op->args.size(); ++i) {
     if (i != 0)
       os << ", ";
@@ -2082,7 +2045,7 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
 }
 
 void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
-  if (EmitDistributedP0_(op, os))
+  if (EmitDistributed_(op, os))
     return;
   std::string simd_op_name;
   if (IsSimdOp(op, &simd_op_name)) {
@@ -3536,15 +3499,6 @@ void CodeGenTileLangAscend::VisitStmt_(const AllocBufferNode *op) {
 }
 
 void CodeGenTileLangAscend::VisitStmt_(const BindNode *op) {
-  if (const auto *call = op->value.as<CallNode>()) {
-    if (IsDistributedP0Submit(DistributedP0Op(call))) {
-      std::string vid = AllocVarID(op->var.get());
-      std::string rhs = PrintExpr(op->value);
-      PrintIndent();
-      stream << "tl::dist_p0::Work " << vid << " = " << rhs << ";\n";
-      return;
-    }
-  }
   // Inside SimdVF body, bindings for vector registers and masks need concrete
   // CCE-friendly types instead of generic C handle printing.
   if (IsInsideSimdVF()) {

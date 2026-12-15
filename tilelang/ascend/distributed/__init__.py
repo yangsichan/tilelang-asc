@@ -12,10 +12,18 @@ from threading import RLock
 from collections.abc import Callable
 
 from ._hccl import ROOT_INFO_BYTES, Hccl
-from ._jetty import InitConfig, JettyKernel, JettyWindow, JettyWork, _JettyWorld, compile_jetty, jetty_root_info
 from ._mc2 import Mc2Config, Mc2Context, Mc2Run
 from ._mesh import Mesh as MeshContext
-from ._mesh import MeshBuffer, MeshWork, compile_mesh, finalize_mesh, init_mesh as _init_mesh, load_mesh, require_no_standalone_mesh
+from ._mesh import (
+    InitConfig,
+    MeshBuffer,
+    MeshWork,
+    compile_mesh,
+    finalize_mesh,
+    init_mesh as _init_mesh,
+    load_mesh,
+    require_no_standalone_mesh,
+)
 from ._rank import BoundWindow, CommRW, RankContext, RankWork
 
 __all__ = [
@@ -24,7 +32,6 @@ __all__ = [
     "CommRW",
     "InitConfig",
     "Mc2Config",
-    "JettyKernel",
     "configure_hccl",
     "init",
     "alloc_window",
@@ -36,8 +43,6 @@ __all__ = [
     "init_mesh",
     "compile_mesh",
     "compile_kernel",
-    "compile_jetty",
-    "jetty_root_info",
     "load_mesh",
     "alloc_local",
     "launch",
@@ -60,7 +65,7 @@ def bind(*, group, mesh_shape, current_stream=None, commrw=None, library=None):
     with _lock:
         require_no_standalone_mesh()
         if _world is not None and not isinstance(_world, Mc2Context):
-            raise RuntimeError("Finalize the legacy world before binding a rank")
+            raise RuntimeError("Finalize the HCCL world before binding a rank")
         ctx = RankContext(group, mesh_shape, current_stream, commrw, library)
         for active in _bindings:
             if ctx.device == active.device and ctx._queues & active._queues:
@@ -160,7 +165,7 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None)
         if _bindings:
             raise RuntimeError("Finalize bound ranks before initializing a standalone mesh")
         if _world is not None:
-            raise RuntimeError("Finalize the active legacy world before initializing a standalone mesh")
+            raise RuntimeError("Finalize the active HCCL world before initializing a standalone mesh")
         if config is not None:
             if not isinstance(config, InitConfig) or library is not None or protocols is not None:
                 raise TypeError("Pass a single dist.InitConfig or explicit mesh keyword arguments")
@@ -177,34 +182,22 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None)
         return _init_mesh(devices, mesh_shape, library=library, protocols=("ub_mem",) if protocols is None else protocols)
 
 
-def compile_kernel(func, *, ctx, experimental=False, specialize_world_size=False, strict=True):
-    """Compile locally. Jetty reads the domain size at launch unless explicitly specialized."""
-    from ._jetty import _compile_jetty
+def compile_kernel(func, *, ctx, strict=True):
+    """Compile a mesh kernel for a bound rank, standalone mesh or MC2 group."""
     from ._mesh import _compile_mesh
 
     if strict is not True:
         raise NotImplementedError("Distributed compilation has no implicit protocol fallback")
     if isinstance(ctx, Mc2Context):
-        if specialize_world_size or experimental:
-            raise ValueError("MC2 takes the rank count and engine from its context")
         with _lock:
             return ctx.compile(func)
     if isinstance(ctx, (MeshContext, RankContext)):
-        if specialize_world_size:
-            raise ValueError("Mesh geometry is already static in the PrimFunc")
-        if experimental:
-            raise ValueError("experimental is only supported for Jetty")
         return _compile_mesh(func, mesh=ctx)
 
-    with _lock:
-        if not isinstance(ctx, _JettyWorld) or ctx is not _world:
-            raise ValueError("Expected an active Jetty or standalone mesh context")
-        ctx.require()
-        world_size = ctx.size if specialize_world_size else None
-    return _compile_jetty(func, experimental=experimental, world_size=world_size)
+    raise ValueError("Expected a bound rank, standalone mesh or MC2 context")
 
 
-def init(*, stream=None, config=None, mc2=None):
+def init(*, stream=None, mc2=None):
     """Bind a single logical world and an actual current-device stream."""
     global _world, _generation
     with _lock:
@@ -212,21 +205,16 @@ def init(*, stream=None, config=None, mc2=None):
         if _world is not None:
             raise RuntimeError("A distributed world is already active")
         if mc2 is not None:
-            if not isinstance(mc2, Mc2Config) or stream is not None or config is not None:
+            if not isinstance(mc2, Mc2Config) or stream is not None:
                 raise TypeError("Pass mc2=dist.Mc2Config(...) alone")
             _world = Mc2Context(mc2)
             return _world
         if _bindings:
-            raise RuntimeError("Finalize bound ranks before initializing a legacy world")
+            raise RuntimeError("Finalize bound ranks before initializing a HCCL world")
         if _launch is None:
             raise RuntimeError("The launcher must call dist.configure_hccl before dist.init")
-        if config is not None:
-            if not isinstance(config, InitConfig):
-                raise TypeError("Expected a dist.InitConfig")
-            _world = _JettyWorld(_launch, config, stream)
-            return _world
         if _launch.tensor_from_address is None:
-            raise ValueError("Legacy initialization requires a tensor importer")
+            raise ValueError("Single-rank HCCL initialization requires a tensor importer")
         native = Hccl()
         device = native.device()
         if stream is None:
@@ -264,15 +252,13 @@ def _allocate(shape, dtype, *, signal, ctx=None):
     with _lock:
         if ctx is not None and ctx is not _world:
             raise ValueError("Expected the active dist.init context")
-        if isinstance(_world, _JettyWorld):
-            return _world.allocate(shape, "uint64" if signal else dtype)
         world = _active()
         shape = tuple(shape)
         if any(type(d) is not int or d < 0 or d >= 2**63 for d in shape):
             raise ValueError("Window shape must contain nonnegative integer dimensions")
         dtype = str(dtype).removeprefix("torch.")
         if not signal and dtype not in {"int32", "float32"}:
-            raise TypeError("P0 data windows must be int32 or float32")
+            raise TypeError("Single-rank HCCL data windows must be int32 or float32")
         nbytes = prod(shape) * (8 if signal else 4)
         if nbytes >= 2**64:
             raise OverflowError("Logical window exceeds uint64 bytes")
@@ -296,7 +282,7 @@ def _allocate(shape, dtype, *, signal, ctx=None):
 
 
 def alloc_window(shape, dtype, *, ctx=None, mesh=None, protocols=None):
-    """Allocate a peer-visible window. Legacy callers allocate in matching rank order."""
+    """Allocate a peer-visible window. Single-rank HCCL callers allocate in matching rank order."""
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
     if isinstance(ctx, MeshContext):
@@ -330,15 +316,7 @@ def launch(kernel, *args, ctx=None, stream=None, mesh=None):
         if stream is not None:
             raise ValueError("The mesh backend uses owned streams")
         return mesh._launch(kernel, args)
-    with _lock:
-        if not isinstance(_world, _JettyWorld):
-            raise ValueError("Provide mesh= or initialize the opt-in CTP backend")
-        error = None
-        if ctx is not None and ctx is not _world:
-            error = "Expected the active dist.init context"
-        elif stream is not None:
-            error = "The EP2 CTP backend uses an owned ACL stream"
-        return _world.launch(kernel, args, launch_error=error)
+    raise ValueError("Provide a bound rank, standalone mesh or MC2 context")
 
 
 def alloc_signal(shape, *, ctx=None):
@@ -363,7 +341,7 @@ def alloc_signal(shape, *, ctx=None):
 class _Host:
     @staticmethod
     def barrier(*, stream=None, mesh=None):
-        """Enqueue a legacy HCCL barrier or drain all private streams of a standalone mesh."""
+        """Enqueue a single-rank HCCL barrier or drain all private streams of a standalone mesh."""
         if mesh is not None:
             if stream is not None:
                 raise ValueError("Standalone mesh uses its own streams")
@@ -376,8 +354,6 @@ class _Host:
                     mesh._sync()
                 return MeshWork(mesh, _done=True)
         with _lock:
-            if isinstance(_world, _JettyWorld):
-                raise NotImplementedError("Use the configured Host rendezvous for CTP control barriers")
             world = _active()
             stream = world.stream if stream is None else stream
             handle = _stream_on_device(stream, world.device)
@@ -411,11 +387,6 @@ def wait(work):
     if isinstance(work, Mc2Run):
         with _lock:
             return work.wait()
-    if isinstance(work, JettyWork):
-        with _lock:
-            if _world is not work._world:
-                raise ValueError("Jetty work belongs to another initialization")
-            return work._world.wait(work)
     if isinstance(work, MeshWork):
         return work._mesh._wait(work)
     if not isinstance(work, HostWork):
@@ -441,9 +412,6 @@ def close(resource):
     """
     if isinstance(resource, BoundWindow):
         return resource._ctx.close_window(resource)
-    if isinstance(resource, JettyWindow):
-        with _lock:
-            return resource._world.close_window(resource)
     if isinstance(resource, MeshBuffer):
         return resource._mesh._close_buffer(resource)
     with _lock:
@@ -478,10 +446,6 @@ def finalize(*, ctx=None, mesh=None):
                 _world.close()
             finally:
                 _world = None
-            return
-        if isinstance(_world, _JettyWorld):
-            _world.close()
-            _world = None
             return
         world = _active()
         _drain(world)

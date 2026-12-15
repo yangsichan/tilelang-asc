@@ -1,8 +1,4 @@
-"""AIN-style peer operations, Hcomm transfer controls and Jetty scheduling.
-
-All lengths and indices are in elements. HCCL handles, physical addresses,
-memory ordering implementation and request lowering do not belong in this IR.
-"""
+"""Shared mesh geometry, peer descriptors and region checks for V3 and MC2."""
 
 from __future__ import annotations
 
@@ -23,19 +19,6 @@ class _Remote:
     region: tirx.BufferRegion
     peer: tirx.PrimExpr
     is_signal: bool
-
-
-@dataclass(frozen=True)
-class _Channel:
-    peer: tirx.PrimExpr
-
-
-@dataclass(frozen=True)
-class _Work:
-    token: tirx.Var
-    kind: str
-    peer: tirx.PrimExpr | None
-    destination: _Remote | None = None
 
 
 def _unwrap(value):
@@ -97,7 +80,7 @@ def _integer(value, dtype, name, lo, hi):
 def _region(value, *, signal, table=False):
     r = to_buffer_region(value)
     if r.buffer.scope() != "global":
-        raise ValueError("P0 communication requires a GM buffer")
+        raise ValueError("Communication requires a GM buffer")
     dtype = str(r.buffer.dtype)
     if (signal or table) and dtype != "uint64":
         raise TypeError("A signal slot must be uint64" if signal else "An MC2 table must be uint64")
@@ -110,7 +93,7 @@ def _region(value, *, signal, table=False):
     stride = 1
     for dim, actual in reversed(list(zip(r.buffer.shape, r.buffer.strides))):
         if not analyzer.can_prove(actual == stride):
-            raise ValueError("P0 requires compact row-major GM storage")
+            raise ValueError("Communication requires compact row-major GM storage")
         stride *= dim
     if signal:
         if not all(analyzer.can_prove(b.extent == 1) for b in r.region):
@@ -121,7 +104,7 @@ def _region(value, *, signal, table=False):
             outer_multi = False
             for b, dim in zip(r.region, r.buffer.shape):
                 if outer_multi and not (analyzer.can_prove(b.min == 0) and analyzer.can_prove(b.extent == dim)):
-                    raise ValueError("P0 requires a contiguous GM tile")
+                    raise ValueError("Communication requires a contiguous GM tile")
                 outer_multi |= not analyzer.can_prove(b.extent <= 1)
     return r
 
@@ -171,77 +154,3 @@ def _match(a, b):
     lhs, rhs = shape(a), shape(b)
     if len(lhs) != len(rhs) or any(not analyzer.can_prove(x == y) for x, y in zip(lhs, rhs)):
         raise ValueError("Transfer source and destination must have matching tile shapes")
-
-
-def _submit(name, *args, peer=None, destination=None):
-    # Emit once at submission, not on T.wait or each reuse of a Work.
-    return _T.meta_var(_Work(_T.bind(_call(name, "handle", *args)), name, peer, destination))
-
-
-def _write(name, src, remote_dst):
-    src = _region(src, signal=False)
-    ref = _remote(remote_dst, signal=False)
-    _match(src, ref.region)
-    return _submit(name, to_tile_region(src, "r"), _operand(ref, "w"), peer=ref.peer, destination=ref)
-
-
-def put(src, remote_dst):
-    """Submit a write; wait on the returned Work before reusing src."""
-    return _write("put", src, remote_dst)
-
-
-_JETTY_STAGED = {"jetty_write", "jetty_read", "jetty_signal"}
-
-
-def _read(name, remote_src, dst):
-    ref = _remote(remote_src, signal=False)
-    dst = _region(dst, signal=False)
-    _match(ref.region, dst)
-    return _submit(name, _operand(ref, "r"), to_tile_region(dst, "w"), peer=ref.peer)
-
-
-def get(remote_src, dst):
-    """Submit a read; wait on the returned Work before consuming dst."""
-    return _read("get", remote_src, dst)
-
-
-def _write_dependencies(ref, after, *, operation="T.signal(after=...)"):
-    after = _unwrap(after)
-    works = tuple(_unwrap(w) for w in after) if isinstance(after, tuple) else (_unwrap(after),)
-    analyzer = arith.Analyzer()
-    for work in works:
-        if not isinstance(work, _Work) or work.kind not in {"put", "hcomm_write", "jetty_write"}:
-            raise TypeError(f"{operation} expects T.put, T.write or T.enqueue_write requests")
-        if not analyzer.can_prove(work.peer == ref.peer):
-            raise ValueError(f"{operation}: write dependencies must target the same rank")
-    if len({w.token for w in works}) != len(works):
-        raise ValueError(f"Duplicate {operation} dependency")
-    return works
-
-
-def signal(remote_signal, epoch, *, after=()):
-    """Publish a generation without moving payload.
-
-    ``after`` is one write Work or a static tuple of write Work to the same
-    peer. Explicit Jetty writes must have been committed first.
-    All writes must be remotely ordered before this notification. Slot reuse
-    requires a separate consumer acknowledgement and is not implied here.
-    """
-    ref = _remote(remote_signal, signal=True)
-    works = _write_dependencies(ref, after)
-    epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
-    return _submit("signal_epoch", _operand(ref, "w"), epoch, *(w.token for w in works), peer=ref.peer)
-
-
-def wait_signal(local_signal, epoch, *, acquire=()):
-    """Wait for an exact generation, then acquire the listed local GM regions.
-
-    An empty tuple waits for the control signal only. The caller must not let
-    the producer skip this generation or overwrite data before consumption.
-    """
-    slot = _region(local_signal, signal=True)
-    acquire = _unwrap(acquire)
-    payloads = acquire if isinstance(acquire, tuple) else (acquire,)
-    regions = [to_tile_region(_region(_unwrap(value), signal=False), "r") for value in payloads]
-    epoch = _integer(epoch, "uint64", "signal epoch", 1, 2**64 - 1)
-    _T.evaluate(_call("wait_signal", "void", to_tile_region(slot, "r"), epoch, *regions))

@@ -1,4 +1,4 @@
-"""Conservative AscendC P0 compatibility; no device protocol or schedule lowering."""
+"""Preserve mesh regions and communication order through Ascend lowering."""
 
 from tvm import ir, tirx
 
@@ -14,17 +14,8 @@ def _op_name(node):
     return node.op.name if isinstance(node, tirx.Call) and isinstance(node.op, ir.Op) else ""
 
 
-def specialize_world_size(func: tirx.PrimFunc, world_size: int) -> tirx.PrimFunc:
-    """Resolve the domain size before lowering, keeping rank dynamic."""
-    if not isinstance(func, tirx.PrimFunc):
-        raise TypeError("Expected a distributed PrimFunc")
-
-    def fold(node):
-        if _op_name(node) == _PREFIX + "world_size":
-            return tirx.const(world_size, node.dtype)
-
-    body = tirx.stmt_functor.ir_transform(func.body, None, fold, ["tirx.Call"])
-    return func.with_body(body)
+def _name(node):
+    return _op_name(node).removeprefix(_PREFIX)
 
 
 def _lower_region(arg, *, remotely_mutable=False):
@@ -33,9 +24,9 @@ def _lower_region(arg, *, remotely_mutable=False):
         return arg
     base, access, *extents = arg.args
     if not isinstance(base, tirx.BufferLoad) or not isinstance(access, tirx.IntImm):
-        raise ValueError("Expected a P0 communication buffer region")
+        raise ValueError("Expected a distributed buffer region")
     buf = base.buffer
-    # P0 frontend only accepts compact contiguous GM. Reconstruct row-major
+    # The frontend only accepts compact contiguous GM. Reconstruct row-major
     # offset and element count without multiplying in int32 first.
     offset, count = tirx.const(0, "int64"), tirx.const(1, "int64")
     for index, size in zip(base.indices, buf.shape):
@@ -51,8 +42,8 @@ def _lower_region(arg, *, remotely_mutable=False):
     return tirx.Call("handle", ir.Op.get(_PREFIX + "region"), args, span=arg.span)
 
 
-@tirx.transform.prim_func_pass(opt_level=0, name="tl.PrepareDistributedP0")
-def prepare_distributed_p0(func, _mod, _ctx):
+@tirx.transform.prim_func_pass(opt_level=0, name="tl.PrepareDistributed")
+def prepare_distributed(func, _mod, _ctx):
     """Mark distributed functions and preserve buffer identity, offsets and zero extent."""
     mesh = func.attrs is not None and "tl.distributed.mesh_shape" in func.attrs
     detected = False
@@ -65,23 +56,10 @@ def prepare_distributed_p0(func, _mod, _ctx):
             dual_copy = True
         if not name.startswith(_PREFIX):
             return None
-        if name.startswith("tl.distributed.v3_") and not mesh:
-            raise ValueError("V3 window communication requires explicit mesh= on T.Kernel or T.MixedKernel")
+        if not mesh:
+            raise ValueError("Distributed operations require explicit mesh= on T.Kernel or T.MixedKernel")
         detected = True
-        # Rank/world/Work are scalars or opaque tokens. Only operands encoded
-        # as tl.region are replaced. Remote wrappers and all effects survive.
-        mutates_remotely = name.removeprefix(_PREFIX) in {
-            "wait_until",
-            "wait_signal",
-            "v3_poll",
-            "v3_read_signal",
-            "hcomm_poll",
-            "hcomm_read_signal",
-            "jetty_read_signal",
-            "hcomm_acquire",
-            "jetty_poll",
-            "jetty_acquire",
-        }
+        mutates_remotely = name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}
         args = [_lower_region(arg, remotely_mutable=mutates_remotely) for arg in node.args]
         if all(a.same_as(b) for a, b in zip(args, node.args)):
             return None
@@ -91,7 +69,7 @@ def prepare_distributed_p0(func, _mod, _ctx):
     if not detected:
         return func
     if dual_copy:
-        raise ValueError("Ascend distributed P0 does not support combining distributed communication with T.dual_copy in the same kernel")
+        raise ValueError("Distributed compilation does not support combining distributed communication with T.dual_copy in the same kernel")
     return func.with_body(body).with_attr(PRESERVE_ORDER, True)
 
 

@@ -16,7 +16,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 from . import transform as ascend_transform
 from .target import target_is_pto
-from .transform.distributed_p0 import has_distributed_calls, prepare_distributed_p0, preserves_order
+from .transform.distributed import has_distributed_calls, prepare_distributed, preserves_order
 
 _MERGE_UB_ALIGNMENT = 32
 
@@ -59,13 +59,12 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         mod = tilelang.transform.LetInline()(mod)
     mod = tilelang.transform.AddWrapperForSingleBufStore()(mod)
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
-    mod = prepare_distributed_p0(mod)
-    # The local scheduler does not model remote Ready/ACK or Work edges.
-    # Keep distributed PrimFuncs on the existing manual route; siblings still take
-    # the original auto-schedule path, even in the same IRModule.
+    mod = prepare_distributed(mod)
+    # Preserve CommRW ordering and MC2 task dependencies. Unrelated local
+    # PrimFuncs in the same module can still use automatic scheduling.
     has_ordered = any(preserves_order(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
     if has_ordered and target_is_pto(target):
-        raise ValueError("Ascend distributed P0 only supports the AscendC pass pipeline")
+        raise ValueError("Ascend distributed kernels only support the AscendC pass pipeline")
     if should_enable_race_check(pass_ctx=pass_ctx):
         mod = tilelang.transform.VerifyParallelLoop()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)

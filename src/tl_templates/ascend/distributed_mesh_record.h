@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-namespace tl::dist_p0_mesh {
+namespace tl::dist_mesh {
 // Private CANN 9.1 AIV UB_MEM mesh ABI. Indices are device parameter IDs
 // and communicator ranks, not physical device numbers or mesh coordinates.
 constexpr uint32_t kMaxParams = 16;
@@ -20,4 +20,4 @@ struct Launch {
   Window windows[kMaxParams];
 };
 static_assert(sizeof(Window) == 144 && sizeof(Launch) == 2312);
-} // namespace tl::dist_p0_mesh
+} // namespace tl::dist_mesh

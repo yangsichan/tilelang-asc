@@ -8,17 +8,17 @@
 #include <cstdio>
 #include <exception>
 
-using tl::dist_p0_mesh::Launch;
-using tl::dist_p0_mesh::Window;
+using tl::dist_mesh::Launch;
+using tl::dist_mesh::Window;
 
 static int mesh_windows(HcclComm comm, int rank, int world,
                                uint64_t *local, uint64_t *capacity, uint64_t *peers,
                                char *error, size_t error_size, uint64_t *ctp, int lanes = 1) {
   try {
-    tl::dist_p0_mesh::mesh_require(rank >= 0 && rank < world && world >= 2 &&
-                                    world <= static_cast<int>(tl::dist_p0_mesh::kMaxRanks),
+    tl::dist_mesh::mesh_require(rank >= 0 && rank < world && world >= 2 &&
+                                    world <= static_cast<int>(tl::dist_mesh::kMaxRanks),
                                     "invalid mesh rank/world");
-    auto launch = tl::dist_p0_mesh::source_windows(comm, rank, world, 32, ctp, lanes);
+    auto launch = tl::dist_mesh::source_windows(comm, rank, world, 32, ctp, lanes);
     const auto &window = launch.windows[0];
     *local = window.local;
     *capacity = window.bytes;
@@ -54,7 +54,7 @@ extern "C" int tl_mesh_ctp_lanes(HcclComm comm, int rank, int world,
 #endif
 
 #ifdef TL_ASCEND_CTP_ENTITIES
-// Read only during binding. Distinct ChannelHandles can alias the same Jetty.
+// Read only during binding. Distinct ChannelHandles can alias the same physical queue.
 // CommRW uses QP 0 of the device ChannelEntity on Ascend 950.
 extern "C" int tl_mesh_ctp_queue_ids(uint64_t handle, uint64_t *sq_addr, uint64_t *cq_addr) {
   ChannelEntity entity{};
@@ -79,8 +79,8 @@ extern "C" size_t tl_mesh_record_size() { return sizeof(Launch); }
 extern "C" int tl_mesh_write_record(void *record_dev, int rank, int world, size_t count,
                                      const uint64_t *locals, const uint64_t *sizes,
                                      const uint64_t *peers) {
-  if (count > tl::dist_p0_mesh::kMaxParams || rank < 0 || rank >= world ||
-      world < 2 || world > static_cast<int>(tl::dist_p0_mesh::kMaxRanks)) return 1;
+  if (count > tl::dist_mesh::kMaxParams || rank < 0 || rank >= world ||
+      world < 2 || world > static_cast<int>(tl::dist_mesh::kMaxRanks)) return 1;
   Launch record{};
   record.rank = rank;
   record.world = world;

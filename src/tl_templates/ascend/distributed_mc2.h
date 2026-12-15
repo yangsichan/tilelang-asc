@@ -4,7 +4,7 @@
 #include <adv_api/kernel_tiling.h>
 #include "dcache_bypass.h"
 
-namespace tl::dist_p0 {
+namespace tl::dist_v3 {
 
 // Borrowed from the framework for the duration of the launch. The tiling
 // record is one Mc2InitTiling followed by a Mc2CcTiling for each prepare.
@@ -25,7 +25,7 @@ class Context {
 public:
   __aicore__ explicit Context(__gm__ const Launch* launch) : launch_(launch) {
     Require(launch_->context != 0 && launch_->init_tiling != 0);
-    // InitV2 consumes scalar-local tiling, unlike the legacy Init API.
+    // InitV2 consumes scalar-local tiling.
     auto gm = reinterpret_cast<__gm__ const uint64_t*>(launch_->init_tiling);
     Require(launch_->init_tiling % sizeof(uint64_t) == 0);
     for (size_t i = 0; i < kTilingWords; ++i)
@@ -135,4 +135,4 @@ private:
   __gm__ const Launch* launch_;
 };
 
-} // namespace tl::dist_p0
+} // namespace tl::dist_v3

@@ -25,6 +25,30 @@ _CUBE_CORES, _VECTOR_CORES = 102, 201
 _NORMAL_ONLY, _HOST_TO_DEVICE, _DEVICE_TO_HOST = 2, 1, 2
 
 
+@dataclass(frozen=True, kw_only=True)
+class InitConfig:
+    """Protocols and resources allocated by a standalone mesh."""
+
+    protocols: tuple[str, ...]
+    lanes: int = 1
+    comm_ub_bytes: int = 512
+    arena_bytes: int | None = None
+    timeout_ms: int = 15000
+    library: str | Path | None = None
+
+    def validate_mesh(self):
+        if self.protocols not in (("ub_mem",), ("ub_ctp",), ("ub_mem", "ub_ctp")):
+            raise ValueError("Expected protocols containing ub_mem, ub_ctp or both")
+        if type(self.lanes) is not int or not 1 <= self.lanes <= 32 or (self.lanes > 1 and "ub_ctp" not in self.protocols):
+            raise ValueError("Expected 1..32 lanes per UB_CTP peer, or 1 for UB_MEM alone")
+        if self.comm_ub_bytes != 512:
+            raise NotImplementedError("CommRW requires a 512-byte workspace per issuer")
+        if self.arena_bytes is not None and (type(self.arena_bytes) is not int or self.arena_bytes <= 0 or self.arena_bytes % 64):
+            raise ValueError("arena_bytes must be a positive multiple of 64")
+        if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:
+            raise ValueError("Invalid stream timeout")
+
+
 def _bind(lib, name, *types):
     fn = getattr(lib, name)
     fn.argtypes = types
@@ -463,7 +487,7 @@ class Mesh:
                     raise ValueError(f"{name}: remote input requires dist.alloc_window")
                 bindings[name] = buf
             if len(set(args)) != len(args):
-                raise ValueError("Aliased arguments are not supported by this P0 launcher")
+                raise ValueError("Aliased arguments are not supported by the mesh launcher")
             size = len(self.devices)
             order = tuple(bindings[name] for name in spec.device_params)
             if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in spec.region_params):
@@ -585,7 +609,7 @@ _owner_lock = RLock()
 def require_no_standalone_mesh():
     with _owner_lock:
         if _owner is not None:
-            raise RuntimeError("Finalize the standalone mesh before initializing a legacy world")
+            raise RuntimeError("Finalize the standalone mesh before initializing a HCCL world")
 
 
 def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), lanes=1, arena_bytes=None, timeout_ms=10000):
@@ -660,7 +684,7 @@ def _compile_mesh(func, *, output=None, mesh=None):
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
-            raise ValueError("Only static buffer parameters are supported by mesh P0")
+            raise ValueError("Only static buffer parameters are supported by mesh kernels")
         buf = func.buffer_map[p]
         name, dtype = buf.name, str(buf.dtype)
         try:
@@ -668,14 +692,14 @@ def _compile_mesh(func, *, output=None, mesh=None):
             strides = tuple(int(d) for d in buf.strides)
             offset = int(buf.elem_offset)
         except (TypeError, ValueError) as exc:
-            raise ValueError("Mesh P0 requires static shapes and strides") from exc
+            raise ValueError("Mesh compilation requires static shapes and strides") from exc
         if offset or (strides and strides != tuple(prod(shape[i + 1 :]) for i in range(len(shape)))):
-            raise ValueError("Mesh P0 requires zero-offset compact row-major buffers")
+            raise ValueError("Mesh compilation requires zero-offset compact row-major buffers")
         if not shape or min(shape) < 1 or dtype not in _DTYPES:
             raise ValueError("Expected a supported mesh dtype with positive static dimensions")
         specs.append((name, shape, dtype))
     if len(specs) > _MAX or len(set(artifact.device_params)) != len(specs) or set(artifact.device_params) != {p[0] for p in specs}:
-        raise ValueError("Mesh P0 cannot map the original buffers to the device ABI")
+        raise ValueError("Mesh compilation cannot map the original buffers to the device ABI")
     remote = frozenset(artifact.device_params[i] for i in artifact.remote_params)
     if not remote:
         raise ValueError("Expected at least one compiler-identified remote buffer")
@@ -691,28 +715,26 @@ def _compile_mesh(func, *, output=None, mesh=None):
         remote,
         artifact.mixed,
     )
-    if artifact.plan:
-        kernel = replace(
-            kernel,
-            protocols=artifact.protocols,
-            _plan=artifact.plan,
-            _signals=artifact.signal_params,
-            _zeros=artifact.zero_params,
-            lanes=artifact.lanes,
-        )
+    kernel = replace(
+        kernel,
+        protocols=artifact.protocols,
+        _plan=artifact.plan,
+        _signals=artifact.signal_params,
+        _zeros=artifact.zero_params,
+        lanes=artifact.lanes,
+    )
     if output is not None:
         path = Path(output)
         path.write_bytes(binary)
         path.with_suffix(path.suffix + ".json").write_text(
             json.dumps(
                 {
-                    "version": 4 if "ub_ctp" in kernel.protocols and kernel.blocks > 1 else (3 if kernel._plan else 1),
+                    "version": 4 if "ub_ctp" in kernel.protocols and kernel.blocks > 1 else 3,
                     "lanes": kernel.lanes,
-                    **(
-                        {"protocols": kernel.protocols, "plan": kernel._plan, "signals": kernel._signals, "zeros": kernel._zeros}
-                        if kernel._plan
-                        else {}
-                    ),
+                    "protocols": kernel.protocols,
+                    "plan": kernel._plan,
+                    "signals": kernel._signals,
+                    "zeros": kernel._zeros,
                     "backend": "aiv_ub_mem_mesh",
                     "binary_sha256": hashlib.sha256(binary).hexdigest(),
                     "symbol": kernel.symbol,
@@ -763,7 +785,7 @@ def load_mesh(path):
     path = Path(path)
     binary = path.read_bytes()
     manifest = json.loads(path.with_suffix(path.suffix + ".json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("version") not in (1, 2, 3, 4) or manifest.get("backend") != "aiv_ub_mem_mesh":
+    if not isinstance(manifest, dict) or manifest.get("version") not in (3, 4) or manifest.get("backend") != "aiv_ub_mem_mesh":
         raise ValueError("Unsupported mesh artifact version or backend")
     if hashlib.sha256(binary).hexdigest() != manifest.get("binary_sha256"):
         raise ValueError("AIBIN and mesh manifest digest mismatch")
@@ -779,36 +801,28 @@ def load_mesh(path):
             frozenset(manifest["remote"]),
             manifest["mixed"],
         )
-        if manifest["version"] in (2, 3, 4):
-            paths, plan = tuple(manifest["protocols"]), tuple(manifest["plan"])
-            required = set()
-            if "pull" in plan:
-                required.add("ub_mem")
-            if manifest["version"] == 2:
-                # The previous binary ABI did not tag the self peer entry.
-                if set(plan) - {"pull"}:
-                    raise ValueError("Recompile this pre-V3 CommRW artifact before loading")
-                signals, zeros = (), ()
-            else:
-                signals, zeros = tuple(manifest["signals"]), tuple(manifest["zeros"])
-                types = {name: dtype for name, _, dtype in kernel._parameters}
-                if set(signals) & set(zeros) or any(
-                    type(i) is not int or i not in kernel.region_params or types[kernel.device_params[i]] != "uint64"
-                    for i in signals + zeros
-                ):
-                    raise ValueError("Invalid signal window metadata")
-            if set(plan) - {"pull", "write", "read", "commit", "drain", "wait_until", "atomic_load"}:
-                raise ValueError("Unknown V3 operation in mesh plan")
-            if set(plan) - {"pull"}:
-                required.add("ub_ctp")
-            if not paths or set(paths) != required:
-                raise ValueError("Invalid mesh protocol metadata")
-            lanes = manifest["lanes"] if manifest["version"] == 4 else 1
-            if type(lanes) is not int or not 1 <= lanes <= kernel.blocks or (lanes > 1 and "ub_ctp" not in paths):
-                raise ValueError("Invalid CommRW lane count")
-            if "ub_ctp" in paths and kernel.blocks > 1 and manifest["version"] < 4:
-                raise ValueError("Multi-block CommRW requires a lane-aware manifest")
-            kernel = replace(kernel, protocols=paths, _plan=plan, _signals=signals, _zeros=zeros, lanes=lanes)
+        paths, plan = tuple(manifest["protocols"]), tuple(manifest["plan"])
+        required = set()
+        if "pull" in plan:
+            required.add("ub_mem")
+        signals, zeros = tuple(manifest["signals"]), tuple(manifest["zeros"])
+        types = {name: dtype for name, _, dtype in kernel._parameters}
+        if set(signals) & set(zeros) or any(
+            type(i) is not int or i not in kernel.region_params or types[kernel.device_params[i]] != "uint64" for i in signals + zeros
+        ):
+            raise ValueError("Invalid signal window metadata")
+        if set(plan) - {"pull", "write", "read", "commit", "drain", "wait_until", "atomic_load"}:
+            raise ValueError("Unknown V3 operation in mesh plan")
+        if set(plan) - {"pull"}:
+            required.add("ub_ctp")
+        if not paths or set(paths) != required:
+            raise ValueError("Invalid mesh protocol metadata")
+        if "ub_ctp" in paths and kernel.blocks > 1 and manifest["version"] != 4:
+            raise ValueError("Multi-block CommRW requires a lane-aware manifest")
+        lanes = manifest["lanes"] if manifest["version"] == 4 else 1
+        if type(lanes) is not int or not 1 <= lanes <= kernel.blocks or (lanes > 1 and "ub_ctp" not in paths):
+            raise ValueError("Invalid CommRW lane count")
+        kernel = replace(kernel, protocols=paths, _plan=plan, _signals=signals, _zeros=zeros, lanes=lanes)
         return kernel
     except (KeyError, TypeError, OverflowError) as exc:
         raise ValueError("Malformed mesh manifest") from exc

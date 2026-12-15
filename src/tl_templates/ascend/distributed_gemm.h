@@ -1,9 +1,8 @@
 #pragma once
 #include "gemm.h"
 
-namespace tl::dist_p0 {
-// The simple 9.1 benchmark uses barriers within Cube instead of the
-// original reusable L0 mutex protocol. AIV and Cube can still run in parallel.
+namespace tl::dist_v3 {
+// Keep the barriers local to Cube so that AIV communication can overlap GEMM.
 template <int M, int K, int N, int TILE_K_SUB, bool TRANS_B, typename InT,
           typename AccumT>
 __aicore__ inline void GemmConservative(__cc__ AccumT *acc, __cbuf__ InT *a,
@@ -13,4 +12,4 @@ __aicore__ inline void GemmConservative(__cc__ AccumT *acc, __cbuf__ InT *a,
       acc, a, b, clear, offset, unit);
 }
 
-} // namespace tl::dist_p0
+} // namespace tl::dist_v3

@@ -106,5 +106,5 @@ def mc2_commit(work):
 
 
 def mc2_wait(work):
-    """Wait for the selected MC2 engine, not a Jetty SQ or CQ."""
+    """Wait for the selected MC2 engine to complete the task."""
     _request(work, "mc2_wait")

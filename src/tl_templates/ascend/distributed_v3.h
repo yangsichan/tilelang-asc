@@ -8,8 +8,8 @@
 #include "hcomm/hcomm.h"
 #endif
 
-namespace tl::dist_p0 {
-using Launch = ::tl::dist_p0_mesh::Launch;
+namespace tl::dist_v3 {
+using Launch = ::tl::dist_mesh::Launch;
 struct Region {
   uint32_t index, width;
   uint64_t offset, count;
@@ -185,4 +185,4 @@ public:
   }
 #endif
 };
-} // namespace tl::dist_p0
+} // namespace tl::dist_v3

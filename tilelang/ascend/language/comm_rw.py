@@ -1,4 +1,4 @@
-"""Ascend 950 CommRW. Explicit channels use domain completion, unlike V2 Work."""
+"""Ascend 950 CommRW. Explicit channels use per-peer and per-lane completion."""
 
 from dataclasses import dataclass
 from math import prod

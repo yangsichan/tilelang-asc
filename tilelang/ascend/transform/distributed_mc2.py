@@ -2,11 +2,7 @@
 
 from tvm import arith, tirx
 
-from .distributed_p0 import _op_name, _PREFIX
-
-
-def _name(node):
-    return _op_name(node).removeprefix(_PREFIX)
+from .distributed import _name
 
 
 def _layout(op, world):

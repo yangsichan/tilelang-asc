@@ -46,7 +46,7 @@ class Hccl:
             self._sync_event = self._bind(acl, "aclrtSynchronizeEvent", _P)
             self._destroy_event = self._bind(acl, "aclrtDestroyEvent", _P)
         except (AttributeError, OSError) as exc:
-            raise RuntimeError(f"Installed CANN does not expose the required P0 HCCL/HCOMM/ACL Host ABI: {exc}") from exc
+            raise RuntimeError(f"Installed CANN does not expose the required HCCL/HCOMM/ACL Host ABI: {exc}") from exc
 
     @staticmethod
     def _bind(lib, name, *args):
