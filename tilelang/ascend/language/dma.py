@@ -98,7 +98,28 @@ def _copy_packed_fp8(dst, src, rows, cols, src_pitch, dst_pitch):
 
     if len(l1.shape) < 2 or not analyzer.can_prove(l1.shape[-2] == m):
         raise ValueError("Packed FP8 L1 matrix shape must match rows and cols")
-    dst_ptr = panel_ptr(dst, "w", 2)
+    if analyzer.can_prove(l1.shape[-1] > n):
+        # Keep the logical column until the Cube layout pass maps it to NZ.
+        # A byte offset through a narrower alias would select a different row.
+        from tilelang.language.builtin import access_ptr
+
+        col = dst.indices[-1]
+        if (
+            not analyzer.can_prove(dst.indices[-2] == 0)
+            or not analyzer.can_prove(l1.elem_offset == 0)
+            or not analyzer.can_prove(l1.shape[-1] % 32 == 0)
+            or not analyzer.can_prove(col % 32 == 0)
+            or analyzer.can_prove(col < 0)
+            or analyzer.can_prove(col + n > l1.shape[-1])
+            or any(not analyzer.can_prove(st == prod(l1.shape[i + 1 :])) for i, st in enumerate(l1.strides))
+        ):
+            raise ValueError("Expected a compact L1 panel starting at row zero and a 32-byte aligned column")
+        for dim, index in zip(l1.shape[:-2], dst.indices[:-2]):
+            if analyzer.can_prove(index < 0) or analyzer.can_prove(index >= dim):
+                raise ValueError("Packed FP8 panel index outside buffer")
+        dst_ptr = access_ptr(dst, "w", extent=m * n)
+    else:
+        dst_ptr = panel_ptr(dst, "w", 2)
     src_ptr = panel_ptr(src, "r", 1 if analyzer.can_prove(ub.shape[-1] == m * n) else min(2, len(ub.shape)))
     return tirx.call_intrin(
         "void",
@@ -120,8 +141,10 @@ def ascend_nd2nz_post_copy(dst, src, rows, cols, *, src_pitch, dst_pitch, dtype:
     between C0-group starts in 32-byte blocks, independent of the region size.
     Both pointers must include the region origin and be 32-byte aligned.
     This operation does not initialize gaps or convert element types.
-    For float8_e4m3fn, pass the zero origins of a complete compact NZ tile
-    in UB (FP8 or packed bytes) and its FP8 L1 destination. Leading panel indices select pipeline slots.
+    For float8_e4m3fn, the UB source is a complete compact NZ tile (FP8
+    or packed bytes). The L1 destination starts at row zero and a column
+    aligned to 32 bytes. Leading indices select pipeline slots. Keep a
+    dynamic column and the full transfer within the destination panel.
     """
     from tvm.tirx import BufferLoad
     from tilelang.language.builtin import access_ptr
