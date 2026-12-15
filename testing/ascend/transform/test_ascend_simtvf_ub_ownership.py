@@ -76,7 +76,7 @@ def _elementwise(n=8192, threads=2048, *, constraint=None, dtype="float32", alig
     a, b, c = [_buffer(name, (n,), dtype, data_alignment=alignment) for name, alignment in zip("abc", alignments)]
     annotations = {"coalesced_width": tirx.IntImm("int32", 4)} if constraint == "width" else {}
     loop = _parallel((n,), lambda i: tirx.BufferStore(c, a[i] + b[i], [i]), annotations)
-    layout = {"layout_map": {a.data: tilelang.layout.Layout((n,), lambda i: i)}} if constraint == "layout" else {}
+    layout = {"layout_map": {a: tilelang.layout.Layout((n,), lambda i: i)}} if constraint == "layout" else {}
     return kernel(_vf(loop, threads), buffers=[a, b, c], annotations=layout)
 
 
@@ -165,16 +165,16 @@ def test_ownership_component_boundaries(boundary):
 @pytest.mark.parametrize(
     "strides,dtype,offset,width",
     [(stride, dtype, 0, None) for stride in [(32, 1), (256, 1), (64, 2), (256, 2)] for dtype in ["int8", "float16", "float32", "int64"]]
-    + [((256, 1), "float16", offset, 4 if offset == 1 else 1) for offset in [0, 1, 4, 256]]
+    + [((256, 1), "float16", offset, 4 if offset == 1 else 2) for offset in [0, 1, 4, 256]]
     + [((1, 32), "float32", 0, 8)],
 )
 def test_ownership_physical_accesses(strides, dtype, offset, width):
     a, c = [_buffer(name, dtype=dtype, strides=strides, elem_offset=offset) for name in "ac"]
     body = _parallel((32, 32), lambda i, j: tirx.BufferStore(c, a[i, j] + tirx.const(1, dtype), [i, j]))
     lowered = _check(kernel(_vf(body), buffers=[a, c]), width, lower=True)
-    # For padded half rows, widths 1/2 have equal entry service; width 1 is
-    # the first improving trial. More instructions need not repeat the whole
-    # completion latency. Odd offsets have unknown partial-store cost.
+    # For padded half rows, width 2 packs half elements into b32 and avoids
+    # paying the two-cycle issue floor for separate b16 instructions at width 1.
+    # Odd offsets have unknown partial-store cost.
     # Transposed float accesses can group beyond vectorization width=1.
     if width == 8:
         assert not any(loop.kind == tirx.ForKind.VECTORIZED for loop in nodes(lowered, tirx.For))
@@ -369,7 +369,7 @@ def test_ownership_lowered_tail_coverage(n, threads):
 
 
 @pytest.mark.parametrize("kind", [tirx.ForKind.SERIAL, tirx.ForKind.UNROLLED])
-@pytest.mark.parametrize("copies,start,width", [(1, 0, 8), (4, 3, 4), (32, 0, 2)])
+@pytest.mark.parametrize("copies,start,width", [(1, 0, 8), (4, 3, 4), (32, 0, 4)])
 def test_ownership_enclosing_copy_multiplicity(kind, copies, start, width):
     a = _buffer("a", strides=(1, 32))
     f = _buffer("f", scope="local.fragment")
@@ -380,7 +380,8 @@ def test_ownership_enclosing_copy_multiplicity(kind, copies, start, width):
     actual = _infer(kernel(_vf(seq(compute, repeated)), buffers=[a, f, c]))
     explicit = _infer(kernel(_vf(seq(compute, *(copy(f, c) for _ in range(copies)))), buffers=[a, f, c]))
     # Increasing stores changes the best producer layout: ignoring the outer
-    # execution count would choose width 8 for every instance.
+    # execution count would choose width 8 for every instance. The issue floor
+    # keeps width 2 from improving on width 4 even with 32 copies.
     for mod in (actual, explicit):
         _assert_ownership(_layouts(mod)[0], 1024, 128, width)
     with actual["main"].attrs["target"]:

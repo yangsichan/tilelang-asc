@@ -20,10 +20,13 @@
  * or resource/response backpressure, and ideal downstream optimization. It
  * does not reproduce avoidable compiler scheduling stalls or infer queueing
  * from resident warp count. Independent instructions share the publishing
- * pipeline: their entry service times add, while completion paths overlap.
+ * pipeline: each reserves max(instruction issue interval, entry service time),
+ * while completion paths overlap. This combined cadence does not model a
+ * separately queued dispatcher or finite outstanding-instruction limits.
  * The caller must separate dependent stages and serial invocations. This is
- * an ideal UB component, not total VF time; instruction supply, arithmetic
- * and register capacity are outside its scope. It is independent of TIR.
+ * an ideal UB component, not total VF time; additional instruction supply,
+ * arithmetic and register capacity are outside its scope. It is independent
+ * of TIR.
  *
  * Inactive accesses cost zero. Invalid geometry is rejected; partial stores
  * retain their geometry but have unknown latency until RMW is modeled.
@@ -39,6 +42,10 @@ namespace tvm::tl::ascend::costmodel::simtvf {
 // Ideal entry publishing cadence with no resource stalls. Consecutive
 // requests can feed consecutive cycles; b64 does not restart the pipeline.
 inline constexpr int kDav3510UbEntryIssueCycles = 1;
+// Reference minimum spacing of active LDS/STS instructions (b32 and b64).
+// Separate from entry grants and issue-to-completion latency. Measured with
+// independent one-warp bursts on dav-3510; does not include queue backpressure.
+inline constexpr int kDav3510UbInstructionIssueCycles = 2;
 
 // Request geometry shared by IR access extraction and physical request packing.
 struct SimtUbGeometry {
@@ -98,7 +105,8 @@ struct SimtUbInstructionAccess {
 };
 struct SimtUbInstructionCost : SimtUbInstructionFeatures {
   CycleEstimate estimated_latency;
-  // Entry publishing occupancy, distinct from issue-to-completion latency.
+  // Combined issue/entry publishing reservation, distinct from completion
+  // latency: max(instruction issue interval, entries * entry issue interval).
   CycleEstimate service_cycles;
 };
 // Ideal issue-to-completion latency: reference instruction path plus serial

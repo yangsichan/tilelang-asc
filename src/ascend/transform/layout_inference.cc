@@ -26,8 +26,9 @@
 
 #include "arith/ir_mutator_with_analyzer.h"
 #include "arith/ir_visitor_with_analyzer.h"
-#include "ascend/layout/pto_parallel_layout.h"
 #include "ascend/costmodel/simtvf/analysis/ownership_effect.h"
+#include "ascend/layout/pto_parallel_layout.h"
+#include "ascend/op/ascend_mte_plan.h"
 #include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
 #include "ascend/target_utils.h"
@@ -55,6 +56,10 @@
 namespace tvm {
 namespace tl {
 namespace ascend {
+
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_layout_diagnostics", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_enable_ub_ownership", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_enable_ub_padding", Bool);
 
 using namespace tirx;
 using namespace ffi;
@@ -552,6 +557,125 @@ public:
     }
   };
 
+  bool diagnostics_enabled = false;
+  bool enable_ub_ownership = true;
+  bool enable_ub_padding = true;
+  Array<Map<String, ffi::Any>> diagnostics;
+
+  void RecordLayoutDiagnostic(
+      const char *stage, int component, const LayoutMap &layouts,
+      const std::optional<costmodel::simtvf::OwnershipEffect> &effect,
+      const Buffer &buffer = Buffer(), int64_t period = 0,
+      const char *status = "evaluated") {
+    if (!diagnostics_enabled)
+      return;
+    Map<String, ffi::Any> record;
+    record.Set("stage", String(stage));
+    record.Set("component", Integer(component));
+    record.Set("status", String(status));
+    // Bump when padding eligibility/hint diagnostics change. A source grep
+    // cannot establish which shared library the board process actually loaded.
+    record.Set("padding_analysis_version", Integer(3));
+    record.Set("ownership_enabled", Integer(enable_ub_ownership ? 1 : 0));
+    record.Set("padding_enabled", Integer(enable_ub_padding ? 1 : 0));
+    record.Set("dma_cost", String("not_modeled"));
+    record.Set("address_compute_cost", String("not_modeled"));
+    record.Set("synchronization_cost", String("not_modeled"));
+    record.Set("allocation_estimate_method",
+               String("sum_round_up_32B_without_alias_reuse"));
+    if (buffer.defined()) {
+      record.Set("buffer", buffer->name);
+      record.Set("period_elements", Integer(period));
+      if (period > 0) {
+        record.Set(
+            "period_rows",
+            Integer(period / buffer->shape.back().as<IntImmNode>()->value));
+        record.Set("padding_bytes", Integer(32));
+      }
+    }
+    for (bool aligned : {false, true}) {
+      auto size = PaddingFootprint(layouts, aligned);
+      auto native = PaddingFootprint(LayoutMap(), aligned);
+      String key =
+          aligned ? "estimated_ub_allocation_bytes" : "ub_storage_bytes";
+      if (size)
+        record.Set(key, Integer(*size));
+      if (native)
+        record.Set(aligned ? "estimated_ub_native_allocation_bytes"
+                           : "ub_native_storage_bytes",
+                   Integer(*native));
+      if (size && native)
+        record.Set(aligned ? "estimated_ub_extra_allocation_bytes"
+                           : "ub_extra_storage_bytes",
+                   Integer(*size - *native));
+    }
+    Array<Map<String, ffi::Any>> buffers;
+    for (const auto &b : padding_allocations_) {
+      if (!layouts.count(b))
+        continue;
+      Map<String, ffi::Any> item;
+      item.Set("buffer", b->name);
+      item.Set("layout", String(layouts[b]->DebugOutput()));
+      item.Set("logical_shape", b->shape);
+      item.Set("physical_shape", layouts[b]->OutputShape());
+      auto byte_size =
+          [&](const Array<PrimExpr> &shape) -> std::optional<int64_t> {
+        int64_t size = b->dtype.bytes();
+        for (const auto &extent : shape) {
+          const auto *n = extent.as<IntImmNode>();
+          if (!n || n->value <= 0 || size <= 0 ||
+              n->value > std::numeric_limits<int64_t>::max() / size)
+            return std::nullopt;
+          size *= n->value;
+        }
+        return size;
+      };
+      auto original = byte_size(b->shape);
+      auto physical = byte_size(layouts[b]->OutputShape());
+      if (original && physical) {
+        int64_t bytes = std::max(*original, *physical);
+        item.Set("native_bytes", Integer(*original));
+        item.Set("physical_bytes", Integer(bytes));
+        item.Set("extra_bytes", Integer(bytes - *original));
+      }
+
+      if (auto pad = TryExtractAscendPeriodicPadding(layouts[b], b)) {
+        item.Set("period_elements", Integer(pad->period));
+        item.Set(
+            "period_rows",
+            Integer(pad->period / b->shape.back().as<IntImmNode>()->value));
+        item.Set("padding_bytes", Integer(pad->padding * b->dtype.bytes()));
+      }
+      buffers.push_back(item);
+    }
+    record.Set("buffers", buffers);
+    record.Set("cost_scope",
+               String(std::string(stage).rfind("padding_", 0) == 0
+                          ? "padding_scored_ops_only_invariant_ops_excluded"
+                      : component == -1 ? "function_simt_ub_only"
+                                        : "component_simt_ub_only"));
+    if (std::string(stage).rfind("padding_", 0) == 0) {
+      record.Set("invariant_ops_cost", String("excluded_common_term_not_zero"));
+      record.Set("outer_phase_limit", Integer(1024));
+    }
+    record.Set("cost_known",
+               Integer(effect && effect->ub_access.estimated_latency ? 1 : 0));
+    if (effect) {
+      const auto &cost = effect->ub_access;
+      record.Set("instructions", Integer(cost.instructions));
+      record.Set("requests", Integer(cost.requests));
+      record.Set("entries", Integer(cost.entries));
+      record.Set("partial", Integer(cost.partial));
+      if (cost.estimated_latency)
+        record.Set("estimated_latency_cycles",
+                   FloatImm(DataType::Float(64), *cost.estimated_latency));
+      if (cost.service_cycles)
+        record.Set("service_cycles",
+                   FloatImm(DataType::Float(64), *cost.service_cycles));
+    }
+    diagnostics.push_back(record);
+  }
+
   LayoutInferenceResult Run() {
     // Basic consistency check: infer_list_ and thread_index_vec_ should have
     // the same size
@@ -702,7 +826,9 @@ public:
     ICHECK(infer_list_.size() == thread_index_vec_.size())
         << "infer_list_ and thread_index_vec_ size mismatch";
     for (int i = 0; i < infer_list_.size(); i++) {
-      TileOperator base_infer = std::move(infer_list_[i]);
+      // Final diagnostics below still need the solved operators. Reading the
+      // loop annotations must not consume entries in infer_list_.
+      const TileOperator &base_infer = infer_list_[i];
       auto thread_index = thread_index_vec_[i];
 
       // Check if base_infer is valid
@@ -739,6 +865,15 @@ public:
       pto_simd_parallel_roots.insert(root.get());
     }
 
+    if (diagnostics_enabled) {
+      std::vector<int> all;
+      for (int i = 0; i < infer_list_.size(); ++i)
+        all.push_back(i);
+      RecordLayoutDiagnostic("final", -1, layout_map,
+                             costmodel::simtvf::AnalyzeOwnershipEffect(
+                                 infer_list_, all, thread_bounds_vec_,
+                                 layout_map, ownership_outer_loops_));
+    }
     return {layout_map, for_map, predicate_map, padding_guard_map,
             pto_simd_parallel_roots};
   }
@@ -761,6 +896,26 @@ public:
     // Shared C++ decision point: "pto" in keys selects the PTO codegen and
     // the SIMD_VF lane layout path (see tilelang/ascend/target.py).
     target_is_pto_ = TargetIsPTO(target_);
+    PostOrderVisit(f->body, [&](const ObjectRef &node) {
+      if (const auto *loop = node.as<ForNode>()) {
+        if (auto stages = loop->annotations.Get("num_stages")) {
+          const auto *count = stages.value().as<IntImmNode>();
+          padding_dma_versioned_ |= !count || count->value > 1;
+        }
+        padding_dma_versioned_ |=
+            loop->annotations.count("software_pipeline_stage") != 0;
+      }
+      if (const auto *block = node.as<SBlockNode>()) {
+        // Materialized ring axes turn full tiles into selected-plane regions.
+        // Do not promise a full-tile descriptor before that contract exists.
+        padding_dma_versioned_ |=
+            block->annotations.count("tl.buffer_versions_map") != 0 ||
+            block->annotations.count("tl.buffer_version_mode") != 0;
+        for (const auto &buffer : block->alloc_buffers)
+          if (buffer.scope() == "shared" || buffer.scope() == "shared.dyn")
+            padding_allocations_.push_back(buffer);
+      }
+    });
     for (const auto &param : f->params)
       if (!param.dtype().is_handle())
         ownership_uniform_vars_.insert(param.get());
@@ -1555,6 +1710,8 @@ private:
   std::vector<std::unique_ptr<arith::Analyzer>> analyzer_vec_;
   L0SFBindings l0_sf_bindings_;
   Target target_;
+  std::vector<Buffer> padding_allocations_;
+  bool padding_dma_versioned_{false};
   std::unordered_set<const VarNode *> ownership_unknown_uses_;
   std::unordered_set<const VarNode *> ownership_uniform_vars_;
   std::unordered_set<int> ownership_excluded_ops_;
@@ -1788,10 +1945,14 @@ private:
           ops, members, thread_bounds_vec_, layouts, ownership_outer_loops_);
     };
     auto best_effect = analyze(native_ops, native_layouts);
+    RecordLayoutDiagnostic("ownership_before", members.front(), native_layouts,
+                           best_effect);
     // Unknown costs cannot justify changing the native plan. The model owns
     // latency composition and comparison; this pass owns attempts and adoption.
     if (!best_effect)
       return std::nullopt;
+    // A regular cross-row stride does not prohibit legal redistribution.
+    // Evaluate ownership candidates before searching physical padding.
     std::optional<OwnershipSelection> best;
     int max_width = MaxOwnershipWidth(members, native_ops);
     for (int width = 1;; width *= 2) {
@@ -1814,6 +1975,9 @@ private:
       if (width == max_width)
         break;
     }
+    RecordLayoutDiagnostic("ownership_after", members.front(),
+                           best ? best->outcome.layout_map : native_layouts,
+                           best_effect);
     DLOG(INFO) << "[UB ownership] estimated_latency="
                << *best_effect->ub_access.estimated_latency
                << " requests=" << best_effect->ub_access.requests
@@ -1968,7 +2132,7 @@ private:
         }
       }
       ICHECK(has_best) << "no available layout found" << '\n';
-      if (ownership_eligible.count(members.front())) {
+      if (enable_ub_ownership && ownership_eligible.count(members.front())) {
         auto improved = TryImproveUbOwnership(
             members, layout_map, strict_layout_map, best_infer_list,
             best_layout_map, *cost_model);
@@ -1982,6 +2146,379 @@ private:
                  << best_infer_root << " cost model " << cost_model->Name()
                  << " output: mem=" << best_cost.mem
                  << " regs=" << best_cost.regs;
+    }
+    if (enable_ub_padding)
+      TryImproveUbPadding(layout_map);
+  }
+
+  // Use the same SIMT UB budget as AutoSchedule (248 KiB less 32 KiB
+  // thread context). Sum every allocation, including materialized versions,
+  // rather than assuming lifetime reuse. Unknown sizes retain native storage.
+  std::optional<int64_t> PaddingFootprint(const LayoutMap &layouts,
+                                          bool aligned = true) const {
+    constexpr int64_t kLimit = (248 - 32) * 1024;
+    int64_t total = 0;
+    for (const auto &buffer : padding_allocations_) {
+      if (!is_zero(buffer->elem_offset) || !buffer->strides.empty())
+        return std::nullopt;
+      int64_t bytes = buffer->dtype.bytes();
+      if (bytes <= 0)
+        return std::nullopt;
+      auto shape = layouts.count(buffer) ? layouts[buffer]->OutputShape()
+                                         : buffer->shape;
+      for (const auto &extent : shape) {
+        const auto *size = extent.as<IntImmNode>();
+        if (!size || size->value <= 0 || size->value > kLimit / bytes)
+          return std::nullopt;
+        bytes *= size->value;
+      }
+      int64_t original_bytes = buffer->dtype.bytes();
+      for (const auto &extent : buffer->shape) {
+        const auto *size = extent.as<IntImmNode>();
+        if (!size || size->value <= 0 || size->value > kLimit / original_bytes)
+          return std::nullopt;
+        original_bytes *= size->value;
+      }
+      // Existing layouts may describe a repeated sub-tile; lowering reserves
+      // its replicas as well. Never undercount the original storage footprint.
+      bytes = std::max(bytes, original_bytes);
+      // The standard Ascend pipeline calls MergeUBAllocations(align_bytes=32).
+      // Ordinary UB (shared/shared.dyn) has no stronger scope alignment in
+      // merge_ub_common.h. That planner aligns allocation starts and the arena
+      // end, and may reuse alias-compatible buffers. Sum rounded sizes here
+      // as a conservative no-reuse estimate, not the final arena footprint.
+      // buffer->data_alignment is not used by that allocation planner.
+      constexpr int64_t alignment = 32;
+      total +=
+          aligned ? ((bytes + alignment - 1) / alignment) * alignment : bytes;
+      if (total > kLimit)
+        return std::nullopt;
+    }
+    return total;
+  }
+
+  // Physical padding never reruns inference or changes the solved fragment,
+  // reducer or loop ownership. Unsupported operators may remain in a component
+  // only when they provably do not touch the storage being padded.
+  bool IsPaddingScoredOp(int member) const {
+    const auto *loop = infer_list_[member].as<ParallelOpNode>();
+    if (const auto *copy = infer_list_[member].as<CopyNode>()) {
+      if (!ownership_simt_copies_.count(member))
+        return false;
+      loop = copy->par_op_.get();
+    }
+    return loop && !loop->HasReducerUpdates() &&
+           loop->GetLoopLayout().defined();
+  }
+
+  bool PaddingOpTouches(int member, const Buffer &buffer) const {
+    bool touches = false;
+    PostOrderVisit(infer_list_stmt_[member], [&](const ObjectRef &node) {
+      if (const auto *load = node.as<BufferLoadNode>())
+        touches |= load->buffer->data.same_as(buffer->data);
+      if (const auto *store = node.as<BufferStoreNode>())
+        touches |= store->buffer->data.same_as(buffer->data);
+      if (const auto *var = node.as<VarNode>())
+        touches |= var == buffer->data.get();
+    });
+    return touches;
+  }
+
+  bool IsPaddingGmUbCopy(int member) const {
+    const auto *copy = infer_list_[member].as<CopyNode>();
+    if (!copy || ownership_simt_copies_.count(member))
+      return false;
+    auto ub = [](const Buffer &buffer) {
+      return buffer.scope() == "shared" || buffer.scope() == "shared.dyn";
+    };
+    return (copy->src.scope() == "global" && ub(copy->dst)) ||
+           (ub(copy->src) && copy->dst.scope() == "global");
+  }
+
+  bool CanChangeUbPadding(const std::vector<int> &members) {
+    for (int member : members) {
+      if (ownership_excluded_ops_.count(member))
+        return false;
+      const auto *copy = infer_list_[member].as<CopyNode>();
+      if (copy && !ownership_simt_copies_.count(member)) {
+        // GM<->UB may touch the candidate and needs the existing argument
+        // checks plus per-candidate descriptor validation. Other directions,
+        // e.g. L0C->UB, are permitted only as unchanged operations: the later
+        // storage-isolation check rejects any candidate that they touch.
+        if (IsPaddingGmUbCopy(member) && !CanChangeUbOwnership({member}, false))
+          return false;
+        continue;
+      }
+      if (!IsPaddingScoredOp(member))
+        continue; // Candidate-specific storage isolation is checked below.
+      const auto *loop = infer_list_[member].as<ParallelOpNode>();
+      if (copy) {
+        loop = copy->par_op_.get();
+        if (!copy->annotations.empty() || copy->dst_block.defined() ||
+            copy->src->dtype != copy->dst->dtype ||
+            (!IsFragmentBuffer(copy->src) && !IsFragmentBuffer(copy->dst)))
+          return false;
+        // Unlike ownership, preserve the already inferred partial-copy plan.
+        // Constant extents and uniform offsets are required; actual offsets
+        // are evaluated over every enclosing serial phase by the cost model.
+        for (const auto &ranges : {copy->src_range, copy->dst_range})
+          for (const auto &range : ranges) {
+            const auto *size = range->extent.as<IntImmNode>();
+            if (!size || size->value <= 0 ||
+                !IsOwnershipUniformExpr(range->min,
+                                        ownership_outer_loops_[member]))
+              return false;
+          }
+      } else if (!simt_loops_.count(loop->GetRoot().get())) {
+        return false;
+      }
+      const auto *threads = thread_bounds_vec_[member]->extent.as<IntImmNode>();
+      if (!threads || threads->value <= 0)
+        return false;
+      for (const auto &var : loop->GetLoopVars()) {
+        const auto *size = var->dom->extent.as<IntImmNode>();
+        if (!size || size->value <= 0 || !is_zero(var->dom->min))
+          return false;
+      }
+      bool legal = true;
+      auto access = [&](const Buffer &buffer, const Array<PrimExpr> &indices) {
+        if (buffer->dtype.lanes() != 1 || buffer->dtype.bits() < 8 ||
+            indices.size() != buffer->shape.size())
+          legal = false;
+        // Fragment layouts are immutable here, including user annotations.
+        if (!IsFragmentBuffer(buffer) && !CanChangeBufferOwnership(buffer))
+          legal = false;
+        for (const auto &index : indices)
+          PostOrderVisit(index, [&](const ObjectRef &node) {
+            if (node.as<BufferLoadNode>() || node.as<CallNode>())
+              legal = false;
+          });
+      };
+      PostOrderVisit(loop->GetRoot(), [&](const ObjectRef &node) {
+        if (const auto *load = node.as<BufferLoadNode>())
+          access(load->buffer, load->indices);
+        if (const auto *store = node.as<BufferStoreNode>())
+          access(store->buffer, store->indices);
+        if (node.as<CallNode>())
+          legal = false;
+        if (node.as<StmtNode>() && !node.as<ForNode>() &&
+            !node.as<BufferStoreNode>() && !node.as<SeqStmtNode>())
+          legal = false;
+        if (const auto *nested = node.as<ForNode>();
+            nested && nested->kind != ForKind::kParallel)
+          legal = false;
+      });
+      if (!legal)
+        return false;
+    }
+    return true;
+  }
+
+  void TryImproveUbPadding(LayoutMap &layouts) {
+    // Cover the whole storage/fragment component. Score supported SIMT users;
+    // candidate-specific isolation proves that omitted operators are unchanged.
+    // Do not change the solved ownership here.
+    UnionFind<int> uf;
+    std::unordered_map<const VarNode *, int> first_user;
+    for (int i = 0; i < infer_list_.size(); ++i) {
+      uf.MakeSet(i);
+      PostOrderVisit(infer_list_stmt_[i], [&](const ObjectRef &node) {
+        const VarNode *data = nullptr;
+        if (const auto *load = node.as<BufferLoadNode>())
+          data = load->buffer->data.get();
+        if (const auto *store = node.as<BufferStoreNode>())
+          data = store->buffer->data.get();
+        if (const auto *var = node.as<VarNode>(); var && var->dtype.is_handle())
+          data = var;
+        if (data) {
+          auto [it, inserted] = first_user.emplace(data, i);
+          if (!inserted)
+            uf.Union(i, it->second);
+        }
+      });
+    }
+    std::unordered_map<int, std::vector<int>> components;
+    for (int i = 0; i < infer_list_.size(); ++i)
+      components[uf.Find(i)].push_back(i);
+    for (const auto &[root, members] : components) {
+      if (!CanChangeUbPadding(members))
+        continue;
+      std::vector<int> scored;
+      for (int member : members)
+        if (IsPaddingScoredOp(member))
+          scored.push_back(member);
+      if (scored.empty())
+        continue;
+      std::vector<costmodel::simtvf::SimtUbStride> strides;
+      auto best = costmodel::simtvf::AnalyzeOwnershipEffect(
+          infer_list_, scored, thread_bounds_vec_, layouts,
+          ownership_outer_loops_, &strides, true);
+      RecordLayoutDiagnostic("padding_before", root, layouts, best);
+      if (!best) {
+        RecordLayoutDiagnostic("padding_skipped", root, layouts, best, Buffer(),
+                               0, "unknown_baseline_cost");
+        continue;
+      }
+      if (strides.empty())
+        RecordLayoutDiagnostic("padding_skipped", root, layouts, best, Buffer(),
+                               0, "no_regular_active_lane_stride");
+      const LayoutMap unpadded = layouts;
+      std::vector<std::pair<const BufferNode *, int64_t>> tried;
+      std::vector<std::pair<const BufferNode *, int64_t>> seen_hints;
+      for (const auto &stride : strides) {
+        const Buffer &buffer = stride.buffer;
+        auto hint = std::make_pair(buffer.get(), stride.elements);
+        if (std::find(seen_hints.begin(), seen_hints.end(), hint) !=
+            seen_hints.end())
+          continue;
+        seen_hints.push_back(hint);
+        RecordLayoutDiagnostic("padding_stride_hint", root, layouts, best,
+                               buffer, 0, "regular_active_lane_stride_found");
+        // Omitted reduction/initialization/opaque operations are a common,
+        // unchanged term, not a zero-cost estimate. Never pad their storage:
+        // their UB/scratch lowering is not modeled by this comparison.
+        bool invariant = true;
+        for (int member : members) {
+          if (IsPaddingScoredOp(member) || IsPaddingGmUbCopy(member))
+            continue;
+          invariant &= !PaddingOpTouches(member, buffer);
+        }
+        if (!invariant) {
+          RecordLayoutDiagnostic("padding_buffer_rejected", root, layouts, best,
+                                 buffer, 0,
+                                 "unmodeled_operator_accesses_storage");
+          continue;
+        }
+        const char *rejection = nullptr;
+        if (buffer->shape.size() < 2)
+          rejection = "buffer_rank_less_than_two";
+        else if (unpadded.count(buffer))
+          rejection = "existing_physical_layout";
+        else if (!CanChangeBufferOwnership(buffer))
+          rejection = "unsupported_metadata_alias_annotation_or_unknown_use";
+        else if (!buffer->strides.empty() || !is_zero(buffer->elem_offset))
+          rejection = "non_dense_or_nonzero_offset";
+        else if (std::none_of(
+                     padding_allocations_.begin(), padding_allocations_.end(),
+                     [&](const Buffer &b) { return b.same_as(buffer); }))
+          rejection = "buffer_not_in_padding_allocations";
+        if (rejection) {
+          RecordLayoutDiagnostic("padding_buffer_rejected", root, layouts, best,
+                                 buffer, 0, rejection);
+          continue;
+        }
+        int64_t columns = buffer->shape.back().as<IntImmNode>()->value;
+        if (columns <= 0 || stride.elements < columns ||
+            stride.elements % columns) {
+          RecordLayoutDiagnostic("padding_buffer_rejected", root, layouts, best,
+                                 buffer, 0,
+                                 "stride_is_not_positive_whole_rows");
+          continue;
+        }
+        int bytes = buffer->dtype.bytes();
+        if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) {
+          RecordLayoutDiagnostic("padding_buffer_rejected", root, layouts, best,
+                                 buffer, 0, "unsupported_element_width");
+          continue;
+        }
+        // Enumerate up to one warp of padding phases. Periods are multiples
+        // of the observed row step, including 8*s and 16*s. Score actual
+        // addresses: starting offsets and other users need not share a phase.
+        for (int64_t phases = 1; phases <= 32; ++phases) {
+          int64_t period = stride.elements * phases;
+          auto key = std::make_pair(buffer.get(), period);
+          if (std::find(tried.begin(), tried.end(), key) != tried.end())
+            continue;
+          tried.push_back(key);
+          constexpr int64_t padding = 32;
+          int64_t elements = 1;
+          for (const auto &extent : buffer->shape)
+            elements *= extent.as<IntImmNode>()->value;
+          if (period >= elements) {
+            RecordLayoutDiagnostic("padding_candidate", root, layouts, best,
+                                   buffer, period, "rejected_no_internal_hole");
+            continue;
+          }
+          if (!PaddingFootprint(layouts)) {
+            RecordLayoutDiagnostic(
+                "padding_candidate", root, layouts, std::nullopt, buffer,
+                period, "rejected_unknown_or_excess_baseline_capacity");
+            continue;
+          }
+          Array<IterVar> vars;
+          PrimExpr linear = 0;
+          for (size_t dim = 0; dim < buffer->shape.size(); ++dim) {
+            Var index("ub_padding_i" + std::to_string(dim));
+            vars.push_back(IterVar(Range::FromMinExtent(0, buffer->shape[dim]),
+                                   index, IterVarType::kDataPar));
+            linear = linear * buffer->shape[dim] + index;
+          }
+          Layout candidate(vars, {linear + floordiv(linear, Integer(period)) *
+                                               Integer(padding / bytes)});
+          if (!candidate->DetectInjective()->errors.empty()) {
+            RecordLayoutDiagnostic("padding_candidate", root, layouts,
+                                   std::nullopt, buffer, period,
+                                   "rejected_noninjective");
+            continue;
+          }
+          LayoutMap trial = layouts;
+          trial.Set(buffer, candidate);
+          if (!PaddingFootprint(trial)) {
+            RecordLayoutDiagnostic("padding_candidate", root, trial,
+                                   std::nullopt, buffer, period,
+                                   "rejected_capacity_or_unknown_allocation");
+            continue;
+          }
+          bool dma_legal = true;
+          for (int member : members) {
+            const auto *copy = infer_list_[member].as<CopyNode>();
+            if (!IsPaddingGmUbCopy(member))
+              continue;
+            bool load = copy->dst.same_as(buffer);
+            if (!load && !copy->src.same_as(buffer))
+              continue;
+            const Buffer &gm = load ? copy->src : copy->dst;
+            if (padding_dma_versioned_ || trial.count(gm) ||
+                !TryPlanPeriodicPaddingDMA(
+                    buffer, load ? copy->dst_range : copy->src_range, candidate,
+                    gm, load ? copy->src_range : copy->dst_range,
+                    analyzer_vec_[member].get())) {
+              dma_legal = false;
+              break;
+            }
+          }
+          if (!dma_legal) {
+            RecordLayoutDiagnostic("padding_candidate", root, trial,
+                                   std::nullopt, buffer, period,
+                                   "rejected_dma");
+            continue;
+          }
+          auto effect = costmodel::simtvf::AnalyzeOwnershipEffect(
+              infer_list_, scored, thread_bounds_vec_, trial,
+              ownership_outer_loops_, nullptr, true);
+          // Compare unrounded storage on ties: allocator rounding can hide
+          // the savings of a longer period. Native storage wins equal costs.
+          bool smaller = *PaddingFootprint(trial, false) <
+                         *PaddingFootprint(layouts, false);
+          bool accepted =
+              effect &&
+              (costmodel::simtvf::IsBetterOwnership(*effect, *best) ||
+               (!costmodel::simtvf::IsBetterOwnership(*best, *effect) &&
+                smaller));
+          RecordLayoutDiagnostic(
+              "padding_candidate", root, trial, effect, buffer, period,
+              accepted ? "accepted_at_step" : "not_better_or_unknown_cost");
+          if (accepted) {
+            layouts = std::move(trial);
+            best = std::move(effect);
+            DLOG(INFO) << "[UB padding] buffer=" << buffer->name
+                       << " period=" << period << " padding_bytes=" << padding
+                       << " estimated_latency="
+                       << *best->ub_access.estimated_latency;
+          }
+        }
+      }
+      RecordLayoutDiagnostic("padding_after", root, layouts, best);
     }
   }
 
@@ -2044,7 +2581,8 @@ private:
    * remain with the existing scheduler and do not change this legality rule.
    * At least one SIMT access must touch UB for the component to be scored.
    */
-  bool CanChangeUbOwnership(const std::vector<int> &members) {
+  bool CanChangeUbOwnership(const std::vector<int> &members,
+                            bool require_simt_ub = true) {
     arith::Analyzer analyzer;
     bool has_ub = false;
     for (int member : members) {
@@ -2216,7 +2754,7 @@ private:
           return false;
       }
     }
-    return has_ub;
+    return has_ub || !require_simt_ub;
   }
 };
 
@@ -2292,10 +2830,25 @@ public:
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = ParallelLoopFuserSkipSimdVF::Fuse(f->body);
     BufferUseDefCollector collector;
+    collector.diagnostics_enabled =
+        tvm::transform::PassContext::Current()
+            ->GetConfig<Bool>("tl.ascend_layout_diagnostics", Bool(false))
+            .value();
+    collector.enable_ub_ownership =
+        tvm::transform::PassContext::Current()
+            ->GetConfig<Bool>("tl.ascend_enable_ub_ownership", Bool(true))
+            .value();
+    collector.enable_ub_padding =
+        tvm::transform::PassContext::Current()
+            ->GetConfig<Bool>("tl.ascend_enable_ub_padding", Bool(true))
+            .value();
     collector.Collect(f);
     auto result = collector.Run();
     LayoutInferencer substituter(result, &analyzer);
     fptr->body = substituter.VisitStmt(f->body);
+    if (collector.diagnostics_enabled)
+      f = WithAttr(std::move(f), "tl.ascend_layout_diagnostics",
+                   collector.diagnostics);
     return f;
   }
 

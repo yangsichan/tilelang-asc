@@ -155,6 +155,8 @@ AnalyzeSimtUbInstruction(const SimtUbLaneAddresses &addresses, int bytes,
 // Response stages overlap within this service model. An inactive instruction
 // costs zero; a partial store keeps its features but has unknown latency
 // because the required read-modify-write dependency is not modeled.
+// The issue interval floor limits the supply of subsequent instructions; it
+// does not add a second cycle to the first instruction's completion latency.
 std::optional<SimtUbInstructionCost>
 EstimateSimtUbInstructionLatency(const SimtUbLaneAddresses &addresses,
                                  int bytes, bool store) {
@@ -174,8 +176,11 @@ EstimateSimtUbInstructionLatency(const SimtUbLaneAddresses &addresses,
   const auto &instruction = store ? kDav3510StsCost : kDav3510LdsCost;
   // The base includes the first entry; charge only additional entry issues.
   double publish_cycles = (features->entries - 1) * kDav3510UbEntryIssueCycles;
+  // Reserve the instruction issue slot even when its single entry takes only
+  // one cycle. b64 pays this floor once per instruction, not per request.
   result.service_cycles =
-      double(features->entries) * kDav3510UbEntryIssueCycles;
+      std::max(double(kDav3510UbInstructionIssueCycles),
+               double(features->entries) * kDav3510UbEntryIssueCycles);
   result.estimated_latency =
       AddCycles(EstimateInstructionCycles(instruction, 1), publish_cycles);
   return result;

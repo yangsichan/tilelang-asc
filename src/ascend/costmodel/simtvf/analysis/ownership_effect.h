@@ -43,16 +43,31 @@ struct OwnershipEffect {
   SimtUbAccessCost ub_access;
 };
 
+// Regular positive strides between consecutive active lanes' addresses in the
+// locally lowered, unpadded access. Active lane IDs need not be adjacent (for
+// example replica-zero lanes 0 and 16 after a collective). These are candidate
+// hints, not legality or profitability decisions; score with the original mask.
+struct SimtUbStride {
+  tirx::Buffer buffer;
+  int64_t elements;
+};
+
 // The input is an already legal candidate; this function does not select
 // ownership, modify operators, or write annotations. Unknown access geometry
 // returns nullopt. Parallel operators and inferred SIMT copies are evaluated
 // over their enclosing loop domains, indexed by operator like thread_bounds.
 // The caller checks uniform execution and loop/copy legality. DMA boundaries
 // are not part of the SIMT cost component; pipeline overlap is not modeled.
+// Padding callers may enumerate_outer_indices: varying serial indices are
+// substituted for every invocation (at most 1024), with a separate pipeline
+// drain per invocation. Unresolved or larger domains return unknown. The
+// default preserves ownership's invariant-access contract and scoring.
 std::optional<OwnershipEffect> AnalyzeOwnershipEffect(
     const std::vector<TileOperator> &operators, const std::vector<int> &members,
     const std::vector<Range> &thread_bounds, const LayoutMap &layouts,
-    const std::vector<std::vector<tirx::For>> &outer_loops);
+    const std::vector<std::vector<tirx::For>> &outer_loops,
+    std::vector<SimtUbStride> *strides = nullptr,
+    bool enumerate_outer_indices = false);
 
 // Compare estimated latency only. Missing estimates and ties retain the
 // current candidate. Request geometry is handled by the UB model.

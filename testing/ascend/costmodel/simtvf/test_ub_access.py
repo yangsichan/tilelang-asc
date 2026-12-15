@@ -10,6 +10,33 @@ def analyze(addresses, width=4, store=False):
     return {str(k): int(v) for k, v in result.items()}
 
 
+@pytest.mark.parametrize("width", [1, 2, 4, 8])
+@pytest.mark.parametrize("row_stride", [1, 2, 16])
+def test_periodic_row_padding(width, row_stride):
+    period = row_stride * 32
+    padding = (8 - period * width % 16) % 16
+    addresses = [lane * period * width for lane in range(32)]
+    padded = [address + lane * padding for lane, address in enumerate(addresses)]
+    before = analyze(addresses, width)
+    after = analyze(padded, width)
+    assert after["requests"] == before["requests"]
+    assert after["entries"] == (4 if width == 8 else 2)
+    assert after["entries"] < before["entries"]
+
+
+@pytest.mark.parametrize("columns,native_entries,padded_entries", [(32, 32, 8), (34, 2, 2), (40, 8, 8)])
+def test_sparse_column_store_fixed_32b_padding(columns, native_entries, padded_entries):
+    addresses = [r * columns * 4 for r in range(32)]
+    # One selected column: permuting lanes cannot change the native group
+    # concentration. Padding changes the physical addresses themselves.
+    assert analyze(addresses, store=True)["entries"] == native_entries
+    assert analyze(list(reversed(addresses)), store=True)["entries"] == native_entries
+    padded = [address + (r // 8) * 32 for r, address in enumerate(addresses)]
+    result = analyze(padded, store=True)
+    assert result["entries"] == padded_entries
+    assert result["partial"] == 0  # Each lane writes a complete aligned f32.
+
+
 @pytest.mark.parametrize(
     "width,stride,entries,partial,requests",
     [
@@ -172,14 +199,57 @@ def test_independent_instructions_overlap_completion_paths(store):
     assert many["estimated_latency"] < 16 * single["estimated_latency"]
 
 
+@pytest.mark.parametrize("store,base", [(False, 27), (True, 20)])
+@pytest.mark.parametrize("count", [1, 8, 32])
+def test_two_cycle_instruction_issue_floor(store, base, count):
+    # Same-address b32: one entry per instruction, but two cycles between
+    # instruction starts. Single-instruction completion stays unchanged.
+    result = batch([([0] * 32, 4, count)], store)
+    assert result["instructions"] == count
+    assert result["entries"] == count
+    assert result["service_cycles"] == 2 * count
+    assert result["estimated_latency"] == base + (count - 1) * 2
+
+
+@pytest.mark.parametrize("store,base", [(False, 27), (True, 20)])
+@pytest.mark.parametrize("width,step,entries", [(4, 512, 32), (8, 512, 64), (8, 8, 4)])
+def test_entry_bound_instructions_keep_their_existing_cadence(store, base, width, step, entries):
+    count = 8
+    result = batch([([step * lane for lane in range(32)], width, count)], store)
+    assert result["entries"] == count * entries
+    assert result["service_cycles"] == count * entries
+    assert result["estimated_latency"] == base + count * entries - 1
+
+
+@pytest.mark.parametrize("store,base", [(False, 27), (True, 20)])
+def test_b64_broadcast_pays_one_instruction_issue_floor(store, base):
+    result = batch([([0] * 32, 8, 8)], store)
+    assert result["instructions"] == 8
+    assert result["entries"] == 16
+    assert result["service_cycles"] == 16
+    assert result["estimated_latency"] == base + 1 + 7 * 2
+
+
 @pytest.mark.parametrize("store", [False, True])
 def test_equal_work_narrow_access_can_beat_b64(store):
     # Same 256 bytes: one b64 warp versus two independent b32 warps.
     wide = batch([([8 * lane for lane in range(32)], 8, 1)], store)
     narrow = batch([([4 * lane for lane in range(32)], 4, 2)], store)
     assert narrow["instructions"] == 2 * wide["instructions"]
-    assert narrow["service_cycles"] < wide["service_cycles"]
+    # Both reserve four cycles: two b32 issue slots versus four b64 entries.
+    assert narrow["service_cycles"] == wide["service_cycles"] == 4
     assert narrow["estimated_latency"] < wide["estimated_latency"]
+
+
+@pytest.mark.parametrize("store,base", [(False, 27), (True, 20)])
+def test_mixed_batch_applies_issue_floor_per_instruction_not_per_batch(store, base):
+    one_entry = ([0] * 32, 4, 1)
+    four_entries = ([8 * lane for lane in range(32)], 8, 1)
+    result = batch([one_entry, four_entries, one_entry], store)
+    assert result["instructions"] == 3
+    assert result["entries"] == 6
+    assert result["service_cycles"] == 2 + 4 + 2
+    assert result["estimated_latency"] == base + 6
 
 
 @pytest.mark.parametrize("store", [False, True])
