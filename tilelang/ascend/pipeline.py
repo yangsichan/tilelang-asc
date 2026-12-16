@@ -14,6 +14,8 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
     should_force_let_inline,
 )
 
+from tilelang.contrib import bisheng
+
 from . import transform as ascend_transform
 from .target import target_is_pto
 
@@ -33,6 +35,18 @@ def allow_autoschedule(pass_ctx=None) -> bool:
         pass_ctx = tilelang.transform.get_pass_context()
     return pass_ctx.config.get(tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE, True)
 
+
+def allow_auto_l2_cache(pass_ctx=None) -> bool:
+    """Whether the Ascend AutoL2Cache pass should run for this pass context.
+
+    Ascend-owned: TL_ENABLE_AUTO_L2_CACHE only exists when the Ascend backend is
+    compiled in. This is the only place the option is read: the pass is opt-in
+    because it changes the L2 cache operand of the generated DMA instructions.
+    """
+    if pass_ctx is None:
+        pass_ctx = tilelang.transform.get_pass_context()
+    # PassContext may hand the value back as a TVM object; callers want a bool.
+    return bool(pass_ctx.config.get(tilelang.PassConfigKey.TL_ENABLE_AUTO_L2_CACHE, False))
 
 def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.BindTarget(target)(mod)
@@ -109,6 +123,12 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # them to ascend_fill_l1 after scheduling, which codegen emits as
     # asc_fill_l1. Must run before AutoSchedule.
     mod = ascend_transform.AscendInsertOOBPadding()(mod)
+
+    # Choose the L2 cache mode of each DMA copy from its access pattern while
+    # the copies are still semantic and their regions are final: the OOB clamp
+    # is done and scheduling has not lowered them to DMA intrinsics yet.
+    if allow_auto_l2_cache(pass_ctx=pass_ctx):
+        mod = ascend_transform.AutoL2Cache(bisheng.get_target_npu_arch(target))(mod)
 
     if auto_schedule_enabled:
         mod = ascend_transform.NormalizeControlFlowForSchedule()(mod)
