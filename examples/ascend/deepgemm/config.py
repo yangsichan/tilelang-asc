@@ -93,10 +93,14 @@ def use_grouped_fp8_schedule(d: GemmDesc) -> bool:
         d.gemm_type == GemmType.MGroupedContiguousWithPsumLayout
         and d.a_dtype == d.b_dtype == "float8_e4m3fn"
         and d.major_a == d.major_b == Major.K
-        and d.cd_dtype == "bfloat16" and d.epilogue_kind == "identity" and not d.acc
-        and d.num_cores == 28 and d.compiled_dims == "nk"
+        and d.cd_dtype == "bfloat16"
+        and d.epilogue_kind == "identity"
+        and not d.acc
+        and d.num_cores == 28
+        and d.compiled_dims == "nk"
         and (d.n, d.k) == (4096, 1536)
-        and d.output_alignment == 0 and d.outer_stride_d % 16 == 0
+        and d.output_alignment == 0
+        and d.outer_stride_d % 16 == 0
     )
 
 
@@ -105,11 +109,24 @@ def select_gemm_config(d: GemmDesc) -> GemmConfig:
     if use_grouped_fp8_schedule(d):
         # Size the buffers for a full tile. Neither M nor G enters the JIT key.
         return GemmConfig(
-            block_m=256, block_n=256, block_k=256, mad_m=256, mad_n=128, mad_k=128,
-            num_l1_stages=3, num_l0_stages=2, num_epilogue_stages=1,
-            num_l1_sf_stages=2, sf_k_blocks=6, num_blocks=d.num_cores, direct_store=True, adaptive_n=True,
+            block_m=256,
+            block_n=256,
+            block_k=256,
+            mad_m=256,
+            mad_n=128,
+            mad_k=128,
+            num_l1_stages=3,
+            num_l0_stages=2,
+            num_epilogue_stages=1,
+            num_l1_sf_stages=2,
+            sf_k_blocks=6,
+            num_blocks=d.num_cores,
+            direct_store=True,
+            adaptive_n=True,
             # NORMAL_FV loads and NOTALLOC_CLEAN stores, as in _heuristics.pyx.
-            l2_ctrl_a=0, l2_ctrl_b=0, l2_ctrl_store_cd=4,
+            l2_ctrl_a=0,
+            l2_ctrl_b=0,
+            l2_ctrl_store_cd=4,
         )
     return _select_gemm_config(d, GemmConfig)
 

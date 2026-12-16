@@ -169,9 +169,7 @@ def _build_kernel(
                 tail = tiles % config.num_blocks
                 # Only pair cores when the tail fits in one half-width wave
                 # and saves at least 10% of the busiest core's MAD work.
-                split_wave = T.alloc_var(
-                    "int32", init=T.Select((full_waves < 5) & (tail > 0) & (tail <= pairs), full_waves, -1)
-                )
+                split_wave = T.alloc_var("int32", init=T.Select((full_waves < 5) & (tail > 0) & (tail <= pairs), full_waves, -1))
             scheduler.init(block_idx)
             while scheduler.valid():
                 if batched:

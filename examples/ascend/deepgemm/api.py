@@ -27,8 +27,14 @@ import torch
 
 from . import epilogue as epilogue_ops
 from .config import (
-    GemmDesc, GemmType, Major, ceil_div, execution_config, select_gemm_config,
-    select_transform_sf_config, use_grouped_fp8_schedule,
+    GemmDesc,
+    GemmType,
+    Major,
+    ceil_div,
+    execution_config,
+    select_gemm_config,
+    select_transform_sf_config,
+    use_grouped_fp8_schedule,
 )
 from .kernels import build_bf16_gemm, build_fp8_gemm
 from .kernels.common import MK_ALIGNMENT
@@ -381,8 +387,12 @@ def _prepare_scales(desc, sfa, sfb, recipe, *, grouped_layout=None, disable_ue8m
     m_grouped = desc.gemm_type == GemmType.MGroupedContiguousWithPsumLayout
     k_grouped = desc.gemm_type == GemmType.KGroupedContiguousWithPsumLayout
     if (
-        use_grouped_fp8_schedule(desc) and recipe == (1, 1, 32) and not disable_ue8m0_cast
-        and sfa.dtype == sfb.dtype == torch.float32 and sfa.is_contiguous() and sfb.is_contiguous()
+        use_grouped_fp8_schedule(desc)
+        and recipe == (1, 1, 32)
+        and not disable_ue8m0_cast
+        and sfa.dtype == sfb.dtype == torch.float32
+        and sfa.is_contiguous()
+        and sfb.is_contiguous()
     ):
         _check_sf_layout(sfa, desc.m, desc.k, 1, 32, None)
         _check_sf_layout(sfb, desc.n, desc.k, 1, 32, desc.num_groups)
