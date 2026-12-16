@@ -159,6 +159,8 @@ def get_bisheng_compile_options(
     result = ["-O2", "-fPIC", "-std=c++20", "-mllvm", "-cce-aicore-dcpreload-args=false"]
     if resolved_arch:
         result.append(f"--npu-arch={resolved_arch}")
+    if resolved_arch in ("dav-9201", "dav-9202", "dav-920r1", "dav-920r2"):
+        result.append("-D__BISHENG_CCEC__")
     result.extend(normalize_options(options))
     return result
 

@@ -2,16 +2,21 @@
 
 #include <stdio.h>
 
-#include "acl/acl.h"
+// clang-format off
+// acl/acl.h must come after the simt_api headers: acl_rt.h defines
+// `struct dim3`, which conflicts with `using dim3 = cce::dim3` from
+// simt_api/common_functions.h on dav-9201/9202.
 #include "c_api/asc_simd.h"
 #include "simt_api/asc_bf16.h"
 #include "simt_api/asc_fp16.h"
 #include "simt_api/asc_fp8.h"
 #include "simt_api/asc_simt.h"
+#include "acl/acl.h"
 #include "tl_templates/ascend/ascend_fp8.h"
 #include "tl_templates/ascend/numeric_limits.h"
 #include "tl_templates/ascend/reduce.h"
 #include "tl_templates/ascend/simd_inst.h"
+// clang-format on
 
 // Use standard unsigned types instead of macros to avoid conflicts with system
 // headers
