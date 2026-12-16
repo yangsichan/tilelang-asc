@@ -73,6 +73,11 @@ def _build_kernel(
         GemmType.KGroupedContiguousWithPsumLayout: T.AscendKGroupedTileScheduler,
     }[gemm_type]
     scheduler_kwargs = dict(block_m=BLOCK_M, block_n=BLOCK_N, num_cores=config.num_blocks, shape_m=shape_m, shape_n=shape_n)
+    if config.adaptive_n:
+        assert m_grouped and BLOCK_M == MK_ALIGNMENT and BLOCK_N == 2 * MAD_N
+        assert n % BLOCK_N == 0 and config.num_blocks % 2 == 0
+        pairs = config.num_blocks // 2
+        assert n // BLOCK_N > pairs  # The first nonempty wave always runs wide.
     if num_groups is not None:
         scheduler_kwargs["num_groups"] = num_groups
     if k_grouped:
@@ -134,8 +139,8 @@ def _build_kernel(
                 {
                     l1a: config.num_l1_stages,
                     l1b: config.num_l1_stages,
-                    l1_sfa: (config.num_l1_sf_stages, "write_counter"),
-                    l1_sfb: (config.num_l1_sf_stages, "write_counter"),
+                    l1_sfa: config.num_l1_sf_stages,
+                    l1_sfb: config.num_l1_sf_stages,
                     l0a: config.num_l0_stages,
                     l0b: config.num_l0_stages,
                     epilogue_ub: epilogue_versions,
@@ -155,6 +160,16 @@ def _build_kernel(
             T.set_mmad_direction("n")
             if accumulate:
                 T.set_atomic("add", out_dtype)
+            if config.adaptive_n:
+                # Aligned group starts make the last end sufficient, including
+                # empty groups and allocations with extra trailing padding.
+                scheduled_m = T.ceildiv(grouped_layout[num_groups - 1], BLOCK_M)
+                tiles = scheduled_m * (n // BLOCK_N)
+                full_waves = tiles // config.num_blocks
+                tail = tiles % config.num_blocks
+                # Only pair cores when the tail fits in one half-width wave
+                # and saves at least 10% of the busiest core's MAD work.
+                split_wave = T.alloc_var("int32", init=T.Select((full_waves < 5) & (tail > 0) & (tail <= pairs), full_waves, -1))
             scheduler.init(block_idx)
             while scheduler.valid():
                 if batched:
@@ -169,38 +184,49 @@ def _build_kernel(
                     group_idx = 0
                 effective_k = eff_shape_k if k_grouped else shape_k
                 num_k_blocks = T.ceildiv(effective_k, BLOCK_K)
-                m_idx, n_idx, actual_m, actual_n = scheduler.tile()
-                for k_block_idx in range(num_k_blocks):
-                    k_within_chunk = k_block_idx % config.sf_k_blocks
-                    local_k_idx = k_block_idx * BLOCK_K
-                    k_idx = (k_idx_base if k_grouped else 0) + local_k_idx
-                    actual_k = T.min(effective_k - local_k_idx, BLOCK_K)
+                if config.adaptive_n:
+                    m_idx, tile_n, actual_m, _ = scheduler.tile()
+                    split_n = scheduler.current_iter == split_wave
+                    n_idx = tile_n + T.Select(split_n, (block_idx % 2) * MAD_N, 0)
+                    actual_n = T.Select(split_n, MAD_N, BLOCK_N)
+                else:
+                    m_idx, n_idx, actual_m, actual_n = scheduler.tile()
+                # Each scale load owns one L1 slot until all K blocks in
+                # the chunk have consumed it, including a short final chunk.
+                for chunk in range(T.ceildiv(num_k_blocks, config.sf_k_blocks)):
+                    first_block = chunk * config.sf_k_blocks
+                    chunk_start = first_block * BLOCK_K
+                    chunk_k = T.min(effective_k - chunk_start, config.sf_k_blocks * BLOCK_K)
+                    sf_pair_idx = (sf_idx_base if k_grouped else 0) + chunk_start // MX_SF_DIVISOR
+                    chunk_sf_pairs = T.ceildiv(chunk_k, MX_SF_DIVISOR)
                     with T.Task():
-                        copy_a(a_operand, l1a, m_idx, k_idx, actual_m, actual_k, batch_idx)
-                        copy_b(b_operand, l1b, n_idx, k_idx, actual_n, actual_k, group_idx if m_grouped else batch_idx)
-                    if k_within_chunk == 0:
-                        sf_pair_idx = (sf_idx_base if k_grouped else 0) + local_k_idx // MX_SF_DIVISOR
-                        chunk_sf_pairs = T.ceildiv(T.min(effective_k - local_k_idx, config.sf_k_blocks * BLOCK_K), MX_SF_DIVISOR)
+                        copy_sfa(gm_sfa, l1_sfa, m_idx, sf_pair_idx, actual_m, chunk_sf_pairs, batch_idx)
+                        copy_sfb(gm_sfb, l1_sfb, n_idx, sf_pair_idx, actual_n, chunk_sf_pairs, group_idx if m_grouped else batch_idx)
+                    for k_within_chunk in range(T.ceildiv(chunk_k, BLOCK_K)):
+                        k_block_idx = first_block + k_within_chunk
+                        local_k_idx = k_block_idx * BLOCK_K
+                        k_idx = (k_idx_base if k_grouped else 0) + local_k_idx
+                        actual_k = T.min(effective_k - local_k_idx, BLOCK_K)
                         with T.Task():
-                            copy_sfa(gm_sfa, l1_sfa, m_idx, sf_pair_idx, actual_m, chunk_sf_pairs, batch_idx)
-                            copy_sfb(gm_sfb, l1_sfb, n_idx, sf_pair_idx, actual_n, chunk_sf_pairs, group_idx if m_grouped else batch_idx)
-                    compute_k_block(
-                        l1a,
-                        l1b,
-                        l0a,
-                        l0b,
-                        l0c,
-                        k_block_idx,
-                        num_k_blocks,
-                        actual_m,
-                        actual_n,
-                        actual_k,
-                        l1_sfa=l1_sfa,
-                        l1_sfb=l1_sfb,
-                        l0_sfa=l0_sfa,
-                        l0_sfb=l0_sfb,
-                        k_within_chunk=k_within_chunk,
-                    )
+                            copy_a(a_operand, l1a, m_idx, k_idx, actual_m, actual_k, batch_idx)
+                            copy_b(b_operand, l1b, n_idx, k_idx, actual_n, actual_k, group_idx if m_grouped else batch_idx)
+                        compute_k_block(
+                            l1a,
+                            l1b,
+                            l0a,
+                            l0b,
+                            l0c,
+                            k_block_idx,
+                            num_k_blocks,
+                            actual_m,
+                            actual_n,
+                            actual_k,
+                            l1_sfa=l1_sfa,
+                            l1_sfb=l1_sfb,
+                            l0_sfa=l0_sfa,
+                            l0_sfb=l0_sfb,
+                            k_within_chunk=k_within_chunk,
+                        )
                 store_output(
                     l0c,
                     epilogue_ub,
@@ -219,6 +245,10 @@ def _build_kernel(
                     gm_bias=gm_bias,
                     bias_ub=bias_ub if epilogue_kind == "bias" else None,
                 )
+                if config.adaptive_n:
+                    # Keep the 28-tile stride. Adjacent cores visit the same
+                    # parent tile only on the last wave, taking opposite halves.
+                    scheduler.core_id[0] = T.Select(scheduler.current_iter + 1 == split_wave, block_idx // 2, block_idx)
                 scheduler.next_block()
             if accumulate:
                 T.set_atomic_none()

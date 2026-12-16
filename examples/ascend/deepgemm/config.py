@@ -6,7 +6,7 @@ import enum
 from dataclasses import dataclass, replace
 
 import tilelang  # noqa: F401  # Register the native library directory.
-from tilelang_deepgemm_heuristics import select_gemm_config as _select_gemm_config
+import tilelang_deepgemm_heuristics as _heuristics
 
 
 class Major(enum.Enum):
@@ -84,11 +84,56 @@ class GemmConfig:
     resident_a: bool = False
     resident_b: bool = False
     resident_sf: bool = False
+    adaptive_n: bool = False  # Allow two cores to split a full N tile at runtime.
+
+
+def use_grouped_fp8_schedule(d: GemmDesc) -> bool:
+    """950PR schedule with dynamic M and group count for aligned NT inputs."""
+    return (
+        d.gemm_type == GemmType.MGroupedContiguousWithPsumLayout
+        and d.a_dtype == d.b_dtype == "float8_e4m3fn"
+        and d.major_a == d.major_b == Major.K
+        and d.cd_dtype == "bfloat16"
+        and d.epilogue_kind == "identity"
+        and not d.acc
+        and d.num_cores == 28
+        and d.compiled_dims == "nk"
+        and (d.n, d.k) == (4096, 1536)
+        and d.output_alignment == 0
+        and d.outer_stride_d % 16 == 0
+    )
 
 
 def select_gemm_config(d: GemmDesc) -> GemmConfig:
-    """Return the DeepGEMM-Ascend heuristic result before applying execution limits."""
-    return _select_gemm_config(d, GemmConfig)
+    """Select a schedule before applying execution limits."""
+    if use_grouped_fp8_schedule(d):
+        if hasattr(_heuristics, "validate_gemm_desc"):
+            _heuristics.validate_gemm_desc(d)
+        else:
+            # Older TileLang wheels only expose validation through the full search.
+            _heuristics.select_gemm_config(d, GemmConfig)
+        # Size the buffers for a full tile. Neither M nor G enters the JIT key.
+        return GemmConfig(
+            block_m=256,
+            block_n=256,
+            block_k=256,
+            mad_m=256,
+            mad_n=128,
+            mad_k=128,
+            num_l1_stages=3,
+            num_l0_stages=2,
+            num_epilogue_stages=1,
+            num_l1_sf_stages=2,
+            sf_k_blocks=6,
+            num_blocks=d.num_cores,
+            direct_store=True,
+            adaptive_n=True,
+            # NORMAL_FV loads and NOTALLOC_CLEAN stores, as in _heuristics.pyx.
+            l2_ctrl_a=0,
+            l2_ctrl_b=0,
+            l2_ctrl_store_cd=4,
+        )
+    return _heuristics.select_gemm_config(d, GemmConfig)
 
 
 def execution_config(d: GemmDesc, config: GemmConfig) -> GemmConfig:
