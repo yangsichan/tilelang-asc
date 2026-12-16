@@ -14,7 +14,7 @@ template <> struct vec<half> {
   using type = vector_f16;
 };
 
-#if (__NPU_ARCH__ == 3510)
+#if (__NPU_ARCH__ == 3510) || (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
 template <> struct vec<bfloat16_t> {
   using type = vector_bf16;
 };
