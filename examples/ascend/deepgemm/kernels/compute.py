@@ -52,7 +52,9 @@ def make_compute(config, major_a, major_b, *, blockscaled=False, operand_bits=8)
                     for n_mad_tile_idx in T.Unroll(num_mad_n_tiles, explicit=True):
                         n_mad_idx = n_mad_tile_idx * MAD_N
                         if n_mad_idx < actual_n:
-                            eff_mad_n = clamp(actual_n - n_mad_idx, 0, MAD_N)
+                            # Adaptive N selects one or two complete MADs. Keep
+                            # the L0 scale extent static for either width.
+                            eff_mad_n = MAD_N if config.adaptive_n else clamp(actual_n - n_mad_idx, 0, MAD_N)
                             load_mad_n = align_up(eff_mad_n, 256 // operand_bits) if blockscaled and major_b == Major.MN else eff_mad_n
                             for k_mad_tile_idx in T.serial(
                                 T.ceildiv(aligned_k, MAD_K),
