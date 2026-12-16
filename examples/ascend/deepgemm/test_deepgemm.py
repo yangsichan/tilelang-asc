@@ -1,12 +1,14 @@
 """Numerical checks for DeepGEMM schedulers and scale conversion."""
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
 import tilelang.testing
 
 from . import api
+from .config import GemmDesc, GemmType, select_gemm_config
 
 
 def _input(shape, seed):
@@ -18,6 +20,29 @@ def _packed_scales(rows, k):
     exponent = (torch.arange(k // 32)[:, None] + torch.arange(rows)[None, :]) % 5 - 2
     packed = ((127 + exponent[::2]) | ((127 + exponent[1::2]) << 8)).to(torch.int16)
     return packed.npu(), (2.0**exponent.T).repeat_interleave(32, dim=1)
+
+
+def test_grouped_fp8_config_validation():
+    desc = GemmDesc(
+        m=1024,
+        n=4096,
+        k=1536,
+        a_dtype="float8_e4m3fn",
+        b_dtype="float8_e4m3fn",
+        cd_dtype="bfloat16",
+        gemm_type=GemmType.MGroupedContiguousWithPsumLayout,
+        num_groups=1,
+        num_cores=28,
+    )
+    # Zero outer strides denote tightly packed operands and remain valid.
+    assert select_gemm_config(desc).adaptive_n
+    with pytest.raises(ValueError, match="m, n, k, and num_cores must be positive"):
+        select_gemm_config(replace(desc, m=0))
+    with pytest.raises(ValueError, match="require positive num_groups"):
+        select_gemm_config(replace(desc, num_groups=0))
+    for stride in ("outer_stride_a", "outer_stride_b"):
+        with pytest.raises(ValueError, match="operand strides must be nonnegative"):
+            select_gemm_config(replace(desc, **{stride: -1}))
 
 
 @tilelang.testing.requires_ascend

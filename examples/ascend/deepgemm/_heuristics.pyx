@@ -814,12 +814,9 @@ cdef inline GemmConfig select_gemm_config_impl(GemmDesc d, GemmDtype dtype):
     return config
 
 
-def select_gemm_config(desc, config_type):
-    """Convert Python metadata once, run the native search, and box one result."""
-    cdef GemmDesc d
-    cdef GemmDtype dtype
-    cdef GemmConfig c
-    d = GemmDesc(
+cdef inline GemmDesc parse_gemm_desc(object desc, GemmDtype* dtype):
+    """Convert and validate the metadata shared by all GEMM schedules."""
+    cdef GemmDesc d = GemmDesc(
         m=desc.m,
         n=desc.n,
         k=desc.k,
@@ -854,9 +851,21 @@ def select_gemm_config(desc, config_type):
     if is_k_grouped(d.gemm_type) and d.expected_k <= 0:
         raise ValueError("K-grouped GEMMs require positive expected_k")
 
-    dtype = get_gemm_dtype(desc)
+    dtype[0] = get_gemm_dtype(desc)
+    return d
 
-    c = select_gemm_config_impl(d, dtype)
+
+def validate_gemm_desc(desc):
+    """Validate a descriptor without running the candidate search."""
+    cdef GemmDtype dtype
+    parse_gemm_desc(desc, &dtype)
+
+
+def select_gemm_config(desc, config_type):
+    """Convert Python metadata once, run the native search, and box one result."""
+    cdef GemmDtype dtype
+    cdef GemmDesc d = parse_gemm_desc(desc, &dtype)
+    cdef GemmConfig c = select_gemm_config_impl(d, dtype)
     if c.block_m == 0:
         raise AssertionError(f"No legal GEMM configuration for {desc}")
     return config_type(

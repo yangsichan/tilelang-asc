@@ -6,7 +6,7 @@ import enum
 from dataclasses import dataclass, replace
 
 import tilelang  # noqa: F401  # Register the native library directory.
-from tilelang_deepgemm_heuristics import select_gemm_config as _select_gemm_config
+import tilelang_deepgemm_heuristics as _heuristics
 
 
 class Major(enum.Enum):
@@ -107,6 +107,11 @@ def use_grouped_fp8_schedule(d: GemmDesc) -> bool:
 def select_gemm_config(d: GemmDesc) -> GemmConfig:
     """Select a schedule before applying execution limits."""
     if use_grouped_fp8_schedule(d):
+        if hasattr(_heuristics, "validate_gemm_desc"):
+            _heuristics.validate_gemm_desc(d)
+        else:
+            # Older TileLang wheels only expose validation through the full search.
+            _heuristics.select_gemm_config(d, GemmConfig)
         # Size the buffers for a full tile. Neither M nor G enters the JIT key.
         return GemmConfig(
             block_m=256,
@@ -128,7 +133,7 @@ def select_gemm_config(d: GemmDesc) -> GemmConfig:
             l2_ctrl_b=0,
             l2_ctrl_store_cd=4,
         )
-    return _select_gemm_config(d, GemmConfig)
+    return _heuristics.select_gemm_config(d, GemmConfig)
 
 
 def execution_config(d: GemmDesc, config: GemmConfig) -> GemmConfig:
