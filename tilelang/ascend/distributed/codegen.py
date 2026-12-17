@@ -1,4 +1,4 @@
-"""Ascend950 mesh and MC2 AOT export, separate from the ordinary JIT ABI."""
+"""Ascend 950 JIT code generation for explicit AIV communication and MC2."""
 
 from dataclasses import dataclass
 from math import prod
@@ -9,10 +9,11 @@ from tvm import tirx
 
 from tilelang.ascend.transform.distributed_mc2 import verify_mc2_protocol
 from tilelang.ascend.transform.distributed import has_distributed_calls
-from tilelang.ascend.transform.distributed_v3 import prepare_v3
-from tilelang.backend.module import create_backend_context
+from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
+from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
+from tilelang.engine.param import CompiledArtifact
 from tilelang.env import TILELANG_TEMPLATE_PATH
 
 
@@ -35,12 +36,25 @@ class DistributedSource:
     lanes: int = 1
 
 
-def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_ub_mem_mesh") -> DistributedSource:
-    """Export a V3 mesh or MC2 kernel with a backend-owned launch record."""
+@dataclass(kw_only=True)
+class DistributedArtifact(CompiledArtifact):
+    """Split IR plus the static communication plan. No group, stream or device buffers."""
+
+    communication: DistributedSource
+
+
+def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_comm") -> DistributedSource:
+    """Inspect JIT source and communication requirements without compiling a device image."""
+    context = create_backend_context("ascend", None, "distributed")
+    return lower_distributed(func, context, backend=backend).communication
+
+
+def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: str) -> DistributedArtifact:
+    """Lower once using the caller's target and pass context."""
     if not isinstance(func, tirx.PrimFunc):
         raise ValueError("Expected one distributed PrimFunc")
     mc2 = {"mc2_aicpu_ts": "aicpu_ts", "mc2_ccu": "ccu"}.get(backend)
-    if not mc2 and backend != "aiv_ub_mem_mesh":
+    if not mc2 and backend != "aiv_comm":
         raise ValueError(f"Unknown distributed backend: {backend}")
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
     world = prod(shape)
@@ -50,12 +64,11 @@ def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_ub_mem_mesh") -> D
     if not has_distributed_calls(func):
         raise ValueError("Expected a distributed kernel with communication operations")
 
-    context = create_backend_context("ascend", None, "auto")
     with context.target:
-        _, device, _, _, _ = lower_to_host_device_ir(func, context)
+        host, device, params, target, target_host = lower_to_host_device_ir(func, context)
         device = _prepare_device_codegen_mod(device)
         if len(device.functions) != 1:
-            raise ValueError("Distributed AOT requires one split device kernel")
+            raise ValueError("Distributed JIT requires one split device kernel")
         [(gvar, kernel)] = device.functions.items()
         window_params, remote_params = set(), set()
         signals, zeros = set(), set()
@@ -100,21 +113,22 @@ def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_ub_mem_mesh") -> D
             kernel = kernel.with_attr("tl.distributed.mc2", mc2)
             protocols, lanes = (), 1
         else:
-            kernel, protocols, plan, lanes = prepare_v3(kernel)
+            kernel, protocols, plan, lanes = prepare_aiv_comm(kernel)
             if not plan:
-                raise ValueError("Expected a mesh communication operation")
+                raise ValueError("Expected an explicit AIV communication operation")
 
         build = tvm.get_global_func("target.source.tilelang_ascend_distributed_mesh")
-        source = str(build(tvm.IRModule({gvar: kernel}), world))
+        device = tvm.IRModule({gvar: kernel})
+        kernel_source = str(build(device, world))
         blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
         if mc2:
-            source = f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n" + source
+            kernel_source = f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n" + kernel_source
         else:
             if "ub_ctp" in protocols:
-                source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + source
-            source = source.replace("ascend_gemm_l1<", "tl::dist_v3::GemmConservative<")
-    return DistributedSource(
-        source=source,
+                kernel_source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + kernel_source
+            kernel_source = kernel_source.replace("ascend_gemm_l1<", "tl::dist_v3::GemmConservative<")
+    source = DistributedSource(
+        source=kernel_source,
         symbol=str(kernel.attrs["global_symbol"]),
         device_params=tuple(param.name for param in kernel.params),
         window_params=tuple(sorted(window_params)),
@@ -122,25 +136,26 @@ def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_ub_mem_mesh") -> D
         blocks=blocks,
         mesh_shape=shape,
         remote_params=tuple(sorted(remote_params)),
-        mixed="__mix__(1, 2)" in source,
+        mixed="__mix__(1, 2)" in kernel_source,
         protocols=protocols,
         plan=plan,
         signal_params=tuple(i for i, param in enumerate(kernel.params) if param in signals),
         zero_params=tuple(i for i, param in enumerate(kernel.params) if param in zeros),
         lanes=lanes,
     )
+    return DistributedArtifact(host, device, params, kernel_source, target=target, target_host=target_host, communication=source)
 
 
-def compile_device(artifact: DistributedSource, *, path_target=None) -> bytearray:
+def compile_device(artifact: DistributedSource) -> bytearray:
     """Compile a dav-3510 AIBIN against the selected CANN SDK."""
     home = bisheng.get_cann_home()
     sdk = Path(home)
     headers = sdk / "asc" / "include"
     comm_headers = headers / "comm_api" / "aicore"
     version = bisheng.get_cann_version(home)
-    if artifact.backend == "aiv_ub_mem_mesh":
+    if artifact.backend == "aiv_comm":
         if not home or not any(version == v or version.startswith(v + ".") for v in ("9.1.0", "9.2.1")):
-            raise RuntimeError("V3 mesh compilation requires CANN 9.1.0 or 9.2.1")
+            raise RuntimeError("Compiling AIV communication kernels requires CANN 9.1.0 or 9.2.1")
     elif artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
         if not (headers / "adv_api" / "hccl" / "hccl.h").is_file():
             raise RuntimeError("MC2 requires the selected CANN SDK Hccl device API")
@@ -185,5 +200,4 @@ def compile_device(artifact: DistributedSource, *, path_target=None) -> bytearra
         artifact.source,
         npu_arch="dav-3510",
         options=options,
-        path_target=path_target,
     )

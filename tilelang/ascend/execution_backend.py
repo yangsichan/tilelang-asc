@@ -21,6 +21,8 @@ ASCEND_EXECUTION_BACKENDS = [
         wrap_callable=maybe_wrap_host_profile,
     ),
     ExecutionBackendSpec("cython"),
+    # AIV communication and MC2 images have a launch record supplied by the communication runtime.
+    ExecutionBackendSpec("distributed"),
 ]
 
 # PTO prefers tvm_ffi -- it is listed first, so execution_backend="auto"

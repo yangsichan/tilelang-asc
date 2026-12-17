@@ -1,13 +1,11 @@
 """EP8 expanded MXFP8 dispatch and BF16 combine with a shared-expert bias."""
 
-from pathlib import Path
-
 import torch
 import torch.distributed as dist
 
 import ep8_routes as routes
 from ep8_bench import initialize, paired, sync
-from ep8_transport import Transport, load_exchanges
+from ep8_transport import Transport, compile_exchanges
 
 N, K, H, E = 64, 6, 5120, 384
 
@@ -151,7 +149,7 @@ def run(args):
     group = dist.new_group(backend="hccl")
     dist.barrier(group)
     torch.npu.synchronize()
-    tr = Transport(group, load_exchanges(Path("ep8_kernels")))
+    tr = Transport(group, compile_exchanges())
     try:
         tile = TileEP(tr, x, ids, weights)
         sync()

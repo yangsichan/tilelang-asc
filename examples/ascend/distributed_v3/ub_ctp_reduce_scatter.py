@@ -2,45 +2,54 @@
 
 import numpy as np
 
+import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
 
 WIDTH = 64
 
 
-@T.prim_func
-def reduce_scatter(
-    X: T.Tensor((4, WIDTH), "float32"),
-    Inbox: T.Tensor((2, WIDTH), "float32"),
-    Y: T.Tensor((2, WIDTH), "float32"),
-):
-    with T.Kernel(1, mesh=(2,)) as (rank, bx):
-        local = T.alloc_shared((2, WIDTH), "float32")
-        received = T.alloc_shared((2, WIDTH), "float32")
-        total = T.alloc_shared((2, WIDTH), "float32")
-        peer = 1 - rank
-        ch = T.channel(peer, protocol="ub_ctp")
+@tilelang.jit(target="ascend", execution_backend="distributed")
+def ub_ctp_reduce_scatter():
+    @T.prim_func
+    def reduce_scatter(
+        X: T.Tensor((4, WIDTH), "float32"),
+        Inbox: T.Tensor((2, WIDTH), "float32"),
+        Y: T.Tensor((2, WIDTH), "float32"),
+    ):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            local = T.alloc_shared((2, WIDTH), "float32")
+            received = T.alloc_shared((2, WIDTH), "float32")
+            total = T.alloc_shared((2, WIDTH), "float32")
+            peer = 1 - rank
+            ch = T.channel(peer, protocol="ub_ctp")
 
-        # Start both local MTE2 loads before submitting the peer reads.
-        T.copy(X[rank, :], local[0, :])
-        T.copy(X[rank + 2, :], local[1, :])
+            # Start both local MTE2 loads before submitting the peer reads.
+            T.copy(X[rank, :], local[0, :])
+            T.copy(X[rank + 2, :], local[1, :])
 
-        # Rank 0 reduces rows 0 and 2. Rank 1 reduces rows 1 and 3.
-        T.read(ch, T.remote(X[rank, :], peer=peer), Inbox[0, :], commit=False)
-        T.read(ch, T.remote(X[rank + 2, :], peer=peer), Inbox[1, :], commit=False)
-        T.commit(ch)
-        T.drain(ch)
-        T.copy(Inbox, received)
+            # Rank 0 reduces rows 0 and 2. Rank 1 reduces rows 1 and 3.
+            T.read(ch, T.remote(X[rank, :], peer=peer), Inbox[0, :], commit=False)
+            T.read(ch, T.remote(X[rank + 2, :], peer=peer), Inbox[1, :], commit=False)
+            T.commit(ch)
+            T.drain(ch)
+            T.copy(Inbox, received)
 
-        T.ascend_set_flag("MTE2_V", 0)
-        T.ascend_wait_flag("MTE2_V", 0)
-        with T.SimdVF():
-            for i in T.serial(2):
-                value = T.simd.vadd(T.simd.vld(local[i, 0]), T.simd.vld(received[i, 0]))
-                T.simd.vsts(total[i, 0], value)
-        T.ascend_set_flag("V_MTE3", 0)
-        T.ascend_wait_flag("V_MTE3", 0)
-        T.copy(total, Y)
+            T.ascend_set_flag("MTE2_V", 0)
+            T.ascend_wait_flag("MTE2_V", 0)
+            with T.SimdVF():
+                for i in T.serial(2):
+                    value = T.simd.vadd(T.simd.vld(local[i, 0]), T.simd.vld(received[i, 0]))
+                    T.simd.vsts(total[i, 0], value)
+            T.ascend_set_flag("V_MTE3", 0)
+            T.ascend_wait_flag("V_MTE3", 0)
+            T.copy(total, Y)
+
+    return reduce_scatter
+
+
+# Keep the PrimFunc available to callers that inspect the generated code.
+reduce_scatter = ub_ctp_reduce_scatter.get_tir()
 
 
 def check(ctx, kernel):
@@ -61,4 +70,4 @@ def check(ctx, kernel):
 if __name__ == "__main__":
     from _mesh_example import run_example
 
-    run_example(reduce_scatter, check)
+    run_example(ub_ctp_reduce_scatter, check)

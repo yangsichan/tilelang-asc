@@ -1,5 +1,6 @@
 import pytest
 
+import tilelang
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import export_source
 
@@ -29,17 +30,17 @@ def exchange(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: 
 
 
 def test_remote_copy():
-    artifact = export_source(pull, backend="aiv_ub_mem_mesh")
-    assert artifact.plan == ("pull",)
-    assert ".Pull(" in artifact.source and ".Get(" not in artifact.source
+    dist_source = export_source(pull, backend="aiv_comm")
+    assert dist_source.plan == ("pull",)
+    assert ".Pull(" in dist_source.source and ".Get(" not in dist_source.source
 
 
 def test_commrw():
-    artifact = export_source(exchange, backend="aiv_ub_mem_mesh")
-    assert artifact.plan == ("write", "write", "commit", "drain", "read", "drain")
-    assert artifact.protocols == ("ub_ctp",)
-    assert artifact.source.count(".Commit(") == 1
-    drains = [line for line in artifact.source.splitlines() if ".Drain(" in line]
+    dist_source = export_source(exchange, backend="aiv_comm")
+    assert dist_source.plan == ("write", "write", "commit", "drain", "read", "drain")
+    assert dist_source.protocols == ("ub_ctp",)
+    assert dist_source.source.count(".Commit(") == 1
+    drains = [line for line in dist_source.source.splitlines() if ".Drain(" in line]
     assert len(drains) == 2 and ", 0)" in drains[0] and ", 1)" in drains[1]
 
 
@@ -52,7 +53,7 @@ def test_reject_empty_commit():
             T.commit(ch)
 
     with pytest.raises(ValueError, match="commit"):
-        export_source(bad, backend="aiv_ub_mem_mesh")
+        export_source(bad, backend="aiv_comm")
 
 
 @T.prim_func
@@ -73,9 +74,10 @@ def hybrid(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.
 
 
 def test_hybrid():
-    artifact = export_source(hybrid, backend="aiv_ub_mem_mesh")
-    assert artifact.protocols == ("ub_mem", "ub_ctp")
-    assert ".WriteNotify(" in artifact.source and ".Poll(" in artifact.source
+    dist_source = export_source(hybrid, backend="aiv_comm")
+    assert dist_source.protocols == ("ub_mem", "ub_ctp")
+    assert dist_source.signal_params == (dist_source.device_params.index("Flag"),)
+    assert ".WriteNotify(" in dist_source.source and ".Poll(" in dist_source.source
 
 
 @T.prim_func
@@ -91,7 +93,7 @@ def batch(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.T
 
 
 def test_mixed_commit():
-    a = export_source(batch, backend="aiv_ub_mem_mesh")
+    a = export_source(batch, backend="aiv_comm")
     assert a.plan == ("write", "read", "commit", "drain")
     assert ", 1)" in next(line for line in a.source.splitlines() if ".Drain(" in line)
 
@@ -107,7 +109,7 @@ def test_independent_work_after_commit():
             z[0] = rank + 3
             T.drain(ch)
 
-    assert export_source(kernel, backend="aiv_ub_mem_mesh").plan == ("write", "commit", "drain")
+    assert export_source(kernel, backend="aiv_comm").plan == ("write", "commit", "drain")
 
 
 def test_retired_v3_forms():
@@ -136,7 +138,7 @@ def test_undrained():
             T.write(ch, X[:], T.remote(Y[:], peer=1 - rank))
 
     with pytest.raises(ValueError, match="drain"):
-        export_source(bad, backend="aiv_ub_mem_mesh")
+        export_source(bad, backend="aiv_comm")
 
 
 @T.prim_func
@@ -161,7 +163,7 @@ def all_peers(
 
 
 def test_multi_peer():
-    a = export_source(all_peers, backend="aiv_ub_mem_mesh")
+    a = export_source(all_peers, backend="aiv_comm")
     assert a.plan.count("drain") == 3
     assert ".ReadSignal(" in a.source
 
@@ -175,7 +177,7 @@ def test_default_workspace():
             T.read(ch, T.remote(X[:], peer=p), Y[:])
             T.drain(ch)
 
-    a = export_source(simple, backend="aiv_ub_mem_mesh")
+    a = export_source(simple, backend="aiv_comm")
     assert a.plan == ("read", "drain")
     assert "Region{0, 2," in a.source
 
@@ -189,7 +191,7 @@ def test_reject_competing_submitters():
             T.drain(ch)
 
     with pytest.raises(ValueError, match="single SQ owner"):
-        export_source(conflict, backend="aiv_ub_mem_mesh")
+        export_source(conflict, backend="aiv_comm")
 
 
 def test_different_peers_cannot_share_batch():
@@ -204,28 +206,7 @@ def test_different_peers_cannot_share_batch():
             T.drain(b)
 
     with pytest.raises(ValueError, match="different peers"):
-        export_source(wrong, backend="aiv_ub_mem_mesh")
-
-
-def test_manifest(tmp_path, monkeypatch):
-    from tilelang.ascend import distributed as dist
-    from tilelang.ascend.distributed import codegen
-    import json
-
-    # The binary loader checks the ELF class and file type before loading.
-    image = b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(46)
-    monkeypatch.setattr(codegen, "compile_device", lambda a: image)
-    path = tmp_path / "hybrid.aibin"
-    compiled = dist.compile_mesh(hybrid, output=path)
-    loaded = dist.load_mesh(path)
-    assert loaded.dump_plan() == compiled.dump_plan()
-    assert loaded._signals == (loaded.device_params.index("Flag"),)
-    meta = path.with_suffix(".aibin.json")
-    manifest = json.loads(meta.read_text())
-    manifest["protocols"] = ["ub_mem"]
-    meta.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="protocol metadata"):
-        dist.load_mesh(path)
+        export_source(wrong, backend="aiv_comm")
 
 
 def test_write_value_and_region_are_distinct():
@@ -241,7 +222,7 @@ def test_write_value_and_region_are_distinct():
             T.write(ch, 0, T.remote(control[0], peer=p))
             T.drain(ch)
 
-    a = export_source(kernel, backend="aiv_ub_mem_mesh")
+    a = export_source(kernel, backend="aiv_comm")
     assert a.source.count(".Write(") == 1 and a.source.count(".WriteValue(") == 2
     assert "checked_control_value" in a.source
     assert a.zero_params == (a.device_params.index("control"),)
@@ -281,7 +262,7 @@ def test_partial_commrw_blocks():
                 T.commit(ch)
                 T.drain(ch)
 
-    a = export_source(partial, backend="aiv_ub_mem_mesh")
+    a = export_source(partial, backend="aiv_comm")
     assert (a.blocks, a.lanes, a.plan) == (32, 8, ("read", "commit", "drain"))
 
 
@@ -294,7 +275,7 @@ def test_one_guarded_issuer_among_many_blocks():
                 T.write(ch, 17, T.remote(X[0], peer=1 - rank))
                 T.drain(ch)
 
-    a = export_source(single, backend="aiv_ub_mem_mesh")
+    a = export_source(single, backend="aiv_comm")
     assert (a.blocks, a.lanes) == (32, 1)
 
 
@@ -307,7 +288,7 @@ def test_mixed_blocks_one_issuer_per_lane():
                 T.write(ch, X[bx, :], T.remote(Y[bx, :], peer=1 - rank))
                 T.drain(ch)
 
-    a = export_source(mixed, backend="aiv_ub_mem_mesh")
+    a = export_source(mixed, backend="aiv_comm")
     assert a.mixed and a.blocks == a.lanes == 32
 
 
@@ -320,7 +301,7 @@ def test_reject_aliasing_lanes():
             T.drain(ch)
 
     with pytest.raises(ValueError, match="lane=bx"):
-        export_source(conflict, backend="aiv_ub_mem_mesh")
+        export_source(conflict, backend="aiv_comm")
 
 
 def test_reject_cross_lane_commit():
@@ -335,7 +316,17 @@ def test_reject_cross_lane_commit():
             T.drain(b)
 
     with pytest.raises(ValueError, match="commit cannot span"):
-        export_source(bad, backend="aiv_ub_mem_mesh")
+        export_source(bad, backend="aiv_comm")
+
+
+def _jit_mesh(func, devices):
+    from tilelang.ascend import distributed as dist
+
+    kernel = tilelang.compile(func, target="ascend", execution_backend="distributed")
+    dist_source = kernel.artifact.communication
+    print(dist_source.plan, flush=True)
+    config = dist.InitConfig(protocols=dist_source.protocols, lanes=dist_source.lanes)
+    return kernel, dist.init_mesh(devices, dist_source.mesh_shape, config=config)
 
 
 def _test_peers(devices):
@@ -343,9 +334,7 @@ def _test_peers(devices):
     import numpy as np
     from tilelang.ascend import distributed as dist
 
-    kernel = dist.compile_mesh(all_peers)
-    print(kernel.dump_plan(), flush=True)
-    ctx = dist.init_mesh(devices, (4,), protocols=kernel.protocols)
+    kernel, ctx = _jit_mesh(all_peers, devices)
     try:
         x = dist.alloc_window((128,), "bfloat16", ctx=ctx)
         y = dist.alloc_window((4, 128), "bfloat16", ctx=ctx)
@@ -370,13 +359,11 @@ def _device_test(func, devices):
     import numpy as np
     from tilelang.ascend import distributed as dist
 
-    kernel = dist.compile_mesh(func)
-    print(kernel.dump_plan(), flush=True)
-    ctx = dist.init_mesh(devices, (2,), protocols=kernel.protocols)
+    kernel, ctx = _jit_mesh(func, devices)
     try:
         args = [
-            (dist.alloc_signal(shape, ctx=ctx) if dtype == "uint64" else dist.alloc_window(shape, dtype, ctx=ctx))
-            for _, shape, dtype in kernel._parameters
+            dist.alloc_signal(p.shape, ctx=ctx) if str(p.dtype) == "uint64" else dist.alloc_window(p.shape, str(p.dtype), ctx=ctx)
+            for p in kernel.params
         ]
         for i in range(4):
             x = np.arange(512, dtype=np.float32).reshape(2, *args[0].shape) + i * 2000

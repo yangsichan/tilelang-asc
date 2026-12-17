@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+import tilelang
 from tilelang.ascend import distributed as dist
-from tilelang.ascend.distributed import _mesh as m
+from tilelang.ascend.distributed import _aiv_runtime as aiv_runtime
 
 
 class Native:
@@ -109,7 +110,7 @@ def group(rank=1):
 
 
 def kernel():
-    return m.MeshKernel(
+    return aiv_runtime.AivCommKernel(
         "pull", (2,), 2, ("Y", "X"), (1,), b"image", (("X", (8,), "float32"), ("Y", (8,), "float32")), frozenset({"X"}), False
     )
 
@@ -117,7 +118,7 @@ def kernel():
 @pytest.fixture
 def native(monkeypatch):
     fake = Native()
-    monkeypatch.setattr(m, "_Native", lambda _: fake)
+    monkeypatch.setattr(aiv_runtime, "_Native", lambda _: fake)
     yield fake
     fake.device_id = 5
     for context in tuple(dist._bindings):
@@ -198,7 +199,7 @@ def test_hybrid_addresses_and_channel_ownership(native):
         kernel(),
         blocks=1,
         protocols=("ub_mem", "ub_ctp"),
-        region_params=(0, 1),
+        window_params=(0, 1),
         _plan=("pull", "write", "drain"),
         _signals=(0,),
         _remote=frozenset({"X", "Y"}),
@@ -245,8 +246,9 @@ def test_framework_example_compiles_for_rank(native, compiler):
     from examples.ascend.distributed_v3.framework_pull_add import pull_add
 
     ctx = dist.bind(group=group(0), mesh_shape=(2,))
-    k = dist.compile_kernel(pull_add, ctx=ctx)
-    assert k.protocols == ("ub_mem",) and k.blocks == 4
+    k = tilelang.compile(pull_add, target="ascend", execution_backend="distributed")
+    dist_source = k.artifact.communication
+    assert dist_source.protocols == ("ub_mem",) and dist_source.blocks == 4
     x = dist.bind_window(ctx, Tensor(4096, shape=(4, 64)), peer_ptrs=(4096, 8192))
     dist.launch(k, x, Tensor(16384, shape=(4, 64)), ctx=ctx, stream=9)
     assert native.records[0][:2] == (0, 2)
@@ -259,8 +261,8 @@ def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, mo
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: stream)))
     comm = dist.CommRW(arena=Tensor(1024, "uint8", (2048,)), peer_ptrs=(8192, 1024), handles=(44, 0))
     ctx = dist.bind(group=group(), mesh_shape=(2,), commrw=comm)
-    k = dist.compile_kernel(reduce_scatter, ctx=ctx)
-    assert k.protocols == ("ub_ctp",)
+    k = tilelang.compile(reduce_scatter, target="ascend", execution_backend="distributed")
+    assert k.artifact.communication.protocols == ("ub_ctp",)
     x = dist.bind_window(ctx, Tensor(1088, shape=(4, 64)))
     inbox = dist.bind_window(ctx, Tensor(2112, shape=(2, 64)))
     y = Tensor(4096, shape=(2, 64))
@@ -272,6 +274,28 @@ def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, mo
     comm.arena.ptr += 32
     with pytest.raises(ValueError, match="arena changed"):
         dist.launch(k, x, inbox, y, ctx=ctx)
+
+
+def test_jit_rebinds_commrw(native, compiler):
+    from examples.ascend.distributed_v3.ub_ctp_reduce_scatter import reduce_scatter
+
+    @tilelang.jit(target="ascend", execution_backend="distributed")
+    def exchange():
+        return reduce_scatter
+
+    kernel = exchange()
+    dist_source = kernel.artifact.communication
+    assert dist_source.protocols == ("ub_ctp",) and dist_source.lanes == 1
+    assert kernel.get_kernel_source() == dist_source.source
+    for base, handle in ((1024, 44), (4096, 55)):
+        comm = dist.CommRW(arena=Tensor(base, "uint8", (2048,)), peer_ptrs=(8192, base), handles=(handle, 0))
+        ctx = dist.bind(group=group(), mesh_shape=dist_source.mesh_shape, commrw=comm)
+        x = dist.bind_window(ctx, Tensor(base + 64, shape=(4, 64)))
+        inbox = dist.bind_window(ctx, Tensor(base + 1088, shape=(2, 64)))
+        dist.wait(dist.launch(kernel, x, inbox, Tensor(16384, shape=(2, 64)), ctx=ctx, stream=11))
+        assert native.suffixes[-1][0] == handle and native.suffixes[-1][-1] == base
+        dist.finalize(ctx=ctx)
+    assert exchange() is kernel
 
 
 def test_changed_mapping_is_not_reused_while_in_flight(native):
@@ -287,21 +311,11 @@ def test_changed_mapping_is_not_reused_while_in_flight(native):
     assert len(ctx._records) <= 32 and not native.events
 
 
-def test_rank_lane_table_and_manifest(native, compiler, tmp_path):
-    import json
+def test_rank_lane_table(native, compiler):
     from examples.ascend.distributed_v3.ub_ctp_lanes import exchange_rows
 
-    path = tmp_path / "lanes.bin"
-    kernel = dist.compile_mesh(exchange_rows, output=path)
-    assert kernel.lanes == kernel.dump_plan()["lanes"] == 32
-    loaded = dist.load_mesh(path)
-    assert loaded.dump_plan() == kernel.dump_plan()
-    meta = tmp_path / "lanes.bin.json"
-    manifest = json.loads(meta.read_text())
-    assert manifest["version"] == 4
-    meta.write_text(json.dumps(dict(manifest, lanes=33)))
-    with pytest.raises(ValueError, match="lane count"):
-        dist.load_mesh(path)
+    kernel = tilelang.compile(exchange_rows, target="ascend", execution_backend="distributed")
+    assert kernel.artifact.communication.lanes == 32
 
     def bind(count):
         comm = dist.CommRW(
@@ -311,16 +325,14 @@ def test_rank_lane_table_and_manifest(native, compiler, tmp_path):
 
     few = bind(8)
     with pytest.raises(ValueError, match="32 independent"):
-        dist.launch(loaded, ctx=few, stream=1)
-    with pytest.raises(ValueError, match="32 independent"):
-        dist.compile_kernel(exchange_rows, ctx=few)
+        dist.launch(kernel, ctx=few, stream=1)
     assert not native.submits
     dist.finalize(ctx=few)
     ctx = bind(32)
     x = dist.bind_window(ctx, Tensor(1024, shape=(32, 128)))
     y = dist.bind_window(ctx, Tensor(17408, shape=(32, 128)))
     ready = dist.bind_window(ctx, Tensor(33792, "uint64", (32, 8)), signal=True)
-    dist.wait(dist.launch(loaded, x, y, ready, ctx=ctx, stream=1))
+    dist.wait(dist.launch(kernel, x, y, ready, ctx=ctx, stream=1))
     (table,) = native.suffixes
     assert len(table) == 33 + 31 * 16
     assert table[:2] == (100, 0) and table[16:18] == (81920, 1024) and table[32] == 1024

@@ -3,7 +3,8 @@
 import argparse
 import os
 
-from examples.ascend.distributed_v3.ub_mem_add import ROWS, WIDTH, pull_add
+from examples.ascend.distributed_v3.ub_mem_add import ROWS, WIDTH, ub_mem_add
+from examples.ascend.distributed_v3.ub_mem_add import pull_add as pull_add
 from tilelang.ascend import distributed as dist
 
 
@@ -37,13 +38,7 @@ def run(group, symm, kernel):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", help="Shared path to the pull_add AIBIN and adjacent .json")
-    parser.add_argument("--compile", action="store_true", help="Compile once offline, before starting the workers")
-    args = parser.parse_args()
-    if args.compile:
-        dist.compile_mesh(pull_add, output=args.binary)
-        return
+    argparse.ArgumentParser(description=__doc__).parse_args()
 
     import torch
     import torch.distributed as distributed
@@ -56,7 +51,7 @@ def main():
         group = distributed.group.WORLD
         if group.size() != 2:
             raise ValueError("Run with two local workers")
-        kernel = dist.load_mesh(args.binary)
+        kernel = ub_mem_add()
         symm = deep_gemm.SymmBuffer(group, 96, 64, 6, 5120, 2304, num_shared_experts=1)
         try:
             run(group, symm, kernel)

@@ -2,9 +2,9 @@
 
 import argparse
 
+import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import compile_device, export_source
 
 N = 64  # FP32 elements per fixed-size shard
 
@@ -100,12 +100,23 @@ CASES = {
 }
 
 
+def _jit_for_engine(engine):
+    @tilelang.jit(target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": engine})
+    def collective(func):
+        return func
+
+    return collective
+
+
+_JIT_BY_ENGINE = {engine: _jit_for_engine(engine) for engine in ("ccu", "aicpu_ts")}
+
+
 def run(group, name, *tensors, engine="ccu"):
     """Call on both ranks using the framework's MC2 adapter and local NPU tensors."""
     func = CASES[name]
     ctx = dist.init(mc2=dist.Mc2Config(engine=engine, group=group))
     try:
-        kernel = dist.compile_kernel(func, ctx=ctx)
+        kernel = _JIT_BY_ENGINE[engine](func)
         request = dist.launch(kernel, *tensors, ctx=ctx)
         dist.wait(request)
     finally:
@@ -115,7 +126,7 @@ def run(group, name, *tensors, engine="ccu"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", nargs="?", choices=["all", *CASES], default="all")
-    parser.add_argument("--engine", choices=["ccu", "aicpu_ts"], default="ccu")
+    parser.add_argument("--engine", choices=list(_JIT_BY_ENGINE), default="ccu")
     args = parser.parse_args()
     if args.engine == "aicpu_ts" and args.case == "all_to_all_v_write":
         parser.error("all_to_all_v_write requires --engine ccu")
@@ -125,8 +136,8 @@ def main():
         if args.engine == "aicpu_ts" and name == "all_to_all_v_write":
             print(f"Skipping {name} (CCU only)")
             continue
-        artifact = export_source(func, backend="mc2_" + args.engine)
-        binary = compile_device(artifact)
+        kernel = _JIT_BY_ENGINE[args.engine](func)
+        binary = kernel.adapter.kernel.binary
         print(f"Compiled {name} on {args.engine} ({len(binary)} bytes)", flush=True)
 
 

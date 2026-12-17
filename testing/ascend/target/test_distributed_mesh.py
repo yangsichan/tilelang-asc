@@ -1,16 +1,14 @@
 """Validate V3 mesh launches and the ordinary grid-only ABI."""
 
-import json
-
 import pytest
 from tvm.error import InternalError
 
-from tilelang.ascend import distributed as dist
+import tilelang
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import export_source
 from tilelang.contrib import bisheng
 
-BACKEND = "aiv_ub_mem_mesh"
+BACKEND = "aiv_comm"
 
 
 @pytest.mark.parametrize("shape", [(0,), (-1, 4), (), [4], (2, 2, 2), (True,), (2.0,)])
@@ -40,21 +38,13 @@ def test_mesh_launch_metadata_and_copy_offsets():
     assert ".Rank()" in a.source
 
 
-def test_real_mesh_bundle(tmp_path):
+def test_real_mesh_jit():
     if not bisheng.get_cann_version(bisheng.get_cann_home()).startswith(("9.1.0", "9.2.1")):
-        pytest.skip("Requires a mesh compiler from CANN 9.1.0 or 9.2.1")
-    path = tmp_path / "pull.aibin"
-    kernel = dist.compile_mesh(pull, output=path)
-    loaded = dist.load_mesh(path)
-    assert kernel.dump_plan() == loaded.dump_plan()
-    assert loaded.mesh_shape == (2, 2)
-    assert loaded._binary == kernel._binary
-    meta = path.with_suffix(".aibin.json")
-    manifest = json.loads(meta.read_text())
-    assert manifest["version"] == 3
-    manifest.pop("lanes", None)
-    meta.write_text(json.dumps(manifest))
-    assert dist.load_mesh(path).lanes == 1
+        pytest.skip("Compiling AIV communication kernels requires CANN 9.1.0 or 9.2.1")
+    kernel = tilelang.compile(pull, target="ascend", execution_backend="distributed")
+    dist_source = kernel.artifact.communication
+    assert dist_source.mesh_shape == (2, 2) and dist_source.lanes == 1
+    assert kernel.get_kernel_source() == dist_source.source
 
 
 def test_mesh_rejects_oversized_local_grid():
@@ -93,8 +83,6 @@ def test_mesh_is_the_only_new_launch_keyword(launch):
 
 
 def test_grid_only_launch_keeps_local_bindings_and_abi():
-    import tilelang
-
     @T.prim_func
     def local(Y: T.Tensor((4,), "int32")):
         with T.Kernel(4) as bx:
@@ -110,12 +98,10 @@ def test_grid_only_launch_keeps_local_bindings_and_abi():
         code = tilelang.lower(func, target="ascend", runtime_only=True).kernel_source
         assert "tl_dist_launch" not in code
         with pytest.raises(ValueError, match="explicit mesh="):
-            dist.compile_mesh(func)
+            tilelang.compile(func, target="ascend", execution_backend="distributed")
 
 
 def test_window_pull_requires_explicit_mesh():
-    import tilelang
-
     @T.prim_func
     def missing_mesh(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
         with T.Kernel(1):
@@ -126,7 +112,7 @@ def test_window_pull_requires_explicit_mesh():
     with pytest.raises(ValueError, match="explicit mesh="):
         tilelang.lower(missing_mesh, target="ascend", runtime_only=True)
     with pytest.raises(ValueError, match="explicit mesh="):
-        dist.compile_mesh(missing_mesh)
+        tilelang.compile(missing_mesh, target="ascend", execution_backend="distributed")
 
 
 def test_mixed_mesh_prefixes_both_coordinates_and_preserves_default_sid():

@@ -117,7 +117,7 @@ def _merge_func_compile_args(
 def compile(
     func: PrimFunc[_KP, _T] = None,
     out_idx: list[int] | int | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
+    execution_backend: ExecutionBackend | None = None,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
     verbose: bool | None = None,
@@ -133,7 +133,7 @@ def compile(
         The TileLang TIR function to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -221,7 +221,7 @@ def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask
 def _par_compile_process(
     funcs: list[PrimFunc[_KP, _T]],
     out_idx: list[int] | int | None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
+    execution_backend: ExecutionBackend | None,
     target: TargetLike | None,
     target_host: TargetLike | None,
     verbose: bool | None,
@@ -243,7 +243,7 @@ def _par_compile_process(
 
     cache_dir = os.pathsep.join(env.get_cache_read_dirs())
     cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
-    if not cache.supports_disk_cache:
+    if cache is None or not cache.supports_disk_cache:
         raise ValueError(
             f'executor="process" does not support execution_backend="{backend_context.execution_backend.name}" '
             "because it does not persist kernels to the disk cache"
@@ -340,7 +340,7 @@ def _par_compile_process(
 def par_compile(
     funcs: Iterable[PrimFunc[_KP, _T]],
     out_idx: list[int] | int | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
+    execution_backend: ExecutionBackend | None = None,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
     verbose: bool | None = None,
@@ -359,7 +359,7 @@ def par_compile(
         The TileLang TIR functions to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -534,7 +534,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
     """
 
     out_idx: list[int] | int | None
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None
+    execution_backend: ExecutionBackend | None
     target: TargetLike | None
     target_host: TargetLike | None
     verbose: bool | None
@@ -603,6 +603,8 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         if self.mode == "auto":
             self.mode = self._infer_jit_mode(*args, **kwargs)
         self.func.set_mode(self.mode)
+        if self.mode == "eager" and self.execution_backend == "distributed":
+            raise ValueError("Distributed JIT requires a lazy function returning a PrimFunc")
         if self.mode == "eager" and self.out_idx is not None:
             raise ValueError("out_idx is only supported in lazy mode. In eager mode, use T.empty() to declare output tensors instead.")
         return self.mode
@@ -776,7 +778,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             return kernel
 
 
-ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"]
+ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"]
 
 
 @overload

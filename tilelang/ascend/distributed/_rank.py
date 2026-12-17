@@ -1,4 +1,4 @@
-"""Rank-local AOT launches with borrowed framework resources."""
+"""Rank-local JIT launches with borrowed framework resources."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from math import prod
 from threading import RLock
 
-from . import _mesh as m
+from . import _aiv_runtime as aiv_runtime
 
 _WIDTH = {"float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "uint64": 8}
 
@@ -48,7 +48,7 @@ class RankWork:
     _error: Exception | None = None
 
 
-def _address(ptr, nbytes, align=m._ALIGN):
+def _address(ptr, nbytes, align=aiv_runtime._ALIGN):
     if type(ptr) is not int or ptr <= 0 or ptr % align or ptr + nbytes > 2**64:
         raise ValueError(f"Expected a valid {align}-byte aligned device address")
 
@@ -81,9 +81,14 @@ class RankContext:
     def __init__(self, group, mesh_shape, current_stream, commrw, library):
         self.group = group
         self.rank, self.size = group.rank(), group.size()
-        if type(self.size) is not int or not 2 <= self.size <= m._MAX or type(self.rank) is not int or not 0 <= self.rank < self.size:
+        if (
+            type(self.size) is not int
+            or not 2 <= self.size <= aiv_runtime._MAX
+            or type(self.rank) is not int
+            or not 0 <= self.rank < self.size
+        ):
             raise ValueError("Invalid group rank or size")
-        _, self.shape = m._geometry(range(self.size), mesh_shape)
+        _, self.shape = aiv_runtime._geometry(range(self.size), mesh_shape)
         if current_stream is not None and not callable(current_stream):
             raise TypeError("current_stream must be a callable")
         self._current_stream = current_stream
@@ -96,11 +101,11 @@ class RankContext:
         self._pending = {}  # stream handle -> ordered outstanding work
         self._ctp_pending = 0
         self._ctp_stream = None
-        self._n = m._Native(library)
+        self._n = aiv_runtime._Native(library)
         self.device = self._device()
         cube, vec = C.c_int64(), C.c_int64()
-        self._n.capacity(self.device, m._CUBE_CORES, C.byref(cube))
-        self._n.capacity(self.device, m._VECTOR_CORES, C.byref(vec))
+        self._n.capacity(self.device, aiv_runtime._CUBE_CORES, C.byref(cube))
+        self._n.capacity(self.device, aiv_runtime._VECTOR_CORES, C.byref(vec))
         self._limits = ((cube.value, vec.value),)
         self.protocols = ("ub_mem",)
         self._commrw = commrw
@@ -119,11 +124,11 @@ class RankContext:
                 raise ValueError("CommRW handles must have shape (peers,) or (1..32 lanes, peers)")
             self.lanes = len(rows)
             self._channels = tuple(h for row in rows for h in row)
-            self._queues = m._validate_channels(self._n, self._channels, self.rank, self.size, self.lanes)
+            self._queues = aiv_runtime._validate_channels(self._n, self._channels, self.rank, self.size, self.lanes)
             self.protocols = ("ub_mem", "ub_ctp")
 
     def _device(self):
-        device = m._I()
+        device = aiv_runtime._I()
         self._n.get_device(C.byref(device))
         return device.value
 
@@ -176,12 +181,12 @@ class RankContext:
             return window
 
     def _arguments(self, kernel, args):
-        if not isinstance(kernel, m.MeshKernel) or kernel.mesh_shape != self.shape:
+        if not isinstance(kernel, aiv_runtime.AivCommKernel) or kernel.mesh_shape != self.shape:
             raise ValueError("Expected a kernel matching the bound mesh")
         if not set(kernel.protocols).issubset(self.protocols):
             raise ValueError("Missing required CommRW binding")
-        m._check_lanes(kernel, self)
-        m._check_blocks(kernel.blocks, kernel._mixed, self._limits)
+        aiv_runtime._check_lanes(kernel, self)
+        aiv_runtime._check_blocks(kernel.blocks, kernel._mixed, self._limits)
         if len(args) != len(kernel._parameters):
             raise ValueError("Wrong kernel argument count")
         ctp = "ub_ctp" in kernel.protocols
@@ -206,7 +211,7 @@ class RankContext:
         for i, name in enumerate(kernel.device_params):
             ptr, nbytes, window = bindings[name]
             pointers.append(ptr)
-            if i not in kernel.region_params:
+            if i not in kernel.window_params:
                 continue
             if ctp and (window is None or not self._in_arena(ptr, nbytes)):
                 raise ValueError(f"{name}: CommRW requires a bound view in its registered arena")
@@ -225,7 +230,7 @@ class RankContext:
     def _prepare(self, kernel, regions):
         n = self._n
         if kernel not in self._functions:
-            binary, fn = m._P(), m._P()
+            binary, fn = aiv_runtime._P(), aiv_runtime._P()
             n.load(C.create_string_buffer(kernel._binary), len(kernel._binary), None, C.byref(binary))
             self._loaded.append(binary.value)
             n.function(binary, kernel.symbol.encode(), C.byref(fn))
@@ -234,13 +239,13 @@ class RankContext:
         key = kernel, regions
         if key not in self._records:
             ctp = "ub_ctp" in kernel.protocols
-            suffix = m._ctp_bytes(self.lanes) if ctp else 0
-            ptr = m._P()
-            n.alloc(C.byref(ptr), n.record_size + suffix, m._NORMAL_ONLY)
+            suffix = aiv_runtime._ctp_bytes(self.lanes) if ctp else 0
+            ptr = aiv_runtime._P()
+            n.alloc(C.byref(ptr), n.record_size + suffix, aiv_runtime._NORMAL_ONLY)
             try:
-                m._write_rank_record(n, ptr.value, kernel, self.rank, self.size, regions)
+                aiv_runtime._write_rank_record(n, ptr.value, kernel, self.rank, self.size, regions)
                 if ctp:
-                    m._write_ctp(n, ptr.value, self._channels, self._bases, self._arena[2])
+                    aiv_runtime._write_ctp(n, ptr.value, self._channels, self._bases, self._arena[2])
             except Exception:
                 n.free(ptr.value)
                 raise
@@ -256,7 +261,7 @@ class RankContext:
                 # Failure after a possible submission. Retain storage until the stream drains.
                 n.sync(work._stream, 15000)
             elif poll:
-                status = m._I()
+                status = aiv_runtime._I()
                 n.query_event(work._event, C.byref(status))
                 if status.value != 1:  # ACL_EVENT_RECORDED_STATUS_COMPLETE
                     return False
@@ -305,7 +310,7 @@ class RankContext:
             if ctp and self._ctp_pending and self._ctp_stream != handle:
                 raise RuntimeError("Wait before sharing a CommRW queue across streams")
             fn, record = self._prepare(kernel, regions)
-            event = m._P()
+            event = aiv_runtime._P()
             self._n.event(C.byref(event))
             work = RankWork(self, handle, event.value, record, (args, stream), ctp)
             self._pending.setdefault(handle, {})[work] = None
@@ -313,7 +318,7 @@ class RankContext:
                 self._ctp_stream = handle
                 self._ctp_pending += 1
             try:
-                m._submit_rank(self._n, fn, kernel.blocks, handle, pointers, record)
+                aiv_runtime._submit_rank(self._n, fn, kernel.blocks, handle, pointers, record)
                 self._n.record_event(work._event, handle)
                 work._recorded = True
             except Exception:

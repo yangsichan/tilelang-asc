@@ -1,27 +1,35 @@
 """Ascend distributed Host API.
 
 Use bind for a framework-owned rank and init_mesh for a standalone
-multi-device process. Both consume the same compiled mesh artifacts.
+multi-device process. Both run the same kernels with explicit AIV communication.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from math import prod
 from threading import RLock
-from collections.abc import Callable
 
-from ._hccl import ROOT_INFO_BYTES, Hccl
-from ._mc2 import Mc2Config, Mc2Context, Mc2Run
-from ._mesh import Mesh as MeshContext
+from tilelang.jit.kernel import JITKernel
+
+from ._hccl import (
+    ROOT_INFO_BYTES,
+    Hccl,
+    HostWork,
+    _HcclConfig,
+    _World,
+    _complete,
+    _drain,
+    _stream_handle,
+    _stream_on_device,
+)
+from ._mc2 import Mc2Config, Mc2Context, Mc2Work
 from ._mesh import (
     InitConfig,
     MeshBuffer,
+    MeshContext,
     MeshWork,
-    compile_mesh,
     finalize_mesh,
     init_mesh as _init_mesh,
-    load_mesh,
     require_no_standalone_mesh,
 )
 from ._rank import BoundWindow, CommRW, RankContext, RankWork
@@ -41,15 +49,12 @@ __all__ = [
     "host",
     "wait",
     "init_mesh",
-    "compile_mesh",
-    "compile_kernel",
-    "load_mesh",
     "alloc_local",
     "launch",
 ]
 
 _lock = RLock()
-_launch = None
+_hccl_config = None
 _world = None
 _generation = 0
 _bindings = set()
@@ -86,37 +91,6 @@ def bind_window(ctx, tensor, *, peer_ptrs=None, signal=False, owner=None):
     return ctx.bind_window(tensor, peer_ptrs, signal, owner)
 
 
-@dataclass(frozen=True)
-class _Launch:
-    rank: int
-    size: int
-    root_info: bytes | None
-    communicator: int | None
-    tensor_from_address: Callable | None
-    current_stream: Callable | None
-
-
-@dataclass(eq=False)
-class HostWork:
-    generation: int
-    event: int
-    stream: object
-    error: Exception | None = None
-    done: bool = False
-
-
-@dataclass
-class _World:
-    generation: int
-    comm: int
-    owned: bool
-    native: Hccl
-    stream: object
-    device: int
-    resources: dict = field(default_factory=dict)
-    pending: set[HostWork] = field(default_factory=set)
-
-
 def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None, communicator=None, current_stream=None):
     """Provide launcher bindings before dist.init.
 
@@ -126,7 +100,7 @@ def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None
     All tensor aliases become invalid on close/finalize. An explicit stream
     must refer to the current device (as must current_stream's result).
     """
-    global _launch
+    global _hccl_config
     with _lock:
         if _world is not None:
             raise RuntimeError("Cannot reconfigure an active world")
@@ -142,21 +116,7 @@ def configure_hccl(*, rank, world_size, tensor_from_address=None, root_info=None
             current_stream is not None and not callable(current_stream)
         ):
             raise TypeError("Launcher stream provider and tensor importer must be callable")
-        _launch = _Launch(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
-
-
-def _stream_handle(stream):
-    handle = getattr(stream, "npu_stream", stream)
-    if type(handle) is not int or handle < 0:
-        raise TypeError("Expected an ACL stream handle or an NPU Stream")
-    return handle
-
-
-def _stream_on_device(stream, device):
-    bound = getattr(getattr(stream, "device", None), "index", None)
-    if bound is not None and bound != device:
-        raise ValueError("The stream belongs to another device")
-    return _stream_handle(stream)
+        _hccl_config = _HcclConfig(rank, world_size, root_info, communicator, tensor_from_address, current_stream)
 
 
 def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None):
@@ -182,21 +142,6 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None)
         return _init_mesh(devices, mesh_shape, library=library, protocols=("ub_mem",) if protocols is None else protocols)
 
 
-def compile_kernel(func, *, ctx, strict=True):
-    """Compile a mesh kernel for a bound rank, standalone mesh or MC2 group."""
-    from ._mesh import _compile_mesh
-
-    if strict is not True:
-        raise NotImplementedError("Distributed compilation has no implicit protocol fallback")
-    if isinstance(ctx, Mc2Context):
-        with _lock:
-            return ctx.compile(func)
-    if isinstance(ctx, (MeshContext, RankContext)):
-        return _compile_mesh(func, mesh=ctx)
-
-    raise ValueError("Expected a bound rank, standalone mesh or MC2 context")
-
-
 def init(*, stream=None, mc2=None):
     """Bind a single logical world and an actual current-device stream."""
     global _world, _generation
@@ -211,24 +156,24 @@ def init(*, stream=None, mc2=None):
             return _world
         if _bindings:
             raise RuntimeError("Finalize bound ranks before initializing a HCCL world")
-        if _launch is None:
+        if _hccl_config is None:
             raise RuntimeError("The launcher must call dist.configure_hccl before dist.init")
-        if _launch.tensor_from_address is None:
+        if _hccl_config.tensor_from_address is None:
             raise ValueError("Single-rank HCCL initialization requires a tensor importer")
         native = Hccl()
         device = native.device()
         if stream is None:
-            if _launch.current_stream is None:
+            if _hccl_config.current_stream is None:
                 import torch_npu
 
                 stream = torch_npu.npu.current_stream()
             else:
-                stream = _launch.current_stream()
+                stream = _hccl_config.current_stream()
         _stream_on_device(stream, device)
-        owned = _launch.communicator is None
-        comm = native.init(_launch.rank, _launch.size, _launch.root_info) if owned else _launch.communicator
+        owned = _hccl_config.communicator is None
+        comm = native.init(_hccl_config.rank, _hccl_config.size, _hccl_config.root_info) if owned else _hccl_config.communicator
         try:
-            if native.identity(comm) != (_launch.rank, _launch.size):
+            if native.identity(comm) != (_hccl_config.rank, _hccl_config.size):
                 raise RuntimeError("HCCL communicator does not match the launcher's logical world")
         except Exception:
             if owned:
@@ -264,7 +209,7 @@ def _allocate(shape, dtype, *, signal, ctx=None):
             raise OverflowError("Logical window exceeds uint64 bytes")
         mem = world.native.allocate(world.comm, nbytes, signal, _stream_handle(world.stream))
         try:
-            tensor = _launch.tensor_from_address(mem.pointer, shape, dtype, world.device)
+            tensor = _hccl_config.tensor_from_address(mem.pointer, shape, dtype, world.device)
             if (
                 tuple(tensor.shape) != shape
                 or str(tensor.dtype).removeprefix("torch.") != dtype
@@ -300,7 +245,11 @@ def alloc_local(shape, dtype, *, mesh):
 
 
 def launch(kernel, *args, ctx=None, stream=None, mesh=None):
-    """Enqueue an AOT kernel on the selected Host backend."""
+    """Submit an AIV communication or MC2 kernel with this launch's communication resources."""
+    if isinstance(kernel, JITKernel):
+        if kernel.execution_backend != "distributed":
+            raise TypeError("dist.launch requires a distributed JIT kernel")
+        kernel = kernel.adapter.kernel
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
     if isinstance(ctx, RankContext):
@@ -365,26 +314,11 @@ class _Host:
 host = _Host()
 
 
-def _complete(world, work):
-    if not work.done:
-        if work not in world.pending:
-            raise ValueError("HostWork was not created by this world")
-        try:
-            world.native.complete_event(work.event)
-        except Exception as exc:
-            work.error = exc
-        finally:
-            world.pending.remove(work)
-            work.done = True
-    if work.error is not None:
-        raise work.error
-
-
 def wait(work):
     """Observe this generation's exact saved completion (or failure)."""
     if isinstance(work, RankWork):
         return work._ctx.wait(work)
-    if isinstance(work, Mc2Run):
+    if isinstance(work, Mc2Work):
         with _lock:
             return work.wait()
     if isinstance(work, MeshWork):
@@ -395,12 +329,6 @@ def wait(work):
         world = _active()
         if work.generation != world.generation:
             raise ValueError("HostWork belongs to another initialization generation")
-        _complete(world, work)
-
-
-def _drain(world):
-    world.native.sync_stream(_stream_handle(world.stream))
-    for work in tuple(world.pending):
         _complete(world, work)
 
 

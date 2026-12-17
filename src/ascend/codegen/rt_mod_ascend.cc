@@ -140,7 +140,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](IRModule mod, int world) {
              ICHECK(world >= 2) << "Invalid distributed mesh world size";
              ICHECK_EQ(mod->functions.size(), 1U)
-                 << "Distributed mesh AOT exports exactly one device kernel";
+                 << "Distributed JIT expects exactly one device kernel";
              return ffi::String(AscendCodeGen(mod, world));
            })
       .def("target.build.ascend", BuildTileLangAscend)

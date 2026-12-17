@@ -16,30 +16,29 @@ For inference integration, start with the two-worker example. Each process submi
 
 ## Bind an existing group and symmetric tensor
 
-The [two-worker example](framework_pull_add.py) uses the same `pull_add` function as the [standalone example](ub_mem_add.py). Use a dav-3510 build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`. Source the matching CANN environment. From the repository root, compile once and keep the binary and its adjacent JSON file together.
+The [two-worker example](framework_pull_add.py) reuses the [standalone peer add](ub_mem_add.py). Each worker calls `ub_mem_add()` once and launches the resulting kernel twice on its current stream.
+
+Use a dav-3510 build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`, two connected NPUs, Torch NPU with HCCL, and the DeepGEMM-Ascend `SymmBuffer` API used by DeepInfer. Each worker needs a compatible CANN compiler for JIT compilation and the matching HCCL runtime for execution. If you use separate SDK installations, restore the runtime's library and kernel paths before creating the symmetric buffer.
+
+From the repository root, select the two devices allocated to your job and run the example.
 
 ```bash
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export ASCEND_NPU_ARCH=dav-3510
 ex=examples/ascend/distributed_v3
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 python "$ex/framework_pull_add.py" --compile /tmp/pull_add.bin
-```
-
-The hardware run requires two idle, connected NPUs, Torch NPU with HCCL, and the DeepInfer DeepGEMM-Ascend `SymmBuffer` API used by the EP2 example. This driver creates a dedicated EP2 allocation for demonstration and uses only its input area. Select the two devices allocated to your job. For example, on devices 2 and 3 run
-
-```bash
 ASCEND_RT_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc-per-node=2 \
-    "$ex/framework_pull_add.py" /tmp/pull_add.bin
+    "$ex/framework_pull_add.py"
 ```
 
 In an existing worker, keep its process group, device, stream and allocation. For a contiguous FP32 input `x[4, 64]` and a local FP32 output `y[4, 64]`, the integration is
 
 ```python
+from examples.ascend.distributed_v3.ub_mem_add import ub_mem_add
 from tilelang.ascend import distributed as dist
 
-# Set up once per group. Each address points at the start of x as seen by this NPU.
-ctx = dist.bind(group=group, mesh_shape=(2,))
-kernel = dist.load_mesh("/tmp/pull_add.bin")
+kernel = ub_mem_add()
+# Each address points at the start of x as seen by this NPU.
+ctx = dist.bind(group=group, mesh_shape=kernel.artifact.communication.mesh_shape)
 window = dist.bind_window(ctx, x, peer_ptrs=peer_ptrs, owner=symm)
 
 # Submit on this rank after both inputs become readable.
@@ -77,19 +76,50 @@ for case in ub_mem_add ub_ctp_reduce_scatter ub_ctp_lanes hybrid_gemm; do
 done
 ```
 
+### Compile once with the lazy JIT
+
+Each standalone example defines an outer `@tilelang.jit(target="ascend", execution_backend="distributed")` function that returns an inner `@T.prim_func`. Calling the outer function returns a `JITKernel`. The [shared driver](_mesh_example.py) reads the kernel's communication requirements before it creates the mesh.
+
+```python
+from examples.ascend.distributed_v3.hybrid_gemm import check, hybrid_gemm
+from tilelang.ascend import distributed as dist
+
+kernel = hybrid_gemm()
+source = kernel.artifact.communication
+config = dist.InitConfig(protocols=source.protocols, lanes=source.lanes)
+ctx = dist.init_mesh((2, 3), source.mesh_shape, config=config)
+try:
+    check(ctx, kernel)  # Allocate buffers, launch with ctx, and compare with NumPy.
+finally:
+    dist.finalize(ctx=ctx)
+```
+
+Repeated calls to the same decorated function with the same arguments reuse the kernel within a process. Distributed kernels bypass the generic disk cache. To inspect the `PrimFunc` without compiling a device image, call `hybrid_gemm.get_tir()`.
+
+You can reuse the kernel with another compatible mesh or a bound rank. Match the compiled mesh shape, protocols and lane requirements. Pass buffers from the new context in DSL order, including outputs.
+
 ### Choose the number of UB_CTP lanes
 
 In [the row exchange](ub_ctp_lanes.py), `peer` selects a destination and `lane=bx` selects the issuing block's queue. Each of the 32 blocks writes one row and signals its own 64-byte slot. A drain covers only that block's lane to the selected peer. Protect the entire destination until all readers have finished.
 
 ```python
-kernel = dist.compile_mesh(exchange_rows)
-config = dist.InitConfig(protocols=kernel.protocols, lanes=kernel.lanes)
-ctx = dist.init_mesh((0, 1), (2,), config=config)
+from examples.ascend.distributed_v3.ub_ctp_lanes import check, ub_ctp_lanes
+from tilelang.ascend import distributed as dist
+
+kernel = ub_ctp_lanes()
+source = kernel.artifact.communication
+assert source.lanes == 32
+config = dist.InitConfig(protocols=source.protocols, lanes=source.lanes)
+ctx = dist.init_mesh((0, 1), source.mesh_shape, config=config)
+try:
+    check(ctx, kernel)
+finally:
+    dist.finalize(ctx=ctx)
 ```
 
 - Use `T.channel(peer, protocol="ub_ctp", lane=bx)` in each communicating block. The compiler checks that the lane equals the block index. A guard such as `if bx < 8:` needs only eight lanes for 32 blocks. If only block 0 issues requests, guard the whole sequence with `if bx == 0:` and keep the default lane.
 - In a framework, use `dist.CommRW(..., handles=rows)` with one row per lane. Each row has one handle per group rank and a zero at the local rank. For rank 0 in a two-rank group the rows are `((0, h0), (0, h1), ...)`. The original flat handle list works for a single lane. Peer bases remain one-dimensional.
-- A context with L lanes on P ranks requires L × (P − 1) independent channels per rank. At bind time the adapter checks for duplicate handles and underlying SQ/CQ addresses. Multi-lane mode requires CANN's `hcomm_res_entity_defs.h` and sufficient queue capacity. Rebuild both TileLang and the distributed Host adapter after updating. Multi-block CommRW images use manifest version 4. Single-block binaries keep their existing launch layout.
+- A context with L lanes on P ranks requires L × (P − 1) independent channels per rank. At bind time the adapter checks for duplicate handles and underlying SQ/CQ addresses. Multi-lane mode requires CANN's `hcomm_res_entity_defs.h` and sufficient queue capacity. Rebuild both TileLang and the distributed Host adapter after updating the SDK.
 
 ### Follow one tile through the kernel
 
@@ -101,9 +131,10 @@ In the third example, `T.drain(ch)` completes the outgoing write. `T.wait_until(
 
 ## MC2 collective tasks
 
-[mc2_collectives.py](mc2_collectives.py) defines six independent kernels for two ranks. Each uses one AIV. Run the following commands in the same offline environment as the mesh examples. The default selection compiles all supported cases for the specified engine. A positional case name selects one kernel.
+[mc2_collectives.py](mc2_collectives.py) defines six independent kernels for two ranks. Each uses one AIV. The command line and `run()` share one lazy JIT entry per engine. The command line compiles kernels without creating a communication group or launching them. Run from the repository root with the matching CANN SDK. A positional case name selects one kernel. By default, the script compiles all cases supported by the selected engine.
 
 ```bash
+ex=examples/ascend/distributed_v3
 python "$ex/mc2_collectives.py" --engine ccu
 python "$ex/mc2_collectives.py" --engine aicpu_ts
 python "$ex/mc2_collectives.py" all_gather --engine ccu
@@ -143,9 +174,28 @@ mc2.run(group, "all_reduce", x, y, engine="ccu")
 torch.testing.assert_close(y, torch.full_like(y, 3.0))
 ```
 
+To compile before binding a group, select the engine in `pass_configs`. Use the same engine and the compiled group size at launch. The following code reuses `x`, `y` and `group` from above.
+
+```python
+import tilelang
+from tilelang.ascend import distributed as dist
+from examples.ascend.distributed_v3 import mc2_collectives as mc2
+
+@tilelang.jit(target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": "ccu"})
+def all_reduce():
+    return mc2.all_reduce
+
+kernel = all_reduce()
+ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
+try:
+    dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+finally:
+    dist.finalize(ctx=ctx)
+```
+
 ### Framework binding
 
-Offline export and device compilation require only the matching SDK. Launch requires a framework adapter. A bare HCCL handle or unmodified process group does not provide the context, tiling and engine service. The [host test](../../../testing/python/runtime/test_ascend_distributed_mc2.py) illustrates this boundary with a mock.
+JIT compilation requires the matching SDK. Launch requires a framework adapter. A bare HCCL handle or unmodified process group does not provide the context, tiling and engine service. The [host test](../../../testing/python/runtime/test_ascend_distributed_mc2.py) illustrates this boundary with a mock.
 
 * The group supplies `rank()`, `size()` and `bind_tilelang_mc2(engine=...)`. The latter returns a session with a local NPU `device` index. The engine is `ccu` or `aicpu_ts`.
 * `session.validate(artifact)` checks collective, engine and layout support. `artifact.plan` lists preparations in order. The device source is in `artifact.source`.
@@ -204,21 +254,21 @@ The two drivers use one process per device and the first 64-token decode shape i
 * MegaMoE stages the shared input while remote ranks announce readiness. The Cube starts the shared expert before routed rows are ready. Each weight producer cycles through three packed 32 KiB tiles and three expanded 32 KiB half-panels in 192 KiB of UB. The two halves land at L1 columns 0 and 128. The final sum reads the shared result directly from local memory.
 * DeepEP uses four blocks per peer. The four blocks for the local rank copy their own slices through UB. The other 28 blocks each write one contiguous stripe to one peer, notify that stripe, drain their lane and wait for the matching incoming stripe. Dispatch packs four live input planes on device. The pack and local reduction kernels each write their exchange epoch.
 * Each exchange owns two receive buffers with separate completion signals. All ranks must invoke the same operations in order on a single stream per rank. Finish consuming round n before issuing round n+1. Receipt of every n+1 packet then proves that every peer has consumed n, so n+2 can safely overwrite its slot. A separate ready exchange is unnecessary under these conditions.
-* The DeepEP check changes payloads, routes and weights after timing and compares three additional rounds, including reuse of a receive slot. Rebuild the transport images whenever the buffer layout changes.
+* The DeepEP check changes payloads, routes and weights after timing and compares three additional rounds, including reuse of a receive slot.
 
 ### Run on a single eight-device host
 
-Build TileLang and the Ascend distributed host adapter. The CommRW images use the CANN 9.2.1 mesh compiler. In that environment, from the repository root run
+Build TileLang and the Ascend distributed host adapter. Each DeepEP worker calls `compile_exchanges()` during setup, before timing dispatch and combine. To check compilation separately, run the following optional command from the repository root with CANN 9.2.1. It prints both communication plans without starting an eight-rank group.
 
 ```bash
 ex=examples/ascend/distributed_v3
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 ASCEND_NPU_ARCH=dav-3510 python "$ex/ep8_transport.py"
 ```
 
-Leave the resulting `ep8_kernels` directory in the working directory. For execution use the Torch NPU environment for [DeepInfer 68f0edb](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df), including its DeepGEMM-Ascend `fd5d22d`, DeepEP-Ascend `f5ea304`, TileLang and the matching CANN compiler. Point `DG` to the vendor DeepGEMM-Ascend source tree. Both native libraries must support the host's actual network topology. A single-layer 950DT may need host-side link selection through the HCCL rank graph. The scripts use the native Python interfaces and do not patch vendor packages.
+For execution use the Torch NPU environment for [DeepInfer 68f0edb](https://github.com/deepseek-ai/DeepInfer/tree/68f0edbe7f273b2465303b014a5b763b0d3643df), including its DeepGEMM-Ascend `fd5d22d`, DeepEP-Ascend `f5ea304`, TileLang and the matching CANN compiler. Point `DG` to the vendor DeepGEMM-Ascend source tree. Both native libraries must support the host's actual network topology. A single-layer 950DT may need host-side link selection through the HCCL rank graph. The scripts use the native Python interfaces and do not patch vendor packages.
 
 ```bash
-export PYTHONPATH="$DG/tests:$PYTHONPATH"
+export PYTHONPATH="$PWD:$DG/tests${PYTHONPATH:+:$PYTHONPATH}"
 export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_BUFFSIZE=32 HCCL_OP_EXPANSION_MODE=AIV
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ASCEND_NPU_ARCH=dav-3510
 ex=examples/ascend/distributed_v3
@@ -249,7 +299,7 @@ done
 HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5 7
 ```
 
-[The test kernels](../../../testing/ascend/target/test_distributed_v3.py) exercise direct remote GM to UB on two blocks, ordinary deferred writes and a read, a group of reads and writes sharing one commit, a mixed-protocol round trip with write-with-notify, and four-rank BF16 all-peer writes plus signal reads. The real hardware cases are opt-in. The pytest cases exercise IR validation, export and manifest handling.
+[The test kernels](../../../testing/ascend/target/test_distributed_v3.py) exercise direct remote GM to UB on two blocks, ordinary deferred writes and a read, a group of reads and writes sharing one commit, a mixed-protocol round trip with write-with-notify, and four-rank BF16 all-peer writes plus signal reads. The real hardware cases are opt-in. The pytest cases check IR validation, generated source, communication plans and Host resource binding.
 
 ## Kernel and host contract
 
@@ -257,8 +307,8 @@ HCCL_BUFFSIZE=32 python testing/ascend/target/test_distributed_v3.py peers 2 3 5
 * Use `T.Kernel(B, mesh=(P,)) as (rank, bx)` or `T.MixedKernel(B, mesh=(P,)) as (rank, bx, sid)`. A two-dimensional mesh prefixes `(row, col)` instead of `rank`. Independent UB_MEM pulls can partition work across both AIVs. CommRW allows one issuer per block, so use `T.MixedKernel(B, sids=1, mesh=(P,))` with `T.Vector(1)` and `lane=bx`. Schedule AIC/AIV handoffs explicitly.
 * Use `T.copy(T.remote(src, peer=p), ub)` for UB_MEM. It issues a direct MTE2 load. Use a compact, nonempty region with 32-byte aligned length and offsets. Insert the pipeline dependency before consuming or overwriting the UB tile. Multiple blocks can own disjoint tiles.
 * Use `ch = T.channel(p, protocol="ub_ctp")` for CommRW. An optional `workspace` supplies an exclusive 512-byte uint8 UB buffer. The default allocates one. Each communicating AIV owns its lane to each peer. No raw queue manipulation is required.
-* `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.dump_plan()`. It lists static sites before loop expansion.
+* `T.read` and `T.write` submit immediately by default. Use `commit=False` on up to eight contiguous ordinary operations, then `T.commit(ch)`. Only the last staged operation requests a CQE. Call `T.drain(ch)` to wait for published work. Keep each submission and drain in the same straight-line block. Check the generated plan with `kernel.artifact.communication.plan`. It lists static sites before loop expansion.
 * Use `T.write(ch, value, T.remote(Control[i], peer=p))` for a scalar and `T.write(ch, X[:], T.remote(Y[:], peer=p), notify=(T.remote(Ready[i], peer=p), epoch))` for a region with a same-peer notification. Both submit immediately. The notification orders only that region. To cover several writes, drain them first, write the epoch separately and drain again.
 * For standalone runs, allocate independent uint64 values with `dist.alloc_window` and nonzero epochs with `dist.alloc_signal`. Sample an epoch with `T.atomic_load(Ready[i], "relaxed", scope="window")`. Use `T.wait_until(Ready[i], epoch, cond="eq", scope="window")` before consuming the associated payload. A reader of `T.read` results needs only `T.drain(ch)`. Protect the remote slot until the receiver has finished using it.
-* For standalone runs, select protocols with `dist.init_mesh(devices, (2,), config=dist.InitConfig(protocols=("ub_mem","ub_ctp"), lanes=kernel.lanes))`. All peer links are acquired during initialization. Use `dist.alloc_window` for communication buffers, `dist.alloc_signal` for zeroed CTP slots and `dist.compile_kernel(func, ctx=ctx)` for compilation. Alternatively use `dist.compile_mesh(func, output=path)` and `dist.load_mesh(path)` for trusted AOT pairs. V3 manifests include the required protocols. Wait for each launch before the next one. Always finalize the mesh.
+* For standalone runs, read `source = kernel.artifact.communication` and use `source.mesh_shape`, `source.protocols` and `source.lanes` for [mesh setup](#compile-once-with-the-lazy-jit). The runtime acquires peer links during initialization. Use `dist.alloc_window` for communication buffers and `dist.alloc_signal` for zeroed CTP signal slots. Wait for each launch before the next one. Always finalize the mesh.
 * Unsupported standalone mesh configurations include concurrent CTP issuers sharing a lane, SIMT communication, remote MTE3 stores and direct remote L1 reads. For multiple processes use [rank-local binding](#bind-an-existing-group-and-symmetric-tensor). The caller owns buffer lifetimes, dynamic bounds, signaling discipline and progress. The verifier checks submission structure and does not prove general race freedom.

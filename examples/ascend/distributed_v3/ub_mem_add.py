@@ -2,30 +2,39 @@
 
 import numpy as np
 
+import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
 
 ROWS, WIDTH = 4, 64  # One block per row and one FP32 SIMD vector per block.
 
 
-@T.prim_func
-def pull_add(X: T.Tensor((ROWS, WIDTH), "float32"), Y: T.Tensor((ROWS, WIDTH), "float32")):
-    with T.Kernel(ROWS, mesh=(2,)) as (rank, row):
-        local = T.alloc_shared((WIDTH,), "float32")
-        remote = T.alloc_shared((WIDTH,), "float32")
-        total = T.alloc_shared((WIDTH,), "float32")
+@tilelang.jit(target="ascend", execution_backend="distributed")
+def ub_mem_add():
+    @T.prim_func
+    def pull_add(X: T.Tensor((ROWS, WIDTH), "float32"), Y: T.Tensor((ROWS, WIDTH), "float32")):
+        with T.Kernel(ROWS, mesh=(2,)) as (rank, row):
+            local = T.alloc_shared((WIDTH,), "float32")
+            remote = T.alloc_shared((WIDTH,), "float32")
+            total = T.alloc_shared((WIDTH,), "float32")
 
-        T.copy(X[row, :], local)
-        T.copy(T.remote(X[row, :], peer=1 - rank), remote)
-        # The local and remote loads both run on MTE2.
-        T.ascend_set_flag("MTE2_V", 0)
-        T.ascend_wait_flag("MTE2_V", 0)
-        with T.SimdVF():
-            value = T.simd.vadd(T.simd.vld(local[0]), T.simd.vld(remote[0]))
-            T.simd.vsts(total[0], value)
-        T.ascend_set_flag("V_MTE3", 0)
-        T.ascend_wait_flag("V_MTE3", 0)
-        T.copy(total, Y[row, :])
+            T.copy(X[row, :], local)
+            T.copy(T.remote(X[row, :], peer=1 - rank), remote)
+            # The local and remote loads both run on MTE2.
+            T.ascend_set_flag("MTE2_V", 0)
+            T.ascend_wait_flag("MTE2_V", 0)
+            with T.SimdVF():
+                value = T.simd.vadd(T.simd.vld(local[0]), T.simd.vld(remote[0]))
+                T.simd.vsts(total[0], value)
+            T.ascend_set_flag("V_MTE3", 0)
+            T.ascend_wait_flag("V_MTE3", 0)
+            T.copy(total, Y[row, :])
+
+    return pull_add
+
+
+# Keep the PrimFunc available to callers that inspect the generated code.
+pull_add = ub_mem_add.get_tir()
 
 
 def check(ctx, kernel):
@@ -43,4 +52,4 @@ def check(ctx, kernel):
 if __name__ == "__main__":
     from _mesh_example import run_example
 
-    run_example(pull_add, check)
+    run_example(ub_mem_add, check)

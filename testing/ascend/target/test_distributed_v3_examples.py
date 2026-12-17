@@ -7,7 +7,7 @@ from tilelang.ascend.distributed.codegen import export_source
 
 
 def test_pull_add():
-    a = export_source(ub_mem_add.pull_add, backend="aiv_ub_mem_mesh")
+    a = export_source(ub_mem_add.pull_add, backend="aiv_comm")
     assert a.blocks == ub_mem_add.ROWS
     assert a.protocols == ("ub_mem",)
     assert a.plan == ("pull",)
@@ -16,7 +16,7 @@ def test_pull_add():
 
 
 def test_batched_reduce_scatter():
-    a = export_source(ub_ctp_reduce_scatter.reduce_scatter, backend="aiv_ub_mem_mesh")
+    a = export_source(ub_ctp_reduce_scatter.reduce_scatter, backend="aiv_comm")
     assert a.blocks == 1
     assert a.protocols == ("ub_ctp",)
     assert a.plan == ("read", "read", "commit", "drain")
@@ -25,7 +25,7 @@ def test_batched_reduce_scatter():
 
 
 def test_sharded_linear():
-    a = export_source(hybrid_gemm.sharded_linear, backend="aiv_ub_mem_mesh")
+    a = export_source(hybrid_gemm.sharded_linear, backend="aiv_comm")
     assert a.mixed and a.blocks == 1
     assert a.protocols == ("ub_mem", "ub_ctp")
     assert a.plan == ("pull", "write", "drain", "wait_until")
@@ -53,7 +53,7 @@ def test_mc2_examples(name, engine):
 def test_independent_commrw_lanes():
     from examples.ascend.distributed_v3.ub_ctp_lanes import exchange_rows
 
-    a = export_source(exchange_rows, backend="aiv_ub_mem_mesh")
+    a = export_source(exchange_rows, backend="aiv_comm")
     assert a.blocks == a.lanes == 32
     assert a.protocols == ("ub_ctp",)
     assert "#define TL_V3_CTP_LANES 32" in a.source
@@ -66,7 +66,7 @@ def test_ep8_deepep_exchange(broadcast):
     from examples.ascend.distributed_v3 import ep8_transport as wire
 
     words = wire.PACK if broadcast else wire.PARTIAL
-    a = export_source(wire.exchange(words, broadcast), backend="aiv_ub_mem_mesh")
+    a = export_source(wire.exchange(words, broadcast), backend="aiv_comm")
     assert a.mesh_shape == (8,)
     assert a.blocks == a.lanes == 32
     assert a.protocols == ("ub_ctp",)

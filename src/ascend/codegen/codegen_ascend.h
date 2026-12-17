@@ -20,7 +20,7 @@ public:
   using CodeGenC::PrintType;
 
   void Init(bool output_ssa);
-  // Only the native source exporter may enable the AOT ABI.
+  // Only the distributed JIT uses the mesh launch record.
   void EnableDistributedMesh(int world) { distributed_mesh_world_ = world; }
   void AddFunction(const PrimFunc &f);
   void PrintFuncPrefix(std::ostream &os) final;

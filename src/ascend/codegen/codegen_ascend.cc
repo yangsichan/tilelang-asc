@@ -618,21 +618,21 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_cooperative_groups = false;
   int vector_count = 2;
   bool incompatible_distributed = false;
-  const bool v3 = f->HasNonzeroAttr("tl.distributed.v3");
+  const bool is_aiv_comm = f->HasNonzeroAttr("tl.distributed.v3");
   bool single_aiv_regions = true;
   // Each UB_MEM pull uses the issuing AIV's own UB. CommRW needs a single
   // owner per queue.
-  bool independent_mesh_pulls = v3 && distributed_mesh_world_ != 0;
+  bool independent_mesh_pulls = is_aiv_comm && distributed_mesh_world_ != 0;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
     if (const auto *alloc = n.as<AllocBufferNode>()) {
       auto scope = GetPtrStorageScope(alloc->buffer->data);
-      incompatible_distributed |= !v3 && (scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__");
+      incompatible_distributed |= !is_aiv_comm && (scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__");
     }
     if (const auto *attr = n.as<AttrStmtNode>()) {
       incompatible_distributed |= attr->attr_key == tirx::attr::pragma_import_c;
     }
     if (const auto *block = n.as<SBlockNode>()) {
-      incompatible_distributed |= (!v3 && block->name_hint == "SIMD_VF") || block->name_hint == "SIMT_VF";
+      incompatible_distributed |= (!is_aiv_comm && block->name_hint == "SIMD_VF") || block->name_hint == "SIMT_VF";
       if (block->name_hint == "CUBE")
         has_cube = true;
       else if (block->name_hint == "VECTOR") {
@@ -753,8 +753,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   if (has_distributed_) {
     const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
     ICHECK(distributed_mesh_world_ >= 2)
-        << "Distributed mesh kernels require the explicit AscendC AOT exporter";
-    ICHECK(v3 != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
+        << "Distributed mesh kernels require execution_backend=\"distributed\"";
+    ICHECK(is_aiv_comm != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
     ICHECK(mc2 || distributed_mesh_world_ <= 16)
         << "Mesh windows support at most 16 ranks";
     ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector)
@@ -769,7 +769,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
            "Only independent V3 mesh pulls support two active AIVs";
     ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed mesh launch table capacity";
     auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
-    if (v3) {
+    if (is_aiv_comm) {
       ICHECK(grid && grid.value().count("blockIdx.x"))
           << "Distributed mesh requires a static local block grid";
       const auto *blocks = grid.value()["blockIdx.x"].as<IntImmNode>();
@@ -850,7 +850,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   this->PreFunctionBody(f);
   if (has_distributed_) {
     stream << "  tl::dist_v3::Context tl_dist_context(tl_dist_launch";
-    if (v3)
+    if (is_aiv_comm)
       stream << ", " << distributed_mesh_world_;
     stream << ");\n";
   }

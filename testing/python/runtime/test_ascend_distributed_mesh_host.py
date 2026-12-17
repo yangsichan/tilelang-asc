@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend.distributed import _mesh as m
 
@@ -102,7 +103,7 @@ def live(monkeypatch):
 
 
 def kernel():
-    return m.MeshKernel(
+    return m.AivCommKernel(
         "probe",
         (2,),
         28,
@@ -115,20 +116,15 @@ def kernel():
     )
 
 
-def test_compile_for_live_mesh(live, monkeypatch):
+def test_jit_checks_mesh_at_launch(live, monkeypatch):
     from tilelang.ascend import language as T
     from tilelang.ascend.distributed import codegen
 
-    mesh, _ = live
-    exports = []
+    mesh, fake = live
+    image = b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(46)
+    monkeypatch.setattr(codegen, "compile_device", lambda _: image)
 
-    def image(artifact):
-        exports.append(artifact)
-        # Mesh checks the executable ELF header.
-        return b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(64)
-
-    monkeypatch.setattr(codegen, "compile_device", image)
-
+    @tilelang.jit(target="ascend", execution_backend="distributed")
     def make(shape, blocks):
         @T.prim_func
         def copy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
@@ -141,14 +137,15 @@ def test_compile_for_live_mesh(live, monkeypatch):
 
         return copy
 
-    k = dist.compile_kernel(make(mesh.shape, 1), ctx=mesh)
-    assert k.mesh_shape == (2,) and exports[0].backend == "aiv_ub_mem_mesh"
-    with pytest.raises(ValueError, match="does not match context mesh"):
-        dist.compile_kernel(make((4,), 1), ctx=mesh)
+    src = dist.alloc_window((8,), "int32", ctx=mesh)
+    dst = dist.alloc_local((8,), "int32", mesh=mesh)
+    with pytest.raises(ValueError, match="does not match runtime mesh"):
+        dist.launch(make((4,), 1), src, dst, ctx=mesh)
     monkeypatch.setattr(mesh, "_limits", ((1, 1), (1, 1)))
     with pytest.raises(ValueError, match="capacity"):
-        dist.compile_kernel(make(mesh.shape, 2), ctx=mesh)
-    assert len(exports) == 1
+        dist.launch(make(mesh.shape, 2), src, dst, ctx=mesh)
+    assert not any(c[0] == "submit" for c in fake.calls)
+    dist.wait(dist.launch(make(mesh.shape, 1), src, dst, ctx=mesh))
 
 
 def test_window_address_and_real_device_parameter_order(live):
@@ -212,14 +209,6 @@ def test_timeout_does_not_release_live_windows(live):
     fake.fail_sync = False
     dist.finalize(mesh=mesh)
     assert fake.calls[-1] == "finalize"
-
-
-def test_manifest_rejects_mixed_pair(tmp_path):
-    binary = tmp_path / "test.aibin"
-    binary.write_bytes(b"modified")
-    binary.with_suffix(".aibin.json").write_text('{"version": 4, "backend": "aiv_ub_mem_mesh", "binary_sha256": "bad"}')
-    with pytest.raises(ValueError, match="digest mismatch"):
-        dist.load_mesh(binary)
 
 
 def test_mesh_default_uses_built_adapter(monkeypatch):
@@ -302,12 +291,3 @@ def test_standalone_ctp_lanes(monkeypatch):
         assert sum(call[0] == "submit" for call in fake.calls) == 2
     finally:
         dist.finalize(ctx=ctx)
-
-
-@pytest.mark.parametrize("version", [1, 2])
-def test_unsupported_manifest_versions(tmp_path, version):
-    binary = tmp_path / "old.aibin"
-    binary.write_bytes(b"untrusted")
-    binary.with_suffix(".aibin.json").write_text(f'{{"version": {version}, "backend": "aiv_ub_mem_mesh"}}')
-    with pytest.raises(ValueError, match="version"):
-        dist.load_mesh(binary)

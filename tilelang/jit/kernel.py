@@ -67,7 +67,7 @@ class JITKernel(Generic[_P, _T]):
         self,
         func: PrimFunc = None,
         out_idx: list[int] | int = None,
-        execution_backend: Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] = "tvm_ffi",
+        execution_backend: Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"] = "tvm_ffi",
         target: TargetLike = "auto",
         target_host: TargetLike | None = None,
         verbose: bool = False,
@@ -85,7 +85,7 @@ class JITKernel(Generic[_P, _T]):
             The TileLang TIR function to compile and wrap.
         out_idx : Union[List[int], int], optional
             Index(es) of the output tensors to return (default: None).
-        execution_backend : Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
+        execution_backend : Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"], optional
             Execution backend to use for kernel execution.
         target : str, dict, or tvm.target.Target, optional
             Compilation target (default: "auto"). Use a dict for target attributes,
@@ -238,6 +238,9 @@ class JITKernel(Generic[_P, _T]):
         out_idx: list[int] | int | None,
     ) -> BaseKernelAdapter:
         """Compile one kernel and construct its adapter in one tool session."""
+        if self.execution_backend == "distributed" and out_idx is not None and out_idx != []:
+            raise ValueError("Distributed launches require explicit output buffers, out_idx is unsupported")
+
         if self.execution_backend == "tvm_ffi":
             # Record out_idx declaratively and, when the execution backend
             # declares the capability, stamp the callee-allocated ABI decision
@@ -306,6 +309,11 @@ class JITKernel(Generic[_P, _T]):
         enable_host_codegen = self.execution_backend_spec.enable_host_codegen
         enable_device_compile = self.execution_backend_spec.enable_device_compile
 
+        if self.execution_backend == "distributed":
+            from tilelang.jit.adapter.distributed import prepare_lowering
+
+            lower_distributed = prepare_lowering(self.target, pass_configs)
+
         base_pass_instruments = []
         if pass_configs.get(PassConfigKey.TL_ENABLE_DUMP_IR):
             dump_ir_path = pass_configs.get(PassConfigKey.TL_DUMP_IR_DIR, "./dump_ir")
@@ -321,6 +329,9 @@ class JITKernel(Generic[_P, _T]):
             tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=pass_instruments),
             self.target,
         ):
+            if self.execution_backend == "distributed":
+                return lower_distributed(tilelang_func, self.backend_context)
+
             from tilelang.engine.lower import lower_with_context
 
             artifact = lower_with_context(
@@ -350,6 +361,10 @@ class JITKernel(Generic[_P, _T]):
         target = self.target
         compile_flags = self.compile_flags
 
+        if execution_backend == "distributed":
+            from tilelang.jit.adapter.distributed import DistributedKernelAdapter
+
+            return create_adapter(DistributedKernelAdapter, func=tilelang_func, artifact=artifact)
         if execution_backend == "tvm_ffi":
             # Use TVMFFIKernelAdapter for interoperability with PyTorch via DLPack.
             # But we need to ensure that the runtime is enabled and the runtime module is not None.
@@ -568,6 +583,8 @@ class JITKernel(Generic[_P, _T]):
         Profiler
             A Profiler instance for benchmarking the runtime module.
         """
+        if self.execution_backend == "distributed":
+            raise NotImplementedError("Distributed profiling requires a communication domain and explicit buffers")
         return Profiler(self.params, self.out_idx, tensor_supply_type).with_default_adapter(self.adapter)
 
     def get_kernel_source(self, kernel_only: bool = True) -> str:

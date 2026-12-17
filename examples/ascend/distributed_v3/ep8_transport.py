@@ -2,8 +2,8 @@
 
 import ctypes
 import math
-from pathlib import Path
 
+import tilelang
 import tilelang.ascend.language as T
 from tilelang.ascend import distributed as mesh
 
@@ -13,7 +13,8 @@ STRIPES = LANES // WORLD
 PACK, PARTIAL = 21504, 40960
 
 
-def exchange(words, broadcast):
+@tilelang.jit(target="ascend", execution_backend="distributed")
+def exchange_kernel(words, broadcast):
     @T.prim_func
     def send(
         Tx: T.Tensor((1 if broadcast else WORLD, STRIPES, words), "int32"),
@@ -45,16 +46,12 @@ def exchange(words, broadcast):
     return send
 
 
-def compile_exchanges(path):
-    path.mkdir(exist_ok=True, parents=True)
-    return (
-        mesh.compile_mesh(exchange(PACK, True), output=path / "dispatch.aibin"),
-        mesh.compile_mesh(exchange(PARTIAL, False), output=path / "combine.aibin"),
-    )
+# Keep exchange(words, broadcast) available to callers that inspect the PrimFunc.
+exchange = exchange_kernel.get_tir
 
 
-def load_exchanges(path):
-    return tuple(mesh.load_mesh(path / f"{op}.aibin") for op in ("dispatch", "combine"))
+def compile_exchanges():
+    return exchange_kernel(PACK, True), exchange_kernel(PARTIAL, False)
 
 
 class Transport:
@@ -62,7 +59,7 @@ class Transport:
 
     def __init__(self, group, kernels):
         import torch
-        from tilelang.ascend.distributed._mesh import _Native
+        from tilelang.ascend.distributed._aiv_runtime import _Native
 
         self.rank = rank = group.rank()
         device = torch.device("npu", rank)
@@ -124,5 +121,5 @@ class Transport:
 
 
 if __name__ == "__main__":
-    for k in compile_exchanges(Path("ep8_kernels")):
-        print(k.dump_plan())
+    for kernel in compile_exchanges():
+        print(kernel.adapter.kernel.dump_plan())

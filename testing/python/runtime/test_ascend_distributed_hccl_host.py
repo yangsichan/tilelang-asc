@@ -63,7 +63,7 @@ class Native:
 @pytest.fixture
 def native(monkeypatch):
     native = Native()
-    monkeypatch.setattr(dist, "_launch", None)
+    monkeypatch.setattr(dist, "_hccl_config", None)
     monkeypatch.setattr(dist, "_world", None)
     monkeypatch.setattr(dist, "Hccl", lambda: native)
     return native

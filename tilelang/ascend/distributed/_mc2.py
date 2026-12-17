@@ -1,4 +1,4 @@
-"""Bind MC2 AOT kernels to a framework-owned HCCL group.
+"""Bind MC2 JIT kernels to a framework-owned HCCL group.
 
 The group owns the rank mapping, engine service, tiling builder and launch
 stream. Raw communicator addresses do not supply those resources.
@@ -6,6 +6,9 @@ stream. Raw communicator addresses do not supply those resources.
 
 from dataclasses import dataclass
 from math import prod
+from weakref import WeakSet
+
+from ._kernel import Mc2Kernel
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -20,16 +23,8 @@ class Mc2Config:
             raise ValueError("MC2 requires a live framework HCCL group")
 
 
-@dataclass(frozen=True, eq=False)
-class Mc2Kernel:
-    ctx: object
-    artifact: object
-    binary: bytes
-    params: tuple
-
-
 @dataclass(eq=False)
-class Mc2Run:
+class Mc2Work:
     ctx: object
     request: object
     keepalive: tuple
@@ -63,42 +58,27 @@ class Mc2Context:
         self.session = bind(engine=config.engine)
         self.pending = []
         self.sequence = 0
+        self._validated = WeakSet()
 
     def require(self):
         if self.session is None:
             raise RuntimeError("MC2 context is closed")
 
-    def compile(self, func):
-        from .codegen import compile_device, export_source
-
-        self.require()
-        shape = tuple(int(v) for v in func.attrs.get("tl.distributed.mesh_shape", ())) if func.attrs else ()
-        if not shape or prod(shape) != self.size:
+    def _validate(self, source):
+        if source in self._validated:
+            return
+        if source.backend != "mc2_" + self.config.engine:
+            raise ValueError("MC2 kernel and group require the same engine")
+        if prod(source.mesh_shape) != self.size:
             raise ValueError("MC2 requires explicit mesh= matching the HCCL group size")
-        params = []
-        for key in func.params:
-            if key not in func.buffer_map:
-                raise TypeError("MC2 expects static GM tensors")
-            buf = func.buffer_map[key]
-            dims = tuple(int(n) for n in buf.shape)
-            if (
-                not dims
-                or min(dims) < 1
-                or int(buf.elem_offset)
-                or (buf.strides and tuple(map(int, buf.strides)) != tuple(prod(dims[i + 1 :]) for i in range(len(dims))))
-            ):
-                raise ValueError("MC2 expects compact, positive, zero-offset tensor parameters")
-            params.append((buf.name, dims, str(buf.dtype)))
-        artifact = export_source(func, backend="mc2_" + self.config.engine)
-        if len(params) != len(artifact.device_params) or set(artifact.device_params) != {p[0] for p in params}:
-            raise ValueError("Cannot map MC2 arguments to the device ABI")
-        self.session.validate(artifact)
-        return Mc2Kernel(self, artifact, bytes(compile_device(artifact)), tuple(params))
+        self.session.validate(source)
+        self._validated.add(source)
 
     def launch(self, kernel, args):
         self.require()
-        if not isinstance(kernel, Mc2Kernel) or kernel.ctx is not self:
-            raise ValueError("Expected an MC2 kernel compiled for this context")
+        if not isinstance(kernel, Mc2Kernel):
+            raise TypeError("Expected an MC2 kernel")
+        self._validate(kernel.source)
         if len(args) != len(kernel.params):
             raise ValueError("Wrong MC2 argument count")
         buffers = {}
@@ -118,22 +98,22 @@ class Mc2Context:
                 raise ValueError("MC2 buffers must be valid, naturally aligned and disjoint")
             spans.append((start, end))
             buffers[name] = t
-        ordered = tuple(buffers[name] for name in kernel.artifact.device_params)
+        ordered = tuple(buffers[name] for name in kernel.source.device_params)
         # The framework matches the collective sequence across ranks, checks
         # dynamic tables, and retains its tiling, windows and workspace until wait.
-        request = self.session.launch(kernel.artifact, kernel.binary, ordered, sequence=self.sequence)
+        request = self.session.launch(kernel.source, kernel.binary, ordered, sequence=self.sequence)
         self.sequence += 1
-        run = Mc2Run(self, request, (kernel, args))
-        self.pending.append(run)
-        return run
+        work = Mc2Work(self, request, (kernel, args))
+        self.pending.append(work)
+        return work
 
     def close(self):
         self.require()
         error = None
         try:
-            for run in tuple(self.pending):
+            for work in tuple(self.pending):
                 try:
-                    run.wait()
+                    work.wait()
                 except Exception as exc:
                     error = error or exc
             self.session.close()

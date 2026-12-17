@@ -1,9 +1,10 @@
-"""Thin bindings to installed CANN 9.2 Host APIs; no runtime build or fallback."""
+"""HCCL Host state, CANN bindings and synchronization."""
 
 from __future__ import annotations
 
 import ctypes as C
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 ROOT_INFO_BYTES = 4108
 WINDOW_GRANULARITY = 2 * 1024 * 1024
@@ -127,3 +128,69 @@ class Hccl:
             self._sync_event(event)
         finally:
             self._destroy_event(event)
+
+
+@dataclass(frozen=True)
+class _HcclConfig:
+    rank: int
+    size: int
+    root_info: bytes | None
+    communicator: int | None
+    tensor_from_address: Callable | None
+    current_stream: Callable | None
+
+
+@dataclass(eq=False)
+class HostWork:
+    generation: int
+    event: int
+    stream: object
+    error: Exception | None = None
+    done: bool = False
+
+
+@dataclass
+class _World:
+    generation: int
+    comm: int
+    owned: bool
+    native: Hccl
+    stream: object
+    device: int
+    resources: dict = field(default_factory=dict)
+    pending: set[HostWork] = field(default_factory=set)
+
+
+def _stream_handle(stream):
+    handle = getattr(stream, "npu_stream", stream)
+    if type(handle) is not int or handle < 0:
+        raise TypeError("Expected an ACL stream handle or an NPU Stream")
+    return handle
+
+
+def _stream_on_device(stream, device):
+    bound = getattr(getattr(stream, "device", None), "index", None)
+    if bound is not None and bound != device:
+        raise ValueError("The stream belongs to another device")
+    return _stream_handle(stream)
+
+
+def _complete(world, work):
+    if not work.done:
+        if work not in world.pending:
+            raise ValueError("HostWork was not created by this world")
+        try:
+            world.native.complete_event(work.event)
+        except Exception as exc:
+            work.error = exc
+        finally:
+            world.pending.remove(work)
+            work.done = True
+    if work.error is not None:
+        raise work.error
+
+
+def _drain(world):
+    world.native.sync_stream(_stream_handle(world.stream))
+    for work in tuple(world.pending):
+        _complete(world, work)

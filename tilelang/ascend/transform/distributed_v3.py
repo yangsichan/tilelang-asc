@@ -66,7 +66,7 @@ def _lane_count(kernel, analyzer):
     return lanes
 
 
-def prepare_v3(kernel):
+def prepare_aiv_comm(kernel):
     required, verified, tails = set(), set(), set()
     write_only_drains = set()
     operations = []

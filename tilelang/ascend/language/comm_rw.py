@@ -44,7 +44,7 @@ def control(name, ch):
         raise TypeError("Commit and drain require a CommRW channel")
     args = (access_ptr(ch.workspace, "rw"), ch.lane, ch.peer)
     if name == "drain":
-        # Default to the conservative read handoff until prepare_v3 proves a write-only prefix.
+        # Default to the conservative read handoff until prepare_aiv_comm proves a write-only prefix.
         args += (tirx.const(1, "int32"),)
     emit(name, *args)
 
