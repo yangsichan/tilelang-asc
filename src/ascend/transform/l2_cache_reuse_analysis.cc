@@ -509,14 +509,17 @@ Conclusion AnalyzeSameSite(const AccessSite &site, ProofBudget *budget) {
       }
     }
     conclusion.relation = RegionRelation::kIdentical;
-    if (runs_twice) {
+    if (runs_twice && !site.conditional) {
       conclusion.level = EvidenceLevel::kProven;
       conclusion.detail = "the region does not depend on the loop and the "
                           "loop runs more than once";
-    } else if (trip_unknown) {
+    } else if (runs_twice || trip_unknown) {
       conclusion.level = EvidenceLevel::kLikely;
-      conclusion.detail = "the region does not depend on the loop but the "
-                          "trip count is unknown";
+      conclusion.detail = runs_twice
+                              ? "the region does not depend on the loop, but "
+                                "the access is conditional"
+                              : "the region does not depend on the loop but "
+                                "the trip count is unknown";
     } else {
       conclusion.relation = RegionRelation::kDisjoint;
       conclusion.level = EvidenceLevel::kProven;
@@ -540,7 +543,7 @@ Conclusion AnalyzeSameSite(const AccessSite &site, ProofBudget *budget) {
       region_repeats = true;
     }
   }
-  if (every_loop_runs && region_repeats) {
+  if (!site.conditional && every_loop_runs && region_repeats) {
     conclusion.relation = RegionRelation::kIdentical;
     conclusion.level = EvidenceLevel::kProven;
     conclusion.detail = "a loop the region does not read repeats the same region";

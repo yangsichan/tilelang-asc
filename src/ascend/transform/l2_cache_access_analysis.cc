@@ -213,7 +213,8 @@ public:
    * entry value is only usable when it is itself trusted at the merge point.
    */
   void MergeBranches(const ScalarMap &before, const ScalarMap &then_state,
-                     const ScalarMap &else_state, const PrimExpr &cond) {
+                     const ScalarMap &else_state,
+                     const std::optional<PrimExpr> &cond) {
     // A cell only the else branch wrote is absent from then_state, so the
     // merge walks the union of both branch states.
     std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> cells;
@@ -282,7 +283,7 @@ private:
   }
 
   static std::optional<PrimExpr> MergeValues(
-      const PrimExpr &cond, const std::optional<PrimExpr> &a,
+      const std::optional<PrimExpr> &cond, const std::optional<PrimExpr> &a,
       const std::optional<PrimExpr> &b) {
     if (!a.has_value() || !b.has_value()) {
       return std::nullopt;
@@ -290,7 +291,10 @@ private:
     if (ExprDeepEqual()(a.value(), b.value())) {
       return a;
     }
-    return Select(cond, a.value(), b.value());
+    if (!cond.has_value()) {
+      return std::nullopt;
+    }
+    return Select(cond.value(), a.value(), b.value());
   }
 
   const LoopStoreMap &stored_in_loop_;
@@ -605,6 +609,7 @@ private:
   void VisitStmt_(const IfThenElseNode *op) final {
     const ScalarMap before = state_.Save();
     const bool atomic_before = atomic_armed_;
+    const std::optional<PrimExpr> resolved_cond = ResolveIndex(op->condition);
     ConstrVisitor::VisitExpr(op->condition);
     ScalarMap then_state;
     bool atomic_then = atomic_before;
@@ -635,7 +640,7 @@ private:
       else_state = state_.Save();
       atomic_else = atomic_armed_;
     }
-    state_.MergeBranches(before, then_state, else_state, op->condition);
+    state_.MergeBranches(before, then_state, else_state, resolved_cond);
     // An atomic mode armed on either path stays armed: the merged state must
     // never classify a later store as a plain store.
     atomic_armed_ = atomic_then || atomic_else;
@@ -959,12 +964,13 @@ void ComputeFootprint(AccessSite *site) {
     }
     per_block = SaturatingMul(per_block, trips);
   }
-  site->bytes_per_block = per_block;
+  const bool unmodeled_guard = site->conditional && divisors.empty();
+  site->bytes_per_block = unmodeled_guard ? -1 : per_block;
   int64_t total = per_block;
   for (const PrimExpr &extent : site->block_extents) {
     total = SaturatingMul(total, LowerBound(extent, &ana));
   }
-  site->footprint_bytes = site->conditional && divisors.empty() ? -1 : total;
+  site->footprint_bytes = unmodeled_guard ? -1 : total;
   site->footprint_known = site->footprint_bytes >= 0;
   if (!site->footprint_known && site->note.empty()) {
     site->note = "footprint has no positive lower bound";

@@ -638,3 +638,66 @@ def test_retention_interval_counts_one_iteration_of_a_middle_load():
     # iteration; the whole block would be 256 + 64 * 256 B.
     assert sites[0]["retention_interval_bytes"] == 768
     assert _modes(_run(mod, **{"tl.l2_cache_size_bytes": 4096})) == [None, None, None]
+
+
+def test_branch_merge_with_unresolved_condition_leaves_index_unresolved():
+    # The branch condition reads an uninitialized scalar cell; merging the two
+    # branch values must not leak that unresolved read into the resolved region.
+    a = _gm("A", 256)
+    ub = _ub("ub", 64)
+    idx_cell = tirx.decl_buffer((1,), "int32", name="idx", scope="local.var")
+    cond_cell = tirx.decl_buffer((1,), "int32", name="cond", scope="local.var")
+    body = seq(
+        tirx.BufferStore(idx_cell, 0, [0]),
+        tirx.IfThenElse(
+            cond_cell[0] > 0,
+            tirx.BufferStore(idx_cell, 1, [0]),
+            tirx.Evaluate(tirx.const(0, "int32")),
+        ),
+        copy(a, ub, src_indices=[idx_cell[0] * 64], src_shape=[64]),
+    )
+    body, _ = _in_blocks(body, 1)
+    site = _sites(kernel(body, buffers=[ub, idx_cell, cond_cell], params=[a]))[0]
+    assert site["region_resolved"] is False
+    assert site["reuse"] == "unknown"
+    assert site["decision"]["mode"] is None
+
+
+def test_conditional_same_site_loop_is_not_proven_reuse():
+    # A loop-invariant region under a guard may run only once (e.g. i == 0), so
+    # same-site reuse must not be reported as proven.
+    a = _gm("A", 64)
+    ub = _ub("ub", 64)
+    step = tirx.Var("step", "int32")
+    body = tirx.IfThenElse(
+        step == 0,
+        copy(a, ub, src_indices=[0], src_shape=[64]),
+        tirx.Evaluate(tirx.const(0, "int32")),
+    )
+    body = tirx.For(step, 0, 4, tirx.ForKind.SERIAL, body)
+    body, _ = _in_blocks(body, 1)
+    site = _sites(kernel(body, buffers=[ub], params=[a]))[0]
+    same_site = _conclusion(site, "same_site")
+    assert same_site["level"] != "proven"
+    assert site["evidence"] != "proven"
+
+
+def test_unmodeled_conditional_middle_load_is_excluded_from_retention_interval():
+    # A load behind an unmodeled condition has no proven per-block lower bound
+    # and must not inflate the retention interval of surrounding reused reads.
+    a, b = _gm("A", 64), _gm("B", 64)
+    ub1, ub2, ub3 = _ub("ub1", 64), _ub("ub2", 64), _ub("ub3", 64)
+    flag = tirx.Var("flag", "int32")
+    body = seq(
+        copy(a, ub1, src_indices=[0], src_shape=[64]),
+        tirx.IfThenElse(
+            flag > 0,
+            copy(b, ub2, src_indices=[0], src_shape=[64]),
+            tirx.Evaluate(tirx.const(0, "int32")),
+        ),
+        copy(a, ub3, src_indices=[0], src_shape=[64]),
+    )
+    body, _ = _in_blocks(body, 1)
+    sites = _sites(kernel(body, buffers=[ub1, ub2, ub3], params=[a, b, flag]), capacity=512)
+    assert sites[1]["bytes_per_block"] == -1
+    assert sites[0]["retention_interval_bytes"] == 256
