@@ -108,6 +108,25 @@ def test_dma_bursts_follow_both_physical_row_boundaries(src_shape, dst_shape, sr
     _equal([copy.args[i] for i in indices], expected)
 
 
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+def test_dma_three_modes_preserves_diagnostic(store):
+    src = tirx.decl_buffer((2, 4, 64), "float16", name="src", scope="shared.dyn" if store else "global")
+    dst = tirx.decl_buffer((2, 3, 48), "float16", name="dst", scope="global" if store else "shared.dyn")
+    diagnostic = r"PlanMTECopy: >2D strided copy not yet supported\. src has 3 modes, dst has 1 modes after coalesce\."
+    with pytest.raises(tvm.error.InternalError, match=diagnostic):
+        _lower(src, dst, _region(src, (2, 3, 48)))
+
+
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+def test_dma_incompatible_row_boundaries_preserves_diagnostic(store):
+    # The same logical slice coalesces to four rows of 4 and two rows of 8.
+    src = tirx.decl_buffer((2, 2, 8), "float16", name="src", scope="shared.dyn" if store else "global")
+    dst = tirx.decl_buffer((2, 3, 4), "float16", name="dst", scope="global" if store else "shared.dyn")
+    diagnostic = r"PlanMTECopy: incompatible 2D row boundaries require outer-loop lowering, got src inner=4 and dst inner=8\."
+    with pytest.raises(tvm.error.InternalError, match=diagnostic):
+        _lower(src, dst, _region(src, (2, 2, 4)), _region(dst, (2, 2, 4)))
+
+
 @pytest.mark.parametrize("case", ["whole-buffer", "strided-slice", "symbolic-strided-slice"])
 @pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
 def test_dma_copy_preserves_buffer_element_offsets(case, store):

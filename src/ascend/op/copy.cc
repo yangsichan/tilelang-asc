@@ -25,6 +25,7 @@
 
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tvm {
@@ -453,7 +454,10 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
   PrimExpr call;
   if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
-    MTECopy2D plan = PlanMTECopy(src_region, dst_region, analyzer);
+    auto result = PlanMTECopy(src_region, dst_region, analyzer);
+    ICHECK(std::holds_alternative<MTECopy2D>(result))
+        << std::get<std::string>(result);
+    const auto &plan = std::get<MTECopy2D>(result);
 
     PrimExpr plan_row_bytes =
         AscendMTEBytesFromElements(plan.row_elems, elem_bits);
