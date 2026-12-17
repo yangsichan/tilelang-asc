@@ -109,6 +109,7 @@ private:
   int simtvf_helper_counter_{0};
   int simdvf_helper_counter_{0};
   VFMode vf_mode_{VFMode::kNone};
+  bool vf_uses_non_saturating_vcvt_{false};
 
   bool has_gemm_l0_{false};
   bool has_gemm_l1_{false};
@@ -129,7 +130,7 @@ private:
       unroll_factor_;
 
   ffi::Array<Var> CollectVFCaptures(const SBlockNode *op) const;
-  void EmitVFFunction(const SBlockNode *op, const ffi::Array<Var> &captures,
+  bool EmitVFFunction(const SBlockNode *op, const ffi::Array<Var> &captures,
                       const std::string &helper_name,
                       const std::string &func_attrs, VFMode vf_mode);
   void EmitPhiloxVectorFloat(std::ostream &os, const std::string &distribution,
