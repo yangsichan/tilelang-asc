@@ -30,6 +30,8 @@ constexpr const char *kAscendTask = "tl.ascend_task";
 // task materialized from the enclosed statements. Consumed by
 // MaterializeScheduleUnits before AutoSchedule.
 constexpr const char *kAscendStage = "tl.ascend_stage";
+// PrimFunc provenance from InsertSync, carried to device code generation.
+constexpr const char *kAscendSyncInserted = "tl.ascend_sync_inserted";
 
 // Short-lived scheduled-TIR wrapper shared by AutoSchedule, AssignCore,
 // PrepareMultiBuffer, ResolveCore, InsertSync, MaterializeMultiBuffer, and
