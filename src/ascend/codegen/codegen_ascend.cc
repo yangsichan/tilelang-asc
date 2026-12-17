@@ -1478,6 +1478,17 @@ void CodeGenTileLangAscend::EmitUbufToGmCopy_(const CallNode *op) {
                  {op->args[7]}});
 }
 
+void CodeGenTileLangAscend::EmitUbufToUbufCopy_(const CallNode *op) {
+  ICHECK_EQ(op->args.size(), 6)
+      << "tl.ascend_copy_ubuf_to_ubuf expects exactly 6 arguments";
+  EmitCApiCall_("asc_copy_ub2ub", {{op->args[0], "(__ubuf__ void*)(", ")"},
+                                   {op->args[1], "(__ubuf__ void*)(", ")"},
+                                   {op->args[2]},
+                                   {op->args[3]},
+                                   {op->args[4]},
+                                   {op->args[5]}});
+}
+
 void CodeGenTileLangAscend::EmitGmToL1Copy_(const CallNode *op) {
   ICHECK(op->args.size() == 12 || op->args.size() == 14)
       << "tl.ascend_copy_gm_to_cbuf expects 12 or 14 arguments";
@@ -1778,6 +1789,8 @@ bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
     EmitSetCopyPadValue_(op);
   } else if (op->op.same_as(tl::ascend_copy_ubuf_to_gm())) {
     EmitUbufToGmCopy_(op);
+  } else if (op->op.same_as(tl::ascend_copy_ubuf_to_ubuf())) {
+    EmitUbufToUbufCopy_(op);
   } else if (op->op.same_as(tl::ascend_copy_gm_to_cbuf())) {
     EmitGmToL1Copy_(op);
   } else if (op->op.same_as(tl::ascend_fill_l1())) {
