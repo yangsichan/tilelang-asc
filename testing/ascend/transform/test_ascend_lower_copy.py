@@ -6,6 +6,7 @@ import pytest
 from tilelang import tvm, transform as tl_transform
 from tilelang.ascend import language as T, transform
 from tilelang.layout import (
+    Layout,
     make_ascend_nz_layout,
     make_ascend_l0c_layout,
     make_ascend_major_k_layout,
@@ -26,9 +27,11 @@ def _region(buffer, extents=None, mins=None):
     )
 
 
-def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings=None, wrap=None, normalize=False, **kwargs):
+def _lower(
+    src, dst, src_region=None, dst_region=None, *, layouts=None, bindings=None, wrap=None, normalize=False, target="ascend", **kwargs
+):
     copy = T.copy(src_region if src_region is not None else src, dst_region if dst_region is not None else dst, **kwargs)
-    buffers = [src, dst]
+    buffers = [src] if src.same_as(dst) else [src, dst]
     for buffer in layouts or {}:
         if not any(buffer.same_as(b) for b in buffers):
             buffers.append(buffer)
@@ -43,7 +46,7 @@ def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings
         alloc_buffers=[b for b in buffers if b.scope() != "global"],
         annotations={"layout_map": layouts or {}, "tl.l0_sf_bindings": bindings or {}},
     )
-    target = tvm.target.Target("ascend")
+    target = tvm.target.Target(target)
     body = tirx.SBlockRealize([], True, root)
     params = [b.data for b in globals_]
     params += tirx.analysis.undefined_vars(body, params)
@@ -106,6 +109,318 @@ def test_dma_bursts_follow_both_physical_row_boundaries(src_shape, dst_shape, sr
     # Burst count, bytes per burst, source pitch, destination pitch (bytes).
     indices = (3, 4, 7, 6) if store else (3, 4, 9, 10)
     _equal([copy.args[i] for i in indices], expected)
+
+
+@pytest.mark.parametrize(
+    "src_shape,dst_shape,extent,expected",
+    [
+        ((128, 128), (128, 128), (128, 128), (1, 1024, 0, 0)),
+        ((4, 64), (4, 48), (4, 48), (4, 3, 1, 0)),
+        ((4, 48), (4, 64), (4, 48), (4, 3, 0, 1)),
+        ((4, 64), (4, 80), (4, 48), (4, 3, 1, 2)),
+    ],
+    ids=["contiguous", "src-gap", "dst-gap", "both-gaps"],
+)
+def test_ub_to_ub_bursts(src_shape, dst_shape, extent, expected):
+    src = tirx.decl_buffer(src_shape, "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer(dst_shape, "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, extent), _region(dst, extent))
+    (copy,) = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    dst_ptr, src_ptr, count, length, src_gap, dst_gap = copy.args
+    assert dst_ptr.args[1].same_as(dst.data)
+    assert src_ptr.args[1].same_as(src.data)
+    # Burst length and both gaps are in 32-byte blocks.
+    _equal([count, length, src_gap, dst_gap], expected)
+
+
+@pytest.mark.parametrize("shape,blocks", [((16,), 1), ((2, 3, 128), 48)], ids=["one-block", "compact-3d"])
+def test_ub_to_ub_contiguous_geometry(shape, blocks):
+    src = tirx.decl_buffer(shape, "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer(shape, "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, shape), _region(dst, shape))
+    (copy,) = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    dst_ptr, src_ptr, count, length, src_gap, dst_gap = copy.args
+    _equal([count, length, src_gap, dst_gap], [1, blocks, 0, 0])
+    for ptr, mask in ((dst_ptr, 2), (src_ptr, 1)):
+        _equal([ptr.args[2], ptr.args[3], ptr.args[4]], [0, blocks * 16, mask])
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "int8",
+        "uint8",
+        "int16",
+        "uint16",
+        "int32",
+        "uint32",
+        "int64",
+        "uint64",
+        "float16",
+        "bfloat16",
+        "float32",
+        "float64",
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e8m0fnu",
+        "float4_e2m1fn",
+    ],
+)
+def test_ub_to_ub_dtype_geometry(dtype):
+    src = tirx.decl_buffer((4, 192), dtype, name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((4, 256), dtype, name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, (4, 128), (0, 64)), _region(dst, (4, 128), (0, 64)))
+    (copy,) = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    dst_ptr, src_ptr, count, length, src_gap, dst_gap = copy.args
+    # 64 logical elements occupy one block for packed FP4, two for FP8, etc.
+    blocks = tvm.DataType(dtype).bits // 4
+    _equal([count, length, src_gap, dst_gap], [4, 2 * blocks, blocks, 2 * blocks])
+    _equal([src_ptr.args[2], src_ptr.args[3]], [64, 3 * 192 + 128])
+    _equal([dst_ptr.args[2], dst_ptr.args[3]], [64, 3 * 256 + 128])
+
+
+def _assert_ub_to_ub_fallback(after, src, dst):
+    assert not calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    assert any(load.buffer.data.same_as(src.data) for load in nodes(after, tirx.BufferLoad))
+    assert any(store.buffer.data.same_as(dst.data) for store in nodes(after, tirx.BufferStore))
+
+
+@pytest.mark.parametrize(
+    "dtype,width,start,cols",
+    [
+        ("int4", 128, 0, 64),
+        ("uint4", 128, 0, 64),
+        ("float4_e2m1_unpacked", 128, 0, 64),
+        ("float4_e2m1fn", 128, 1, 64),
+        ("float4_e2m1fn", 128, 0, 65),
+        ("float4_e2m1fn", 129, 0, 64),
+    ],
+    ids=["int4", "uint4", "unpacked", "odd-offset", "odd-length", "odd-gap"],
+)
+def test_ub_to_ub_dtype_fallback(dtype, width, start, cols):
+    if dtype == "float4_e2m1_unpacked":
+        dtype = T.float4_e2m1_unpacked
+    src = tirx.decl_buffer((4, width), dtype, name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((4, 128), dtype, name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, (4, cols), (0, start)), _region(dst, (4, cols)))
+    _assert_ub_to_ub_fallback(after, src, dst)
+
+
+def test_ub_to_ub_same_width_cast():
+    src = tirx.decl_buffer((64,), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((64,), "int16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst)
+    _assert_ub_to_ub_fallback(after, src, dst)
+    assert nodes(after, tirx.Cast)
+
+
+def test_ub_to_ub_strided_offsets():
+    src = tirx.decl_buffer((6, 64), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((6, 80), "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, (4, 48), (1, 16)), _region(dst, (4, 48), (2, 16)))
+    (copy,) = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    dst_ptr, src_ptr, count, length, src_gap, dst_gap = copy.args
+    _equal([count, length, src_gap, dst_gap], [4, 3, 1, 2])
+    _equal([src_ptr.args[2], src_ptr.args[3]], [64 + 16, 3 * 64 + 48])
+    _equal([dst_ptr.args[2], dst_ptr.args[3]], [2 * 80 + 16, 3 * 80 + 48])
+
+
+@pytest.mark.parametrize(
+    "rows,src_width,dst_width",
+    [(4, 49, 48), (4, 48, 49), (4096, 64, 48)],
+    ids=["src-gap", "dst-gap", "count-overflow"],
+)
+def test_ub_to_ub_invalid_bursts(rows, src_width, dst_width):
+    src = tirx.decl_buffer((rows, src_width), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((rows, dst_width), "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, (rows, 48)), _region(dst, (rows, 48)))
+    _assert_ub_to_ub_fallback(after, src, dst)
+
+
+@pytest.mark.parametrize(
+    "count,length,src_gap,dst_gap,valid",
+    [
+        (4095, 1, 1, 0, True),
+        (1, 65535, 0, 0, True),
+        (1, 65536, 0, 0, False),
+        (2, 1, 65535, 65535, True),
+        (2, 1, 65536, 0, False),
+        (2, 1, 0, 65536, False),
+    ],
+    ids=["max-count", "max-length", "length-overflow", "max-gaps", "src-overflow", "dst-overflow"],
+)
+def test_ub_to_ub_field_limits(count, length, src_gap, dst_gap, valid):
+    # Synthetic IR only. These field limits exceed physical UB capacity.
+    src = tirx.decl_buffer((count, (length + src_gap) * 16), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((count, (length + dst_gap) * 16), "float16", name="dst", scope="shared.dyn")
+    extent = (count, length * 16)
+    after = _lower(src, dst, _region(src, extent), _region(dst, extent))
+    copies = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    if valid:
+        (copy,) = copies
+        _equal(list(copy.args)[2:], [count, length, src_gap, dst_gap])
+    else:
+        _assert_ub_to_ub_fallback(after, src, dst)
+
+
+@pytest.mark.parametrize("case", ["overlap", "strides", "layout", "out-of-bounds", "offset-overflow", "shape-overflow", "pto"])
+def test_ub_to_ub_unsafe_region(case):
+    shape = (65537, 65536) if case == "shape-overflow" else (4, 64)
+    src = tirx.decl_buffer(
+        shape,
+        "float16",
+        name="src",
+        scope="shared.dyn",
+        elem_offset=2**31 - 16 if case == "offset-overflow" else 0,
+        strides=(80, 1) if case == "strides" else None,
+    )
+    dst = src if case == "overlap" else tirx.decl_buffer((4, 64), "float16", name="dst", scope="shared.dyn")
+    layouts = {src: Layout(shape, lambda i, j: j * 4 + i)} if case == "layout" else None
+    target = {"kind": "ascend", "keys": ["pto", "ascend"]} if case == "pto" else "ascend"
+    start = (65536 if case == "shape-overflow" else 0, 32 if case == "out-of-bounds" else 0)
+    after = _lower(src, dst, _region(src, (1, 48), start), _region(dst, (1, 48), (0, 16)), layouts=layouts, target=target)
+    _assert_ub_to_ub_fallback(after, src, dst)
+
+
+@pytest.mark.parametrize("case", ["aligned", "unaligned", "unbounded", "dynamic-length"])
+def test_ub_to_ub_dynamic_region(case):
+    src = tirx.decl_buffer((128,), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((128,), "float16", name="dst", scope="shared.dyn")
+    i = tirx.Var("i", "int32")
+    length = (i + 1) * 16 if case == "dynamic-length" else 16
+    start = 0 if case == "dynamic-length" else i if case == "unaligned" else i * 16
+    wrap = None if case == "unbounded" else lambda body: tirx.For(i, 0, 8, tirx.ForKind.SERIAL, body)
+    after = _lower(src, dst, _region(src, (length,), (start,)), _region(dst, (length,)), wrap=wrap)
+    copies = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    if case in ("aligned", "dynamic-length"):
+        (copy,) = copies
+        _equal([copy.args[1].args[2], copy.args[3]], [start, i + 1 if case == "dynamic-length" else 1])
+    else:
+        _assert_ub_to_ub_fallback(after, src, dst)
+
+
+def test_ub_to_ub_coalesced_rows():
+    src = tirx.decl_buffer((2, 3, 64), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((2, 3, 80), "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, (2, 3, 48), (0, 0, 16)), _region(dst, (2, 3, 48), (0, 0, 16)))
+    (copy,) = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    _equal(list(copy.args)[2:], [6, 3, 1, 2])
+
+
+def _wrap_simt_copy(copy):
+    # This prefix is the thread-domain marker emitted by the SimtVF frontend.
+    tx = tirx.IterVar(tvm.ir.Range(0, 32), tirx.Var("simtvf_thread", "int32"), tirx.IterVar.ThreadIndex, "threadIdx.x")
+    vf = tirx.SBlock([], [], [], "SIMT_VF", tirx.AttrStmt(tx, "thread_extent", 32, copy))
+    return tirx.SeqStmt([tirx.SBlockRealize([], True, vf), copy])
+
+
+def test_ub_to_ub_simt_scope():
+    src = tirx.decl_buffer((128,), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((128,), "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, wrap=_wrap_simt_copy)
+    (vf,) = [block for block in nodes(after, tirx.SBlock) if block.name_hint == "SIMT_VF"]
+    _assert_ub_to_ub_fallback(vf, src, dst)
+    assert len(calls(after, "tl.ascend_copy_ubuf_to_ubuf")) == 1
+
+
+def test_ub_to_ub_simd_scope():
+    @T.prim_func
+    def main():
+        with T.Kernel(1):
+            src = T.alloc_shared((128,), "float16")
+            dst = T.alloc_shared((128,), "float16")
+            with T.SimdVF():
+                T.copy(src, dst)
+
+    target = tvm.target.Target("ascend")
+    with target:
+        mod = tvm.IRModule({"main": main.with_attr("target", target)})
+        mod = transform.AscendSimdVFLowerParallel()(mod)
+        after = transform.AscendLowerTileOp()(mod)
+    assert calls(after, "tl.simd.vld")
+    assert calls(after, "tl.simd.vsts")
+    assert not calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+
+
+@pytest.mark.parametrize(
+    "src_shape,dst_shape,extent,src_min,dst_min",
+    [
+        ((2, 4, 64), (2, 3, 48), (2, 3, 48), (0, 0, 0), (0, 0, 0)),
+        ((64,), (64,), (33,), (0,), (0,)),
+        ((64,), (64,), (32,), (1,), (0,)),
+        ((64,), (64,), (32,), (0,), (1,)),
+    ],
+    ids=["three-modes", "unaligned-length", "unaligned-src", "unaligned-dst"],
+)
+def test_ub_to_ub_falls_back_to_elementwise_copy(src_shape, dst_shape, extent, src_min, dst_min):
+    src = tirx.decl_buffer(src_shape, "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer(dst_shape, "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, _region(src, extent, src_min), _region(dst, extent, dst_min))
+    _assert_ub_to_ub_fallback(after, src, dst)
+
+
+def test_ub_to_ub_incompatible_row_boundaries():
+    # Both row lengths are aligned, but four rows of 32 cannot share a
+    # single burst geometry with two rows of 64.
+    src = tirx.decl_buffer((2, 2, 64), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((2, 3, 32), "float16", name="dst", scope="shared.dyn")
+    extent = (2, 2, 32)
+    after = _lower(src, dst, _region(src, extent), _region(dst, extent))
+    _assert_ub_to_ub_fallback(after, src, dst)
+
+
+@pytest.mark.parametrize(
+    "src_offset,dst_offset,valid",
+    [(8, 24, True), (9, 24, False), (8, 25, False)],
+    ids=["combined-aligned", "src-misaligned", "dst-misaligned"],
+)
+def test_ub_to_ub_combined_offsets(src_offset, dst_offset, valid):
+    src = tirx.decl_buffer((4, 64), "float16", name="src", scope="shared", elem_offset=src_offset)
+    dst = tirx.decl_buffer((4, 80), "float16", name="dst", scope="shared.dyn", elem_offset=dst_offset)
+    after = _lower(src, dst, _region(src, (2, 32), (1, 8)), _region(dst, (2, 32), (2, 8)))
+    copies = calls(after, "tl.ascend_copy_ubuf_to_ubuf")
+    if valid:
+        (copy,) = copies
+        dst_ptr, src_ptr, count, length, src_gap, dst_gap = copy.args
+        _equal([src_ptr.args[2], dst_ptr.args[2]], [80, 192])
+        _equal([count, length, src_gap, dst_gap], [2, 2, 2, 3])
+    else:
+        _assert_ub_to_ub_fallback(after, src, dst)
+
+
+def test_ub_to_ub_preserves_copy_hint():
+    src = tirx.decl_buffer((64,), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((64,), "float16", name="dst", scope="shared.dyn")
+    after = _lower(src, dst, coalesced_width=4)
+    _assert_ub_to_ub_fallback(after, src, dst)
+
+
+def test_ub_to_ub_possibly_empty_burst():
+    src = tirx.decl_buffer((128,), "float16", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((128,), "float16", name="dst", scope="shared.dyn")
+    i = tirx.Var("i", "int32")
+    extent = (i * 16,)
+    after = _lower(src, dst, _region(src, extent), _region(dst, extent), wrap=lambda body: tirx.For(i, 0, 8, tirx.ForKind.SERIAL, body))
+    _assert_ub_to_ub_fallback(after, src, dst)
+
+
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+def test_dma_three_modes_preserves_diagnostic(store):
+    src = tirx.decl_buffer((2, 4, 64), "float16", name="src", scope="shared.dyn" if store else "global")
+    dst = tirx.decl_buffer((2, 3, 48), "float16", name="dst", scope="global" if store else "shared.dyn")
+    diagnostic = r"PlanMTECopy: >2D strided copy not yet supported\. src has 3 modes, dst has 1 modes after coalesce\."
+    with pytest.raises(tvm.error.InternalError, match=diagnostic):
+        _lower(src, dst, _region(src, (2, 3, 48)))
+
+
+@pytest.mark.parametrize("store", [False, True], ids=["gm-to-ub", "ub-to-gm"])
+def test_dma_incompatible_row_boundaries_preserves_diagnostic(store):
+    # The same logical slice coalesces to four rows of 4 and two rows of 8.
+    src = tirx.decl_buffer((2, 2, 8), "float16", name="src", scope="shared.dyn" if store else "global")
+    dst = tirx.decl_buffer((2, 3, 4), "float16", name="dst", scope="global" if store else "shared.dyn")
+    diagnostic = r"PlanMTECopy: incompatible 2D row boundaries require outer-loop lowering, got src inner=4 and dst inner=8\."
+    with pytest.raises(tvm.error.InternalError, match=diagnostic):
+        _lower(src, dst, _region(src, (2, 2, 4)), _region(dst, (2, 2, 4)))
 
 
 @pytest.mark.parametrize("case", ["whole-buffer", "strided-slice", "symbolic-strided-slice"])
@@ -537,14 +852,7 @@ def test_alignment_checks_only_nonempty_iterations_but_preserves_the_guard(axis,
 def test_simt_copy_is_lowered_per_thread_and_does_not_change_later_dma():
     src = tirx.decl_buffer((64,), "float32", name="src")
     dst = tirx.decl_buffer((64,), "float32", name="dst", scope="shared.dyn")
-    # This prefix is the thread-domain marker emitted by the SimtVF frontend.
-    tx = tirx.IterVar(tvm.ir.Range(0, 32), tirx.Var("simtvf_thread", "int32"), tirx.IterVar.ThreadIndex, "threadIdx.x")
-
-    def wrap(copy):
-        vf = tirx.SBlock([], [], [], "SIMT_VF", tirx.AttrStmt(tx, "thread_extent", 32, copy))
-        return tirx.SeqStmt([tirx.SBlockRealize([], True, vf), copy])
-
-    after = _lower(src, dst, wrap=wrap)
+    after = _lower(src, dst, wrap=_wrap_simt_copy)
     (vf,) = [block for block in nodes(after, tirx.SBlock) if block.name_hint == "SIMT_VF"]
     assert not calls(vf, "tl.ascend_copy_gm_to_ubuf")
     assert any(load.buffer.data.same_as(src.data) for load in nodes(vf, tirx.BufferLoad))

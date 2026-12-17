@@ -76,6 +76,51 @@ def test_sync_respects_atomic_task_boundary(guard_inside_task):
                 tvm.ir.assert_structural_equal(guards[-1], enabled)
 
 
+@pytest.mark.parametrize(
+    "first,second,pipe",
+    [
+        ("load-src", "move", "MTE2_V"),
+        ("move", "store-dst", "V_MTE3"),
+        ("move", "load-src", "V_MTE2"),
+        ("store-dst", "move", "MTE3_V"),
+        ("load-dst", "move", "MTE2_V"),
+        ("move", "load-dst", "V_MTE2"),
+    ],
+    ids=["raw-src", "raw-dst", "war-src", "war-dst", "waw-load-first", "waw-move-first"],
+)
+def test_ub_to_ub_dependency(first, second, pipe):
+    gm = tirx.decl_buffer((64,), "float32", name="gm")
+    src = tirx.decl_buffer((64,), "float32", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((64,), "float32", name="dst", scope="shared.dyn")
+    ops = {"load-src": copy(gm, src), "load-dst": copy(gm, dst), "move": copy(src, dst), "store-dst": copy(dst, gm)}
+    before = kernel(seq(unit(ops[first]), unit(ops[second])), buffers=[src, dst], params=[gm])
+    after = transform.InsertSync()(before)
+    trace = []
+    for call in nodes(after, tirx.Call):
+        if call.op.name == "tl.tileop.ascend_copy":
+            trace.append("copy")
+        elif call.op.name in ("tl.ascend_set_flag", "tl.ascend_wait_flag"):
+            trace.append(call.op.name)
+    assert trace == ["copy", "tl.ascend_set_flag", "tl.ascend_wait_flag", "copy"]
+    (notify,) = _events(after, "set", pipe)
+    (wait,) = _events(after, "wait", pipe)
+    tvm.ir.assert_structural_equal(notify.args[1], wait.args[1])
+
+
+@pytest.mark.parametrize("start", [32, 64], ids=["overlap", "adjacent"])
+def test_ub_to_ub_slice_dependency(start):
+    gm = tirx.decl_buffer((64,), "float32", name="gm")
+    src = tirx.decl_buffer((128,), "float32", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((64,), "float32", name="dst", scope="shared.dyn")
+    load = copy(gm, src, dst_shape=[64])
+    move = copy(src, dst, src_indices=[start], src_shape=[64])
+    before = kernel(seq(unit(load), unit(move)), buffers=[src, dst], params=[gm])
+    with tvm.transform.PassContext(config={"tl.disable_shared_memory_reuse": True}):
+        after = transform.InsertSync()(before)
+    assert bool(_events(after, "set", "MTE2_V")) == (start < 64)
+    assert bool(_events(after, "wait", "MTE2_V")) == (start < 64)
+
+
 def test_dma_issue_order_is_not_completion_order():
     a = tirx.decl_buffer((64,), "float32", name="A")
     c = tirx.decl_buffer((64,), "float32", name="C")

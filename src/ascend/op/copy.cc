@@ -9,6 +9,7 @@
 
 #include "ascend/layout/ascend_layouts.h"
 #include "ascend/op/builtin.h"
+#include "ascend/target_utils.h"
 #include "ascend_mte_plan.h"
 #include "backend/common/target_utils.h"
 #include "layout/layout.h"
@@ -23,8 +24,11 @@
 #include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <limits>
+#include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tvm {
@@ -404,6 +408,125 @@ BufferRegion GetL1ToL0SFSourceRegion(const AscendCopyNode &op,
 
 namespace {
 
+PrimExpr MakeCopyAccessPtr(const Buffer &buf, const Array<Range> &ranges,
+                           PrimExpr extent, int rw_mask) {
+  Array<PrimExpr> indices;
+  for (const Range &range : ranges)
+    indices.push_back(range->min);
+  return Call(DataType::Handle(), tl::access_ptr(),
+              {BufferLoad(buf, indices), extent,
+               make_const(DataType::Int(32), rw_mask)});
+}
+
+bool IsUBToUBCopyDType(DataType dtype) {
+  if (dtype.lanes() != 1)
+    return false;
+  if (dtype.is_int() || dtype.is_uint())
+    return dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32 ||
+           dtype.bits() == 64;
+  return dtype == DataType::Float(16) || dtype == DataType::BFloat(16) ||
+         dtype == DataType::Float(32) || dtype == DataType::Float(64) ||
+         dtype.is_float8_e4m3fn() || dtype.is_float8_e5m2() ||
+         dtype.is_float8_e8m0fnu() ||
+         (dtype.is_float4_e2m1fn() && dtype.bits() == 4);
+}
+
+std::optional<Stmt> TryLowerUBToUBCopy(const AscendCopyNode &op,
+                                       const LowerArgs &T,
+                                       arith::Analyzer *analyzer) {
+  const bool is_ub_to_ub_candidate =
+      IsSharedBuffer(op.src) && IsSharedBuffer(op.dst) &&
+      !TargetIsPTO(T.target) && op.annotations.empty() &&
+      !op.src_oob_safe_value.defined() && !op.src->data.same_as(op.dst->data) &&
+      op.src->dtype == op.dst->dtype && IsUBToUBCopyDType(op.src->dtype) &&
+      !op.src_range.empty() && op.src_range.size() == op.dst_range.size();
+  if (!is_ub_to_ub_candidate) {
+    return std::nullopt;
+  }
+
+  // Only plan plain UB regions whose logical strides describe physical storage.
+  auto in_bounds = [&](const Buffer &buf, const Array<Range> &ranges) {
+    if (ranges.size() != buf->shape.size() || !buf->strides.empty() ||
+        !analyzer->CanProve(buf->elem_offset >= 0) ||
+        FindLayoutForBuffer(T.layout_map, buf).defined() ||
+        GetBufferStorageDType(buf) != buf->dtype)
+      return false;
+    // Bound compact strides and flattened indices before PlanMTECopy builds
+    // them. A wrapped product could otherwise look like a legal short burst.
+    constexpr int64_t max_index = std::numeric_limits<int32_t>::max();
+    int64_t capacity = 1;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      const auto &r = ranges[i];
+      int64_t dim = analyzer->const_int_bound(buf->shape[i])->max_value;
+      if (dim <= 0 || dim > max_index / capacity)
+        return false;
+      capacity *= dim;
+      if (!analyzer->CanProve(r->min >= 0) ||
+          !analyzer->CanProve(r->extent > 0) ||
+          !analyzer->CanProve(r->extent <= buf->shape[i]) ||
+          !analyzer->CanProve(r->min <= buf->shape[i] - r->extent))
+        return false;
+    }
+    return analyzer->const_int_bound(buf->elem_offset)->max_value <=
+           max_index - (capacity - 1);
+  };
+  if (!in_bounds(op.src, op.src_range) || !in_bounds(op.dst, op.dst_range))
+    return std::nullopt;
+  for (size_t i = 0; i < op.src_range.size(); ++i) {
+    if (!analyzer->CanProveEqual(op.src_range[i]->extent,
+                                 op.dst_range[i]->extent))
+      return std::nullopt;
+  }
+
+  int bits = op.src->dtype.bits();
+  auto result = PlanMTECopy(
+      StridedLayout::FromBufferRange(op.src, op.src_range, bits),
+      StridedLayout::FromBufferRange(op.dst, op.dst_range, bits), analyzer);
+  // Use the conservative 12-bit burst count limit across CANN versions.
+  constexpr int kMaxBurstCount = 4095;
+  constexpr int kMaxBurstBlocks = 65535;
+  constexpr int kBlockBytes = 32;
+  const auto *plan = std::get_if<MTECopy2D>(&result);
+  if (!plan || !analyzer->CanProve(plan->n_rows > 0) ||
+      !analyzer->CanProve(plan->n_rows <= kMaxBurstCount))
+    return std::nullopt;
+
+  // Gaps exclude the payload and are measured in 32-byte blocks.
+  auto src_gap = analyzer->Simplify(plan->src_stride_elems - plan->row_elems);
+  auto dst_gap = analyzer->Simplify(plan->dst_stride_elems - plan->row_elems);
+  // Keep logical units until alignment is proven, including both FP4 nibbles.
+  const int elems_per_block = kBlockBytes * 8 / bits;
+  auto aligned = [&](const PrimExpr &value) {
+    auto block = make_const(value.dtype(), elems_per_block);
+    return analyzer->CanProveEqual(FloorMod(value, block), 0);
+  };
+  auto fits_field = [&](const PrimExpr &value) {
+    return aligned(value) && analyzer->CanProve(value >= 0) &&
+           analyzer->CanProve(value <= kMaxBurstBlocks * elems_per_block);
+  };
+  if (!aligned(plan->src_offset) || !aligned(plan->dst_offset) ||
+      !analyzer->CanProve(plan->row_elems > 0) ||
+      !fits_field(plan->row_elems) || !fits_field(src_gap) ||
+      !fits_field(dst_gap))
+    return std::nullopt;
+
+  auto blocks = [&](const PrimExpr &value) {
+    return analyzer->Simplify(
+        FloorDiv(value, make_const(value.dtype(), elems_per_block)));
+  };
+  // Each pointer spans through its last row, excluding the trailing gap.
+  auto span = [&](const PrimExpr &stride) {
+    return analyzer->Simplify((plan->n_rows - 1) * stride + plan->row_elems);
+  };
+  PrimExpr dst =
+      MakeCopyAccessPtr(op.dst, op.dst_range, span(plan->dst_stride_elems), 2);
+  PrimExpr src =
+      MakeCopyAccessPtr(op.src, op.src_range, span(plan->src_stride_elems), 1);
+  return Evaluate(Call(DataType::Void(), ascend_copy_ubuf_to_ubuf(),
+                       {dst, src, plan->n_rows, blocks(plan->row_elems),
+                        blocks(src_gap), blocks(dst_gap)}));
+}
+
 Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                   arith::Analyzer *analyzer, DMAPath dma_path) {
   auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
@@ -423,14 +546,6 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
   Array<Range> src_range = NormalizeEmptyUnitAxesForMTE(op.src_range, analyzer);
   Array<Range> dst_range = NormalizeEmptyUnitAxesForMTE(op.dst_range, analyzer);
 
-  auto make_access_ptr = [&](const Buffer &buf, const Array<Range> &ranges,
-                             PrimExpr extent, int rw_mask) -> PrimExpr {
-    Array<PrimExpr> indices;
-    for (const Range &range : ranges)
-      indices.push_back(range->min);
-    return Call(DataType::Handle(), tl::access_ptr(),
-                {BufferLoad(buf, indices), extent, I(rw_mask)});
-  };
   auto region_elements = [&](const Array<Range> &ranges) {
     PrimExpr result = I(1);
     for (const Range &range : ranges) {
@@ -444,8 +559,10 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       op.dst, dst_range, op.dst->dtype.bits() * op.dst->dtype.lanes());
   PrimExpr src_region_elements = region_elements(src_range);
   PrimExpr dst_region_elements = region_elements(dst_range);
-  PrimExpr src_ptr = make_access_ptr(op.src, src_range, src_region_elements, 1);
-  PrimExpr dst_ptr = make_access_ptr(op.dst, dst_range, dst_region_elements, 2);
+  PrimExpr src_ptr =
+      MakeCopyAccessPtr(op.src, src_range, src_region_elements, 1);
+  PrimExpr dst_ptr =
+      MakeCopyAccessPtr(op.dst, dst_range, dst_region_elements, 2);
 
   PrimExpr sid = I(0);
   PrimExpr zero = I(0);
@@ -453,7 +570,10 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
   PrimExpr call;
   if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
-    MTECopy2D plan = PlanMTECopy(src_region, dst_region, analyzer);
+    auto result = PlanMTECopy(src_region, dst_region, analyzer);
+    ICHECK(std::holds_alternative<MTECopy2D>(result))
+        << std::get<std::string>(result);
+    const auto &plan = std::get<MTECopy2D>(result);
 
     PrimExpr plan_row_bytes =
         AscendMTEBytesFromElements(plan.row_elems, elem_bits);
@@ -464,9 +584,9 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
     PrimExpr plan_total_elems = plan.row_elems * plan.n_rows;
     PrimExpr plan_src_ptr =
-        make_access_ptr(op.src, src_range, plan_total_elems, 1);
+        MakeCopyAccessPtr(op.src, src_range, plan_total_elems, 1);
     PrimExpr plan_dst_ptr =
-        make_access_ptr(op.dst, dst_range, plan_total_elems, 2);
+        MakeCopyAccessPtr(op.dst, dst_range, plan_total_elems, 2);
     PrimExpr plan_total_bytes = plan_row_bytes * plan.n_rows;
 
     // Ascend GM->UB padding (data_select): an unaligned row is right-padded up
@@ -1183,6 +1303,8 @@ struct AscendCopyImpl {
       if (dma_path != DMAPath::kNone) {
         return LowerDMACopy(op, T, analyzer, dma_path);
       }
+      if (auto copy = TryLowerUBToUBCopy(op, T, analyzer))
+        return *copy;
     }
 
     return LowerAscendNormalCopy(op, T, analyzer);

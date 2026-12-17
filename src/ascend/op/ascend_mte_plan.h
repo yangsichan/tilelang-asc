@@ -19,8 +19,10 @@
 #include <tvm/tirx/op.h>
 
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tvm {
@@ -356,9 +358,11 @@ struct MTECopy2D {
 /// sides must expose both the same innermost row boundary and the same row
 /// count; otherwise one 2D MTE descriptor cannot represent both address
 /// sequences with constant row strides.
-inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
-                             const StridedLayout &dst_raw,
-                             arith::Analyzer *analyzer) {
+/// Return a diagnostic for layouts that cannot use one descriptor. Callers
+/// decide whether to reject the copy or fall back to element-wise lowering.
+inline std::variant<MTECopy2D, std::string>
+PlanMTECopy(const StridedLayout &src_raw, const StridedLayout &dst_raw,
+            arith::Analyzer *analyzer) {
   auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
 
   // 1. Coalesce both sides independently
@@ -370,10 +374,13 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
   // layouts out of the structural cases below.
   ICHECK(!src.modes.empty() && !dst.modes.empty())
       << "PlanMTECopy: empty coalesced layout.";
-  ICHECK(src.modes.size() <= 2 && dst.modes.size() <= 2)
-      << "PlanMTECopy: >2D strided copy not yet supported. " << "src has "
-      << src.modes.size() << " modes, " << "dst has " << dst.modes.size()
-      << " modes after coalesce.";
+  if (src.modes.size() > 2 || dst.modes.size() > 2) {
+    std::ostringstream error;
+    error << "PlanMTECopy: >2D strided copy not yet supported. src has "
+          << src.modes.size() << " modes, dst has " << dst.modes.size()
+          << " modes after coalesce.";
+    return error.str();
+  }
   ICHECK(analyzer->CanProveEqual(src.modes[0].stride, I(1)) &&
          analyzer->CanProveEqual(dst.modes[0].stride, I(1)))
       << "PlanMTECopy: innermost MTE modes must be contiguous, got src stride "
@@ -421,10 +428,14 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
     src_stride_elems = row_elems;
     dst_stride_elems = dst.modes[1].stride;
   } else {
-    ICHECK(analyzer->CanProveEqual(src.modes[0].size, dst.modes[0].size))
-        << "PlanMTECopy: incompatible 2D row boundaries require outer-loop "
-           "lowering, got src inner="
-        << src.modes[0].size << " and dst inner=" << dst.modes[0].size << ".";
+    if (!analyzer->CanProveEqual(src.modes[0].size, dst.modes[0].size)) {
+      std::ostringstream error;
+      error << "PlanMTECopy: incompatible 2D row boundaries require outer-loop "
+               "lowering, got src inner="
+            << src.modes[0].size << " and dst inner=" << dst.modes[0].size
+            << ".";
+      return error.str();
+    }
     ICHECK(analyzer->CanProveEqual(src.modes[1].size, dst.modes[1].size))
         << "PlanMTECopy: source and destination row counts differ, got src="
         << src.modes[1].size << " and dst=" << dst.modes[1].size << ".";
@@ -438,10 +449,13 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
   // rounds every row up and can overrun the packed destination.
   if (src.elem_bits < 8) {
     PrimExpr row_bits = analyzer->Simplify(row_elems * I(src.elem_bits));
-    ICHECK(analyzer->CanProveEqual(FloorMod(row_bits, I(8)), I(0)))
-        << "PlanMTECopy: packed sub-byte row must be byte-aligned, got "
-        << row_elems << " elements at " << src.elem_bits
-        << " bits per element.";
+    if (!analyzer->CanProveEqual(FloorMod(row_bits, I(8)), I(0))) {
+      std::ostringstream error;
+      error << "PlanMTECopy: packed sub-byte row must be byte-aligned, got "
+            << row_elems << " elements at " << src.elem_bits
+            << " bits per element.";
+      return error.str();
+    }
   }
 
   return MTECopy2D{
