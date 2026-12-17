@@ -210,3 +210,123 @@ both outputs. It alternates a two-kernel reduce/unpack reference with the
 fused kernel. The JSON includes synchronized call latency and per-call stream
 time for a replayed graph of 16 operations. Both measurements cover only the
 local epilogue after the two packets are available.
+
+## MC2 AllGather on Ascend 950
+
+Use a single AIV block. The P0 exporter creates one MC2 client per kernel
+and finalizes it on exit. Callers pass GM buffers directly. The host supplies
+the communicator context, a device pointer to the tiling and the GM address
+table in the final `tl_p0_launch` argument. Bind GM addresses in exported
+device parameter order. Rebuild the native library after updating the ops.
+
+```python
+with T.Kernel(1):
+    work = T.mc2_all_gather(Input, Gathered, world_size=3, send_count=128,
+                            stride_count=320, repeat=2)
+    T.mc2_commit(work)
+    T.mc2_commit(work)
+    T.mc2_wait(work)
+    T.mc2_wait(work)
+```
+
+`T.mc2_all_gather(x, y)` defaults to two ranks and one deferred round.
+Every call returns a Work. By default, commit each round when its data is
+ready. With `commit=True`, AllGather submits all rounds. In both cases wait
+once per round, finishing earlier requests first, before consuming the result.
+Use at most 63 requests per launch. Keep calls unconditional in one block.
+
+### Counts and ordering
+
+Use contiguous GM regions in separate buffers with matching FP32 or INT32
+types. The runner tests FP32 on the AICPU TS backend. All ranks must agree
+on a static `world_size`, a per-round `send_count`, a rank pitch
+`stride_count` and a round count `repeat` (1–255). Sizes are in elements.
+Omitting `send_count` divides the static input evenly over the rounds.
+The input must hold `total = send_count * repeat`. Zero stride packs the
+slots. Rank r starts at `r * pitch`, where `pitch = stride_count or total`.
+Allow at least `(world_size - 1) * pitch + total` output elements and keep
+`pitch >= total`. Extra capacity is allowed.
+
+Counts, stride and repeat may be runtime integers. Supply `send_count` for
+a runtime repeat. Use a serial loop over exactly that repeat with one Work
+per loop. P0 checks submission order at export. The device checks the rank
+count and buffer capacities before issuing the operation.
+
+```python
+with T.Kernel(1):
+    work = T.mc2_all_gather(Input, Gathered, world_size=3, send_count=count,
+                            stride_count=stride, repeat=rounds, commit=True)
+    for _ in T.serial(rounds):
+        T.mc2_wait(work)
+```
+
+Export with `export_source(kernel, backend="mc2_aicpu_ts")` and build the
+result with `compile_device`. Use the matching server and tiling for the
+selected backend. The existing `mc2_ccu` exporter uses the same P0 interface.
+
+### Build and run
+
+Use a built source checkout and the same CANN environment on all ranks.
+Run from the repository root. Select healthy process-visible device IDs.
+
+```bash
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
+sdk="$ASCEND_HOME_PATH"
+export ASCEND_AICPU_PATH="$sdk" ASCEND_OPP_PATH="$sdk/opp"
+export HCCL_CONNECT_TIMEOUT=120
+out=build/mc2-all-gather
+# Bypass editable installations so imports use this checkout.
+export LD_LIBRARY_PATH="$PWD/build/lib:${LD_LIBRARY_PATH:-}"
+deps="$PWD/build/mc2-all-gather/py$(python -S -c 'import sys; print("%d%d" % sys.version_info[:2])')"
+export PYTHONPATH="$PWD:$deps:${PYTHONPATH:-}:$(python -S -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0 TVM_FFI_DISABLE_TORCH_C_DLPACK=1
+python -S -m pytest -q testing/ascend/target/test_{distributed_mc2,mc2_all_gather}.py
+testfile=testing/ascend/target/test_mc2_all_gather.py
+python -S "$testfile" 3 "$out/3"
+
+hccl=()
+if [[ -e "$sdk/lib64/libhccl.so" ]]; then hccl=(-lhccl); fi
+g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -D_GLIBCXX_USE_CXX11_ABI=0 \
+  -Isrc -isystem "$sdk/include" -isystem "$sdk/include/hccl" -isystem "$sdk/include/hcomm" \
+  -isystem "$sdk/pkg_inc" -isystem "$sdk/pkg_inc/runtime" -isystem "$sdk/asc" \
+  -isystem "$sdk/asc/include" \
+  -isystem "$sdk/asc/include/adv_api" testing/ascend/target/mc2_all_gather_runner.cpp \
+  -L"$sdk/lib64" -Wl,--no-as-needed -lascendcl -lruntime -lmc2_client "${hccl[@]}" -lhcomm \
+  -ltiling_api -lplatform -lc_sec -lunified_dlog -lregister -o "$out/runner"
+
+export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_HOST_SOCKET_PORT_RANGE=auto
+devices=(0 1 2)
+timeout -k 5s 145s "$out/runner" "$out/3/mc2_all_gather_kernel.aibin" "${devices[@]}"
+for mode in split repeat deferred dynamic; do
+  python -S "$testfile" 3 "$out/3" "--$mode"
+  args=()
+  if [[ "$mode" == split || "$mode" == dynamic ]]; then args=("--$mode"); fi
+  timeout -k 5s 145s "$out/runner" "${args[@]}" "$out/3/$mode.aibin" "${devices[@]}"
+done
+```
+
+Regenerate for the actual number of ranks. The default and repeat cases read
+the gathered data in the kernel. The deferred case fills the input between
+preparation and commit. Split sends 128 + 128 + 44 elements per rank.
+Dynamic uses three ranks with two rounds of 150 elements each. Both check
+the data and the 20 untouched elements in each 320-element slot.
+
+### Compare against direct Ascend C
+
+```bash
+MC2_COUNTS="256 16384 262144 1048576" MC2_WARMUP=20 MC2_ITERATIONS=200 \
+  bash testing/ascend/target/benchmark_mc2_all_gather.sh 1 2 3
+```
+
+The script builds the runner and two kernels with identical flags, using
+the [asc-comm sample](https://gitcode.com/cann/asc-comm/blob/e0cab39e06c71bdf5b9edd2e159399bb466535a4/examples/cc/aicpu_ts_builtin/01_allgather/README.md)
+as the direct Ascend C reference. Choose 2–8 ranks and 1–16,777,216 FP32
+elements per rank. Keep `sample.txt` with the binaries in
+`${MC2_BENCH_OUT:-build/mc2-all-gather/benchmark}/<ranks>-<elements>/`.
+Use `--sample` with either binary for a single correctness check.
+
+Only compare runs marked `verified=PASS` in `benchmark.log`. The runner
+alternates kernel order, verifies every output, and reports the slowest rank
+in each pair. Events on the AIV stream include waiting and finalization.
+Compilation, server launch, host copies and verification are outside the
+timed interval. Positive P50 delta means higher TileLang latency.

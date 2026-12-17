@@ -1986,7 +1986,7 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
     return true;
   }
   if (name == "mc2_all_gather") {
-    ICHECK_EQ(op->args.size(), 2U);
+    ICHECK_EQ(op->args.size(), 7U);
     const auto *region = op->args[0].as<CallNode>();
     ICHECK(region && DistributedP0Op(region) == "region");
     const auto *base = region->args[0].as<VarNode>();
@@ -1996,9 +1996,14 @@ bool CodeGenTileLangAscend::EmitDistributedP0_(const CallNode *op,
     const auto *element = ptr->element_type.as<PrimTypeNode>();
     ICHECK(element && (element->dtype == DataType::Int(32) ||
                        element->dtype == DataType::Float(32)));
-    os << "tl_p0_context.AllGather(" << PrintExpr(op->args[0]) << ", "
-       << PrintExpr(op->args[1]) << ", AscendC::HCCL_DATA_TYPE_"
-       << (element->dtype.is_float() ? "FP32" : "INT32") << ")";
+    const auto *commit = op->args[6].as<IntImmNode>();
+    ICHECK(commit && commit->dtype.is_bool()) << "MC2 commit must be constant";
+    os << "tl_p0_context.AllGather" << (commit->value ? "<true>" : "") << "("
+       << PrintExpr(op->args[0]) << ", " << PrintExpr(op->args[1])
+       << ", AscendC::HCCL_DATA_TYPE_" << (element->dtype.is_float() ? "FP32" : "INT32")
+       << ", tl::dist_p0::GatherLayout{" << PrintExpr(op->args[2]) << ", "
+       << PrintExpr(op->args[3]) << ", " << PrintExpr(op->args[4]) << ", "
+       << PrintExpr(op->args[5]) << "})";
     return true;
   }
   const char *method = name == "mc2_commit" ? "Commit"

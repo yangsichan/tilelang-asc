@@ -208,12 +208,14 @@ def compile_device(artifact: P0Source, *, path_target=None, jetty_include=None, 
     options = [f"-I{path}" for path in includes]
     if artifact.backend == "jetty":
         options.insert(0, f"-I{jetty_include}")
-    if artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+    mc2 = artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}
+    if mc2:
         # The SDK reads the scalar tiling buffer through its internal types.
         # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
         options.append("-fno-strict-aliasing")
     jetty_921 = artifact.backend == "jetty" and (version == "9.2.1" or version.startswith("9.2.1."))
-    if jetty_921 or (artifact.backend in {"jetty", "mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3.")):
+    mc2_920 = mc2 and (version == "9.2.0" or version.startswith("9.2.0."))
+    if jetty_921 or mc2_920 or ((artifact.backend == "jetty" or mc2) and version.startswith("9.3.")):
         # These Bisheng/libstdc++ combinations reject constrained std::pair
         # assignment in CCE device compilation.
         # Disable the library feature test, not C++20 syntax.

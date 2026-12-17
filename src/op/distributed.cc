@@ -61,7 +61,7 @@ TL_DIST_OP("jetty_quiet", 1, kOpaque);
 TL_DIST_OP("jetty_acquire", 1, kOpaque);
 
 // MC2 server-side task handles are separate from peer/Jetty Work.
-TL_DIST_OP("mc2_all_gather", 2, kOpaque);
+TL_DIST_OP("mc2_all_gather", 7, kOpaque); // src, dst, ranks, count, stride, repeat, commit
 TL_DIST_OP("mc2_commit", 1, kOpaque);
 TL_DIST_OP("mc2_wait", 1, kOpaque);
 
