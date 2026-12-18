@@ -70,11 +70,7 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     if target_is_pto(target):
         mod = ascend_transform.NormalizePTOAllocMarkers()(mod)
         mod = ascend_transform.LegalizePTOVMIMemoryAccess()(mod)
-    # Expand AIV-side dual copies before layout, OOB, and scheduling passes.
-    # Reuse an enclosing cthread sid from an explicit T.Vector block; an
-    # auto-scheduled mixed T.Kernel gets one synthesized before its core
-    # sections are materialized. L0C->UB remains a hardware dual-destination
-    # copy on AIC.
+    # Reject dual destinations and invalid sub-block routes before scheduling.
     mod = ascend_transform.RewriteDualCopy()(mod)
     # MODE_MERGING preserves inactive destination lanes, so it is a
     # read-modify-write operation rather than a pure value expression. Expose

@@ -2689,16 +2689,14 @@ public:
            "integer range cannot be bounded; constrain the flag_id with a "
            "constant-range loop or disable AutoSchedule";
 
-    // Each AIV has 16 slots, addressed as sid * 16 + id by the Cube.
-    // Explicit flags may be collective; conservatively reserve both banks.
-    std::array<std::array<bool, kCrossCoreFlagLimit>, 2> cross_core_slots{};
+    // A6 has one 16-slot flag bank shared by the AIC and its AIV.
+    std::array<bool, kCrossCoreFlagLimit> cross_core_slots{};
     for (const auto &[lo, hi] :
          cross_core_flag_reservation_.explicit_id_ranges) {
       ICHECK_LE(lo, hi);
       uint64_t span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
       if (span >= static_cast<uint64_t>(kCrossCoreFlagLimit - 1)) {
-        for (auto &bank : cross_core_slots)
-          bank.fill(true);
+        cross_core_slots.fill(true);
         continue;
       }
       for (uint64_t offset = 0; offset <= span; ++offset) {
@@ -2706,20 +2704,17 @@ public:
         int normalized_id = static_cast<int>(explicit_id % kCrossCoreFlagLimit);
         if (normalized_id < 0)
           normalized_id += kCrossCoreFlagLimit;
-        for (auto &bank : cross_core_slots)
-          bank[normalized_id] = true;
+        cross_core_slots[normalized_id] = true;
       }
     }
 
-    int explicit_cross_core_slots = std::count(cross_core_slots[0].begin(),
-                                               cross_core_slots[0].end(), true);
-    auto find_cross_core_range = [&](int width, int banks) {
+    int explicit_cross_core_slots =
+        std::count(cross_core_slots.begin(), cross_core_slots.end(), true);
+    auto find_cross_core_range = [&](int width) {
       for (int base = 0; base + width <= kCrossCoreFlagLimit; ++base) {
         bool available = true;
-        for (int sid = 0; sid < 2; ++sid)
-          if (banks & (1 << sid))
-            for (int offset = 0; offset < width; ++offset)
-              available &= !cross_core_slots[sid][base + offset];
+        for (int offset = 0; offset < width; ++offset)
+          available &= !cross_core_slots[base + offset];
         if (available)
           return base;
       }
@@ -2757,11 +2752,9 @@ public:
         bool compatible = false;
         std::string domain = FlagDomain(sync_point);
         bool cross_core = site_registry_.IsCrossCore(sync_point);
-        int banks = cross_core ? CrossCoreBanks(sync_point) : 0;
         int limit = cross_core ? kCrossCoreFlagLimit : kIntraCoreFlagLimit;
         int cross_core_base =
-            cross_core ? find_cross_core_range(sync_point.num_versions, banks)
-                       : -1;
+            cross_core ? find_cross_core_range(sync_point.num_versions) : -1;
         bool needs_reuse =
             cross_core ? required_ids[domain] + explicit_cross_core_slots >
                                  kCrossCoreFlagLimit ||
@@ -2820,10 +2813,8 @@ public:
                  "explicit cross-core flags or safely reusable auto-scheduled "
                  "flags";
           base_id = cross_core_base;
-          for (int sid = 0; sid < 2; ++sid)
-            if (banks & (1 << sid))
-              for (int offset = 0; offset < sync_point.num_versions; ++offset)
-                cross_core_slots[sid][base_id + offset] = true;
+          for (int offset = 0; offset < sync_point.num_versions; ++offset)
+            cross_core_slots[base_id + offset] = true;
         } else {
           base_id = next_intra_core_id[domain];
         }
@@ -2840,7 +2831,8 @@ public:
       LOG(WARNING) << "Ascend auto-schedule reached an intra-core flag-id "
                       "high-water mark of "
                    << total << " for " << domain << " after safe reuse, "
-                   << "exceeding the dav-3510 limit of " << kIntraCoreFlagLimit
+                   << "exceeding the intra-core limit of "
+                   << kIntraCoreFlagLimit
                    << "; the later RewriteFlagToBuf pass will compact sparse "
                       "out-of-range ids or spill excess flag blocks to "
                       "get_buf/rls_buf when capacity is exceeded.";
@@ -2898,19 +2890,9 @@ private:
     return counter_channel_size_[representative] > 1;
   }
 
-  int CrossCoreBanks(const SyncPoint &sync_point) const {
-    CoreMask src = site_registry_.Src(sync_point).core;
-    CoreMask dst = site_registry_.Dst(sync_point).core;
-    CoreMask vector = src == kCoreCube ? dst : src;
-    ICHECK((vector & kCoreVector) == vector &&
-           (src == kCoreCube || dst == kCoreCube));
-    return (HasCore(vector, kCoreVector0) ? 1 : 0) |
-           (HasCore(vector, kCoreVector1) ? 2 : 0);
-  }
-
   std::string FlagDomain(const SyncPoint &sync_point) const {
     if (site_registry_.IsCrossCore(sync_point))
-      return "Cube-Vector-" + std::to_string(CrossCoreBanks(sync_point));
+      return "Cube-Vector";
     return std::to_string(site_registry_.Src(sync_point).core) + ":" +
            GetHardEvent(site_registry_.Src(sync_point).pipe,
                         site_registry_.Dst(sync_point).pipe);
@@ -3162,21 +3144,10 @@ private:
     size_t separator = event.find('_');
     std::string pipe = "PIPE_" + (set ? event.substr(0, separator)
                                       : event.substr(separator + 1));
-    CoreMask core = set ? src.core : dst.core;
-    auto append_bank = [&](int offset) {
-      for (const PrimExpr &iteration : iterations) {
-        PrimExpr id = MakeFlagEventId(iteration, num_versions, base + offset);
-        statements.push_back(set ? MakeAscendCrossCoreSetFlag(4, pipe, id)
-                                 : MakeAscendCrossCoreWaitFlag(4, pipe, id));
-      }
-    };
-    if (core != kCoreCube) {
-      append_bank(0);
-    } else {
-      for (int sid = 0; sid < 2; ++sid) {
-        if (HasCore(src.core | dst.core, VectorCore(sid)))
-          append_bank(16 * sid);
-      }
+    for (const PrimExpr &iteration : iterations) {
+      PrimExpr id = MakeFlagEventId(iteration, num_versions, base);
+      statements.push_back(set ? MakeAscendCrossCoreSetFlag(4, pipe, id)
+                               : MakeAscendCrossCoreWaitFlag(4, pipe, id));
     }
     return statements;
   }
@@ -3350,7 +3321,7 @@ private:
       if (!allocation.cross_iter || point.has_planned_actions)
         continue;
       // Seed/drain the whole allocation once, even when several sync points
-      // share it. Batched actions preserve the Cube's bank-major slot order.
+      // share it. Batched actions preserve the Cube's slot order.
       Array<PrimExpr> iterations;
       for (int version = 0; version < allocation.num_versions; ++version)
         iterations.push_back(Integer(version));
@@ -3382,7 +3353,7 @@ private:
 // ============================================================================
 SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
   std::vector<std::shared_ptr<IRStructure>> &root = scheduled_tir.tree;
-  int num_aiv_subcores = scheduled_tir.metadata.num_aiv_subcores.value_or(2);
+  int num_aiv_subcores = scheduled_tir.metadata.AivCount();
   CoreMask vector_mask = VectorCoreMask(num_aiv_subcores);
   L0StorageGroups groups(
       CollectL0SFBindings(scheduled_tir.metadata.kernel_root));
@@ -3390,26 +3361,14 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
       ReadMultiBufferPlan(root, scheduled_tir.metadata.buffer_versions, groups);
   std::vector<TaskNode *> tasks;
   CollectAllTaskNodes(root, tasks);
-  bool split_subcores = false;
   for (TaskNode *task : tasks) {
     CoreMask mask = task->GetCoreMask();
     ICHECK_NE(mask, kCoreUnassigned)
         << "InsertSync requires ResolveCore to assign every T.Task";
     ICHECK_EQ(mask & (kCoreCube | vector_mask), mask)
         << "Task core mask includes an AIV absent from this kernel";
-    CoreMask vectors = mask & kCoreVector;
-    split_subcores |= vectors != kCoreUnassigned && vectors != vector_mask;
   }
-  // Uniform AIV work shares one synchronization stream and one IR body.
-  // Only kernels with subcore-specific masks need separate AIV streams.
-  std::vector<CoreMask> cores;
-  if (split_subcores) {
-    for (CoreMask core : kConcreteCores)
-      if (HasCore(kCoreCube | vector_mask, core))
-        cores.push_back(core);
-  } else {
-    cores = {vector_mask, kCoreCube};
-  }
+  std::vector<CoreMask> cores = {vector_mask, kCoreCube};
   EpochDomainRegistry domains(root, multi_buffer_plan);
   SyncAnalyzer analyzer(multi_buffer_plan, domains, std::move(cores),
                         scheduled_tir.metadata.manual_buffer_versions,

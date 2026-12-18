@@ -732,21 +732,18 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       loop_src_stride = compact_pitch * info.row_frac;
     }
 
-    int dual_dst_ctl = op.dual_dst_ctl;
-    PrimExpr copy_inner = src_inner.size;
-    PrimExpr copy_rows = src_row.size;
-    if (dual_dst_ctl == 0) {
-      bool destination_exceeds_source =
-          analyzer->CanProve(dst_inner.size > src_inner.size) ||
-          analyzer->CanProve(dst_row.size > src_row.size);
-      ICHECK(!destination_exceeds_source)
-          << "Ascend L0C->UB destination region must fit inside the source "
-             "tile unless dual-destination mode is enabled, got source "
-          << src_row.size << "x" << src_inner.size << " and destination "
-          << dst_row.size << "x" << dst_inner.size << ".";
-      copy_inner = dst_inner.size;
-      copy_rows = dst_row.size;
-    }
+    TVM_FFI_CHECK(op.dual_dst_ctl == 0, ValueError)
+        << "A6 L0C->UB does not support dual destinations";
+    PrimExpr copy_inner = dst_inner.size;
+    PrimExpr copy_rows = dst_row.size;
+    bool destination_exceeds_source =
+        analyzer->CanProve(copy_inner > src_inner.size) ||
+        analyzer->CanProve(copy_rows > src_row.size);
+    ICHECK(!destination_exceeds_source)
+        << "Ascend L0C->UB destination region must fit inside the source "
+           "tile, got source "
+        << src_row.size << "x" << src_inner.size << " and destination "
+        << copy_rows << "x" << copy_inner << ".";
     if (nz_output) {
       AscendFractalLayoutInfo dst_info;
       ICHECK(
@@ -784,7 +781,6 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       for (size_t i = physical_shape.size() - 3; i < physical_shape.size(); ++i)
         dst_row_stride = dst_row_stride * physical_shape[i];
     }
-    PrimExpr dual_dst_ctl_val = I(dual_dst_ctl);
     PrimExpr unit_flag_ctl_val = cast(DataType::Int(32), op.unit_flag_ctl);
     PrimExpr sub_blockid_val = cast(DataType::Int(32), op.sub_blockid);
     call = Call(DataType::Void(), ascend_copy_matrix_cc_to_ub(),
@@ -795,7 +791,7 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                  copy_rows,
                  dst_row_stride,
                  loop_src_stride,
-                 dual_dst_ctl_val,
+                 zero,              // dual_dst_ctl
                  sub_blockid_val,   // sub_blockid
                  zero,              // clip_relu_pre
                  unit_flag_ctl_val, // unit_flag_ctl

@@ -57,7 +57,7 @@ def dual_copy(
     unit_flag_ctrl: int | tirx.PrimExpr | None = None,
     l2_cache_ctrl: int | str = 0,
 ) -> tirx.PrimExpr | tirx.Stmt:
-    """Copy a region using an M- or N-split across the two AIVs.
+    """Describe a two-AIV split. A6 rejects this operation during lowering.
 
     ``dual_copy`` is a mixed-kernel operation: the user must also provide the
     Cube-side work in the enclosing kernel. It is not supported as a way to

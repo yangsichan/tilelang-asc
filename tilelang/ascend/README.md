@@ -1,17 +1,24 @@
-# TileLang Ascend 950 Backend
+# TileLang Ascend A6 development backend
 
-This guide shows how to install TileLang and run kernels on **Huawei Ascend
-950 NPUs**. The Ascend dialect reuses TileLang's shared frontend, with Ascend-specific
-lowering, scheduling, synchronization, and code generation for Cube and Vector
-execution.
+This branch targets one AIC and one AIV per mixed group. The only valid
+sub-block ID is zero. Replace two-AIV splits with full-tile or explicitly
+sliced single-destination `T.copy` transfers. Update the UB shapes and vector
+loop bounds together. The compiler rejects `T.dual_copy` and `sids=2`.
 
-![Ascend 950 backend architecture](../../images/ascend-950-backend-architecture.png)
+The 384 KiB UB provides 376 KiB after system reservations. Kernels containing
+a SIMT VF retain the 32 KiB context reservation, leaving 344 KiB. Count every
+physical version and alignment gap against the budget. The mixed group has
+2 KiB of SS storage.
+
+To check GEMM, SIMD/SIMT vector addition and RMSNorm without an NPU, run
+`python -m pytest -q testing/ascend/transform/test_ascend_a6_lowering.py`
+from a built source tree. These checks stop at generated Ascend C.
 
 ## Installation
 
 ### Prerequisites
 
-To compile and run kernels, use an Ascend 950 environment with:
+To compile and run kernels, use an A6 environment with:
 
 - A compatible Ascend driver and CANN toolkit, including `bisheng`, the
   CCE-capable `ld.lld`, and the Ascend runtime libraries.
@@ -26,8 +33,9 @@ TileLang. No specific setup script or installation path is assumed.
 
 Ensure that `bisheng` is available through `PATH` or `BISHENG_HOME/bin`, and
 that the Ascend runtime libraries are discoverable by the dynamic linker.
-The backend defaults to `dav-3510` for Ascend 950, so setting
-`ASCEND_NPU_ARCH` is optional for this target.
+The default Bisheng architecture is `dav-920r1`. Use `ASCEND_NPU_ARCH` if your
+A6 toolkit requires a different architecture spelling. This option does not
+change the single-AIV scheduling model.
 
 ### Build from Source
 
@@ -109,7 +117,7 @@ Cython launcher. It remains supported for compatibility, but new code should
 use `target="pto"`.
 
 The following example implements the same GEMM with a fused ReLU epilogue as
-the [main README](../../README.md#quick-start), while using Huawei Ascend 950
+the [main README](../../README.md#quick-start), while using Huawei Ascend A6
 features such as SIMT vector programming and direct Cube-to-Vector data
 transfers. It computes `C = relu(A @ B.T)` with `bfloat16` inputs and `float32`
 accumulation and output.
@@ -139,7 +147,8 @@ def matmul_relu(A, B, block_M: int = 256, block_N: int = 224, block_K: int = 128
         A_l1 = T.alloc_l1((block_M, block_K), T.bfloat16)
         B_l1 = T.alloc_l1((block_N, block_K), T.bfloat16)
         C_l0c = T.alloc_l0c((block_M, block_N), T.float32)
-        C_ub = T.alloc_shared((block_M // 2, block_N), T.float32)
+        C_ub = T.alloc_shared((block_M, block_N), T.float32)
+        T.annotate_buffer_versions({C_ub: 1})
 
         for tile in T.Persistent([M // block_M * n_tiles], num_blocks, bx):
             m, n = tile // n_tiles * block_M, tile % n_tiles * block_N
@@ -147,11 +156,11 @@ def matmul_relu(A, B, block_M: int = 256, block_N: int = 224, block_K: int = 128
                 T.copy(A[m, k * block_K], A_l1)
                 T.copy(B[n, k * block_K], B_l1, l2_cache_ctrl="NOTALLOC_KEEP")
                 T.gemm(A_l1, B_l1, C_l0c, transpose_B=True, clear_accum=(k == 0))
-            T.dual_copy(C_l0c, C_ub)
+            T.copy(C_l0c, C_ub)
             with T.SimtVF(threads=128):
-                for i, j in T.Parallel(block_M // 2, block_N):
+                for i, j in T.Parallel(block_M, block_N):
                     C_ub[i, j] = T.max(C_ub[i, j], 0)
-            T.dual_copy(C_ub, C[m : m + block_M, n : n + block_N], l2_cache_ctrl="NOTALLOC_PW")
+            T.copy(C_ub, C[m : m + block_M, n : n + block_N], l2_cache_ctrl="NOTALLOC_PW")
 
     return C
 
@@ -166,7 +175,7 @@ print("GEMM + ReLU passed.")
 
 - `@tilelang.jit` specializes and compiles the kernel on first use;
   `matmul_relu(a, b)` directly returns the output tensor.
-- Ascend 950 kernels typically use a persistent execution model, where a fixed
+- Ascend kernels typically use a persistent execution model, where a fixed
   grid of blocks iterates over work tiles. Here, `T.Persistent` distributes
   output tiles across 32 blocks, and `T.Pipelined` uses a two-stage pipeline
   for the reduction loop.
@@ -175,8 +184,8 @@ print("GEMM + ReLU passed.")
   `T.Kernel`; the compiler handles core assignment, scheduling, and
   synchronization by default. Here, `T.SimtVF` uses `T.Parallel` to
   distribute the in-place ReLU computation across threads.
-- `T.dual_copy` calls move each result tile from L0C to the
-  Vector cores' Unified Buffers (UB) and then to global memory. GEMM and
+- `T.copy` calls move each full result tile from L0C to the
+  AIV's Unified Buffer (UB) and then to global memory. GEMM and
   ReLU run in a single kernel, without a separate launch for the epilogue.
 - The L2 cache hints are chosen for the matrix sizes shown here. See the
   [DeepGEMM copy kernels](../../examples/ascend/deepgemm/kernels/copy.py)
@@ -216,7 +225,7 @@ TileLang path divides the work as follows:
 
 | Area | You write with TileLang | Ascend C code you can skip | What the compiler does |
 | --- | --- | --- | --- |
-| Buffering and data movement | `T.alloc_*`, `T.copy`, `T.dual_copy` | `TPipe` / `TQue` setup and DMA calls | Plans storage; lowers copies and supported layout conversions |
+| Buffering and data movement | `T.alloc_*`, `T.copy` | `TPipe` / `TQue` setup and DMA calls | Plans storage; lowers copies and supported layout conversions |
 | Tiling and tiled operators | Shapes/dtypes, tile sizes, block count, and ops such as `T.gemm` | Low-level operator implementations | Lowers tiled ops to hardware instructions |
 | SIMT computation | Scalar code and `T.Parallel` in `T.SimtVF(threads=...)` | Thread mapping and barrier placement | Maps iterations to threads; inserts barriers for detected cross-thread hazards |
 | SIMD computation | Explicit `T.simd.*` operations and masks in `T.SimdVF()` | Device-function boilerplate | Lowers SIMD ops into device functions |

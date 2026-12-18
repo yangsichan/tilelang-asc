@@ -19,14 +19,14 @@ __all__ = [
 _VALID_BUFFER_VERSION_MODES = ("auto", "iteration", "counter", "write_counter")
 
 
-# Physical pools on dav-3510: (base alignment, capacity), in bytes.
+# Physical pools on A6: (base alignment, capacity), in bytes.
 _BUFFER_PLACEMENT_SCOPES = {
-    "shared.dyn": (32, 248 * 1024),
+    "shared.dyn": (32, 376 * 1024),
     "shared.l1": (512, 512 * 1024),
     "shared.l0a": (512, 64 * 1024),
     "shared.l0b": (512, 64 * 1024),
     "shared.l0c": (1024, 256 * 1024),
-    "shared.ss": (32, 3 * 1024),
+    "shared.ss": (32, 2 * 1024),
 }
 
 

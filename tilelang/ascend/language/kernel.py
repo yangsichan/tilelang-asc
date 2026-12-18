@@ -175,7 +175,7 @@ def Kernel(
 @kernel_launch_factory
 def MixedKernel(
     *blocks: int | tirx.PrimExpr,
-    sids: int = 2,
+    sids: int = 1,
     prelude: str | None = None,
 ):
     """Construct an Ascend NPU Mixed-kernel launch frame with sub-kernel ID binding.
@@ -185,10 +185,7 @@ def MixedKernel(
     blocks : int
         Number of blocks in the 1-D grid (blockIdx.x extent).
     sids : int
-        Number of active AIV sub-cores (1 or 2). Default is 2. On dav-3510,
-        mixed kernels always launch the physical ``__mix__(1, 2)`` group;
-        ``sids=1`` restricts the vector body to sub-core 0. Binds as ``sid``
-        via ``asc_get_sub_block_id()`` in generated code.
+        A6 has one AIV per AIC. The bound sub-core ID is always zero.
     prelude : str, optional
         Import C code injected before the generated kernel.
 
@@ -201,12 +198,12 @@ def MixedKernel(
     --------
     .. code-block:: python
 
-        with T.MixedKernel(NUM_BLOCKS, sids=2) as (bx, sid):
+        with T.MixedKernel(NUM_BLOCKS, sids=1) as (bx, sid):
             with T.Cube():
                 # AIC code using bx
                 ...
             with T.Vector():
-                # AIV code using both bx and sid
+                # AIV code with sid == 0
                 ...
     """
     from tilelang.language.eager.builder import Builder
@@ -217,8 +214,8 @@ def MixedKernel(
     if len(blocks) != 1:
         raise ValueError(f"T.MixedKernel() only supports 1-D block grid. Got {len(blocks)}-D: {blocks}")
 
-    if sids not in (1, 2):
-        raise ValueError(f"T.MixedKernel() sids must be 1 or 2. Got {sids}")
+    if sids != 1:
+        raise ValueError(f"A6 requires T.MixedKernel(..., sids=1). Got {sids}")
 
     attrs: dict = {}
 

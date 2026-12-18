@@ -86,7 +86,7 @@ namespace {
 // AutoSchedule target resource limits.
 
 // Check whether a kernel body contains any SIMT_VF blocks. SIMT_VF
-// (asc_vf_call) reserves 32 KB of the physical 248 KB Unified Buffer for
+// (asc_vf_call) reserves 32 KiB of the 376 KiB UB budget for
 // thread context, so the usable shared memory depends on its presence.
 class SimtVFDetector : public tirx::StmtVisitor {
 public:
@@ -107,8 +107,7 @@ inline bool HasSimtVF(const tirx::Stmt &stmt) {
 }
 
 inline int64_t GetSharedMemoryLimit(const tirx::Stmt &kernel_body) {
-  return HasSimtVF(kernel_body) ? kAscendUBMemoryBytes - kAscendSimtContextBytes
-                                : kAscendUBMemoryBytes;
+  return AscendUBBudget(HasSimtVF(kernel_body));
 }
 
 inline int64_t GetL1MemoryLimit(Target target) {
@@ -214,10 +213,6 @@ public:
     storage_groups_ = std::move(groups);
   }
 
-  void SetAivStorages(AivStorageMap storages) {
-    aiv_storages_ = std::move(storages);
-  }
-
   void SetMemoryLimit(const std::string &scope, int64_t bytes) {
     memory_limits_[scope] = bytes;
   }
@@ -298,7 +293,6 @@ private:
 
   L0StorageGroups storage_groups_;
   std::map<std::string, int64_t> memory_limits_;
-  AivStorageMap aiv_storages_;
   BufferVersionMap buffer_version_overrides_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> write_counters_;
   BufferVersionMap manual_buffer_versions_;
@@ -1095,34 +1089,23 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
     } else {
       scope = "shared";
     }
-    if (scope == "shared") {
-      if (auto sid = aiv_storages_.Get(storage))
-        scope += ".aiv" + std::to_string(sid.value()->value);
-    }
-    int group_id = scope_to_group.at(scope);
-    std::vector<int> groups{group_id};
-    if (scope == "shared" && scope_to_group.count("shared.aiv0")) {
-      groups.push_back(scope_to_group.at("shared.aiv0"));
-      groups.push_back(scope_to_group.at("shared.aiv1"));
-    }
+    // Shared and sid-specialized UB allocations occupy the same A6 pool.
+    int group = scope_to_group.at(scope);
     if (!ctrl->IsMultiBufferEligible(storage)) {
       // These buffers cannot be multi-buffered, and cannot share memory with
       // other buffers either, so we directly reduce the capacity of the
       // memory group by their size
-      for (int group : groups)
-        group_capacities[group] -= get_buffer_size(buffer);
+      group_capacities[group] -= get_buffer_size(buffer);
     } else {
       auto override_it = buffer_version_overrides_.find(storage);
       if (override_it != buffer_version_overrides_.end()) {
         int override_val = (*override_it).second;
         annotated_storage_versions[storage] = override_val;
-        for (int group : groups)
-          group_capacities[group] -= get_buffer_size(buffer) * override_val;
+        group_capacities[group] -= get_buffer_size(buffer) * override_val;
       } else {
         size_t id = storage_sizes.size();
         storage_version_id.emplace(storage, id);
-        for (int group : groups)
-          group_indices[group].push_back((int64_t)id);
+        group_indices[group].push_back((int64_t)id);
         storage_sizes.push_back(get_buffer_size(buffer));
       }
     }
@@ -1669,24 +1652,14 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
   unit_builder.SetStorageGroups(groups);
   int64_t shared_mem_limit = GetSharedMemoryLimit(kernel_body);
   unit_builder.SetMemoryLimit("shared", shared_mem_limit);
-  if (auto value = metadata.kernel_root->annotations.Get(kAivStorageMap)) {
-    unit_builder.SetAivStorages(value.value().cast<AivStorageMap>());
-    unit_builder.SetMemoryLimit("shared.aiv0", shared_mem_limit);
-    unit_builder.SetMemoryLimit("shared.aiv1", shared_mem_limit);
-  }
   unit_builder.SetMemoryLimit("shared.l1", GetL1MemoryLimit(target));
   unit_builder.SetMemoryLimit("shared.l0c", GetL0CMemoryLimit(target));
   unit_builder.SetMemoryLimit("shared.l0a", GetL0AMemoryLimit(target));
   unit_builder.SetMemoryLimit("shared.l0b", GetL0BMemoryLimit(target));
-  // One SS pool is shared by AIC and both AIVs, unlike per-AIV UB storage.
   unit_builder.SetMemoryLimit("shared.ss", kAscendSSMemoryBytes);
   constexpr int64_t kUnlimitedMemory = 1LL << 40;
   for (const String &scope : metadata.unlimit_memory_scopes) {
     unit_builder.SetMemoryLimit(scope, kUnlimitedMemory);
-    if (scope == "shared") {
-      unit_builder.SetMemoryLimit("shared.aiv0", kUnlimitedMemory);
-      unit_builder.SetMemoryLimit("shared.aiv1", kUnlimitedMemory);
-    }
   }
   unit_builder.SetBufferVersionOverrides(metadata.buffer_versions);
   unit_builder.SetBufferVersionModes(metadata.buffer_version_modes);
