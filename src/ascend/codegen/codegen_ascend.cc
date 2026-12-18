@@ -755,8 +755,6 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     ICHECK(distributed_mesh_world_ >= 2)
         << "Distributed mesh kernels require execution_backend=\"distributed\"";
     ICHECK(is_aiv_comm != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
-    ICHECK(mc2 || distributed_mesh_world_ <= 16)
-        << "Mesh windows support at most 16 ranks";
     ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector)
         << "MC2 requires one AIV";
     ICHECK(!incompatible_distributed)

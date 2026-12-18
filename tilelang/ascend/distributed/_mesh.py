@@ -172,9 +172,9 @@ class MeshContext:
             self._arena_bytes = capacity
         elif self._arena_bytes > capacity:
             raise MemoryError("Requested arena exceeds HCCL window capacity")
-        # The optional V3 suffix contains handles, CTP peer bases and local arena base.
-        suffix = _ctp_bytes(self.lanes) if "ub_ctp" in self.protocols else 0
-        self._records = tuple(self._allocate(dev, n.record_size + suffix) for dev in self.devices)
+        suffix = _ctp_bytes(size, self.lanes) if "ub_ctp" in self.protocols else 0
+        record_bytes = n.record_size(size) + suffix
+        self._records = tuple(self._allocate(dev, record_bytes) for dev in self.devices)
         if suffix:
             for dev, ptr, window in zip(self.devices, self._records, self._windows):
                 n.device(dev)

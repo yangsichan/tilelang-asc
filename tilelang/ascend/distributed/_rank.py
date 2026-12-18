@@ -83,12 +83,12 @@ class RankContext:
         self.rank, self.size = group.rank(), group.size()
         if (
             type(self.size) is not int
-            or not 2 <= self.size <= aiv_runtime._MAX
+            or not 2 <= self.size < 2**31
             or type(self.rank) is not int
             or not 0 <= self.rank < self.size
         ):
             raise ValueError("Invalid group rank or size")
-        _, self.shape = aiv_runtime._geometry(range(self.size), mesh_shape)
+        self.shape = aiv_runtime._mesh_shape(mesh_shape, self.size)
         if current_stream is not None and not callable(current_stream):
             raise TypeError("current_stream must be a callable")
         self._current_stream = current_stream
@@ -239,9 +239,9 @@ class RankContext:
         key = kernel, regions
         if key not in self._records:
             ctp = "ub_ctp" in kernel.protocols
-            suffix = aiv_runtime._ctp_bytes(self.lanes) if ctp else 0
+            suffix = aiv_runtime._ctp_bytes(self.size, self.lanes) if ctp else 0
             ptr = aiv_runtime._P()
-            n.alloc(C.byref(ptr), n.record_size + suffix, aiv_runtime._NORMAL_ONLY)
+            n.alloc(C.byref(ptr), n.record_size(self.size) + suffix, aiv_runtime._NORMAL_ONLY)
             try:
                 aiv_runtime._write_rank_record(n, ptr.value, kernel, self.rank, self.size, regions)
                 if ctp:

@@ -10,7 +10,8 @@ from tilelang.ascend.distributed import _mesh as m
 
 
 class Fake:
-    record_size = 2312
+    def record_size(self, size):
+        return 264 + 16 * size * 8
 
     def __init__(self):
         self.calls = []
@@ -282,8 +283,8 @@ def test_standalone_ctp_lanes(monkeypatch):
     ctx = dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_ctp",), lanes=32))
     try:
         assert len(tables) == 2
-        assert tables[0][34::16] == tuple(range(103, 164, 2))
-        assert tables[1][33::16] == tuple(range(102, 164, 2))
+        assert tables[0][4::2] == tuple(range(101, 164, 2))
+        assert tables[1][3::2] == tuple(range(100, 164, 2))
         x = dist.alloc_window((8,), "int32", ctx=ctx)
         y = dist.alloc_window((8,), "int32", ctx=ctx)
         spec = replace(kernel(), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)

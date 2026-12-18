@@ -59,6 +59,21 @@ def test_mesh_rejects_oversized_local_grid():
         export_source(too_many_blocks)
 
 
+def test_large_mesh_pull():
+    @T.prim_func
+    def pull_32(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
+        with T.Kernel(1, mesh=(4, 8)) as (row, col, bx):
+            tmp = T.alloc_shared((8,), "int32")
+            T.copy(T.remote(A, peer=(3 - row) * 8 + col), tmp)
+            T.ascend_set_flag("MTE2_MTE3", 0)
+            T.ascend_wait_flag("MTE2_MTE3", 0)
+            T.copy(tmp, B)
+
+    source = export_source(pull_32)
+    assert source.mesh_shape == (4, 8) and source.blocks == 1
+    assert "tl_dist_context(tl_dist_launch, 32)" in source.source
+
+
 def test_mesh_size_is_checked_before_codegen():
     @T.prim_func
     def too_small(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
@@ -67,7 +82,7 @@ def test_mesh_size_is_checked_before_codegen():
             T.copy(T.remote(A, peer=rank), tmp)
             T.copy(tmp, B)
 
-    with pytest.raises(ValueError, match="2 to 16 ranks"):
+    with pytest.raises(ValueError, match="at least 2 ranks"):
         export_source(too_small)
 
 

@@ -22,14 +22,6 @@ struct Remote {
 #ifdef TL_V3_COMM_RW
 // Hcomm 9.2.1: ordered, fenced, no CQE except on the final request.
 inline constexpr AscendC::UrmaWqeEntry kIntermediate = {5, 1, 0, 0, 0};
-struct ExtendedLaunch {
-  Launch mesh;
-  // Preserve the single-lane prefix. Additional rows are indexed by lane-1.
-  uint64_t channels[16], bases[16], local;
-#if TL_V3_CTP_LANES > 1
-  uint64_t extra[TL_V3_CTP_LANES - 1][16];
-#endif
-};
 #endif
 
 class Context {
@@ -44,27 +36,39 @@ class Context {
     Require(p >= 0 && p < WorldSize() && p != Rank());
   }
 
+  __aicore__ __gm__ const uint64_t *PeerRow(uint32_t index) const {
+    auto table = reinterpret_cast<__gm__ const uint64_t *>(launch_ + 1);
+    return table + static_cast<uint64_t>(index) * WorldSize();
+  }
+
+#ifdef TL_V3_COMM_RW
+  __aicore__ __gm__ const uint64_t *CommTable() const {
+    return PeerRow(::tl::dist_mesh::kMaxParams);
+  }
+#endif
+
   // The V3 host marks alloc_signal in the unused self peer entry.
   __aicore__ bool IsSignal(Region r) const {
-    Require(r.index < 16);
-    return launch_->windows[r.index].peer[Rank()] == 1;
+    Require(r.index < ::tl::dist_mesh::kMaxParams);
+    return PeerRow(r.index)[Rank()] == 1;
   }
 
   __aicore__ GM_ADDR Address(Region r, int peer = -1, bool ctp = false) const {
-    Require(r.index < 16 && r.width != 0);
+    Require(r.index < ::tl::dist_mesh::kMaxParams && r.width != 0);
     auto &window = launch_->windows[r.index];
     uint64_t capacity = window.bytes / r.width;
     Require(r.offset <= capacity && r.count <= capacity - r.offset);
     uint64_t base = window.local;
     if (peer != -1) {
       Peer(peer);
-      base = window.peer[peer];
+      base = PeerRow(r.index)[peer];
       Require(base != 0);
 #ifdef TL_V3_COMM_RW
       if (ctp) {
-        auto ext = reinterpret_cast<__gm__ const ExtendedLaunch *>(launch_);
-        Require(ext->bases[peer] && window.local >= ext->local);
-        base = ext->bases[peer] + (window.local - ext->local);
+        auto table = CommTable();
+        uint64_t local = table[0], remote = table[1 + peer];
+        Require(remote && window.local >= local);
+        base = remote + (window.local - local);
       }
 #endif
     }
@@ -111,13 +115,9 @@ private:
   AscendC::Hcomm<> comm_;
   __aicore__ uint64_t Bind(__ubuf__ uint8_t *ws, int lane, int p) {
     Peer(p);
-    auto ext = reinterpret_cast<__gm__ const ExtendedLaunch *>(launch_);
     Require(lane >= 0 && lane < TL_V3_CTP_LANES);
-#if TL_V3_CTP_LANES > 1
-    auto ch = lane == 0 ? ext->channels[p] : ext->extra[lane - 1][p];
-#else
-    auto ch = ext->channels[p];
-#endif
+    auto handles = CommTable() + 1 + WorldSize();
+    auto ch = handles[static_cast<uint64_t>(lane) * WorldSize() + p];
     Require(ch && !(reinterpret_cast<uint64_t>(ws) % 32) &&
             comm_.Init(ws, 512) == 0);
     return ch;

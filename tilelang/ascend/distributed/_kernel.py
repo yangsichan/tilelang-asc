@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from math import prod
 
-_MAX = 16
+_MAX_PARAMS = 16
 _DTYPES = {"float32", "int32", "float16", "bfloat16", "uint64"}
 
 
@@ -65,7 +65,7 @@ def _build_aiv_comm_kernel(func, source):
             raise ValueError("Expected a supported mesh dtype with positive static dimensions")
         specs.append((name, shape, dtype))
     order = source.device_params
-    if not 1 <= len(specs) <= _MAX or len(order) != len(specs) or len(set(order)) != len(order) or set(order) != {p[0] for p in specs}:
+    if not 1 <= len(specs) <= _MAX_PARAMS or len(order) != len(specs) or len(set(order)) != len(order) or set(order) != {p[0] for p in specs}:
         raise ValueError("Cannot map the original buffers to the device ABI")
     if not source.remote_params or not set(source.remote_params).issubset(source.window_params):
         raise ValueError("Expected compiler-identified remote windows")

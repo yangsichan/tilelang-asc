@@ -58,9 +58,8 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         raise ValueError(f"Unknown distributed backend: {backend}")
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
     world = prod(shape)
-    limit = 2**31 - 1 if mc2 else 16
-    if not 1 <= len(shape) <= 2 or min(shape) < 1 or not 2 <= world <= limit:
-        raise ValueError(f"Mesh export requires T.Kernel or T.MixedKernel with explicit mesh= and 2 to {limit} ranks")
+    if not 1 <= len(shape) <= 2 or min(shape) < 1 or not 2 <= world < 2**31:
+        raise ValueError("Expected T.Kernel or T.MixedKernel with explicit mesh= and at least 2 ranks within int32 range")
     if not has_distributed_calls(func):
         raise ValueError("Expected a distributed kernel with communication operations")
 

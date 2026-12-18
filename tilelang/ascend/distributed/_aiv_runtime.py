@@ -6,12 +6,12 @@ import ctypes as C
 from math import prod
 
 from ._host_library import host_library_path
-from ._kernel import _MAX
 from ._kernel import AivCommKernel as AivCommKernel
 
 _P, _I, _U, _Q, _S = C.c_void_p, C.c_int32, C.c_uint32, C.c_uint64, C.c_size_t
 _OUT = C.POINTER(_P)
 _ALIGN = 32
+_MAX_LOCAL_DEVICES = 16
 # Checked against the CANN 9.1 acl_rt.h ABI.
 _CUBE_CORES, _VECTOR_CORES = 102, 201
 _NORMAL_ONLY, _HOST_TO_DEVICE, _DEVICE_TO_HOST = 2, 1, 2
@@ -67,9 +67,11 @@ class _Native:
         self._windows.argtypes = (_P, _I, _I, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q), _P, _S)
         self._windows.restype = _I
         self.write_record = _bind(shim, "tl_mesh_write_record", _P, _I, _I, _S, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q))
-        shim.tl_mesh_record_size.argtypes = ()
-        shim.tl_mesh_record_size.restype = _S
-        self.record_size = shim.tl_mesh_record_size()
+        if not hasattr(shim, "tl_mesh_record_bytes"):
+            raise RuntimeError("Rebuild the Ascend distributed Host adapter for variable-size rank tables")
+        self.record_size = shim.tl_mesh_record_bytes
+        self.record_size.argtypes = (_I,)
+        self.record_size.restype = _S
 
     def ctp_queue_ids(self, handle):
         if not hasattr(self._shim, "tl_mesh_ctp_queue_ids"):
@@ -102,15 +104,20 @@ class _Native:
         return local.value, capacity.value, tuple(peers)
 
 
+def _mesh_shape(mesh_shape, size):
+    shape = tuple(mesh_shape)
+    if not 1 <= len(shape) <= 2 or any(type(d) is not int or d < 1 for d in shape) or prod(shape) != size:
+        raise ValueError("Mesh shape must match the number of ranks")
+    return shape
+
+
 def _geometry(devices, mesh_shape):
-    devices, shape = tuple(devices), tuple(mesh_shape)
-    if not 2 <= len(devices) <= _MAX or any(type(d) is not int or not 0 <= d < 2**31 for d in devices):
-        raise ValueError("Expected 2 to 16 nonnegative device IDs")
+    devices = tuple(devices)
+    if not 2 <= len(devices) <= _MAX_LOCAL_DEVICES or any(type(d) is not int or not 0 <= d < 2**31 for d in devices):
+        raise ValueError(f"Expected 2 to {_MAX_LOCAL_DEVICES} nonnegative device IDs")
     if len(set(devices)) != len(devices):
         raise ValueError("Duplicate device ID")
-    if not 1 <= len(shape) <= 2 or any(type(d) is not int or d < 1 for d in shape) or prod(shape) != len(devices):
-        raise ValueError("Mesh shape must match the device list")
-    return devices, shape
+    return devices, _mesh_shape(mesh_shape, len(devices))
 
 
 def _validate_channels(native, handles, rank, size, lanes):
@@ -138,22 +145,15 @@ def _validate_channels(native, handles, rank, size, lanes):
     return resources
 
 
-def _ctp_bytes(lanes):
-    return ((lanes + 1) * _MAX + 1) * 8
+def _ctp_bytes(size, lanes):
+    return (1 + size + lanes * size) * C.sizeof(_Q)
 
 
 def _write_ctp(native, ptr, handles, bases, local):
-    """Retain lane 0, peer bases and local base at the V3 offsets, then append extra rows."""
+    """Append the local base, peer bases and lane-major channel handles."""
     size = len(bases)
-    lanes = len(handles) // size
-    table = (_Q * (_ctp_bytes(lanes) // 8))()
-    table[:size] = handles[:size]
-    table[_MAX : _MAX + size] = bases
-    table[2 * _MAX] = local
-    for lane in range(1, lanes):
-        start = (lane + 1) * _MAX + 1
-        table[start : start + size] = handles[lane * size : (lane + 1) * size]
-    native.copy(ptr + native.record_size, C.sizeof(table), table, C.sizeof(table), _HOST_TO_DEVICE)
+    table = (_Q * (1 + size + len(handles)))(local, *bases, *handles)
+    native.copy(ptr + native.record_size(size), C.sizeof(table), table, C.sizeof(table), _HOST_TO_DEVICE)
 
 
 def _check_lanes(kernel, context):

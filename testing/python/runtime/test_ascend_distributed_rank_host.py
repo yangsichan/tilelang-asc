@@ -16,7 +16,6 @@ from tilelang.ascend.distributed import _aiv_runtime as aiv_runtime
 class Native:
     """Only implement calls permitted for a borrowed rank."""
 
-    record_size = 2312
     device_id = 5
     stream = 11
     next_ptr = 2**30
@@ -25,10 +24,13 @@ class Native:
 
     def __init__(self):
         self.records, self.submits, self.suffixes = [], [], []
-        self.live, self.events, self.waits, self.syncs = set(), {}, [], []
+        self.live, self.events, self.waits, self.syncs = {}, {}, [], []
 
     def ctp_queue_ids(self, handle):
         return (handle * 64, handle * 128)
+
+    def record_size(self, size):
+        return 264 + 16 * size * 8
 
     def get_device(self, out):
         out._obj.value = self.device_id
@@ -40,10 +42,10 @@ class Native:
     def alloc(self, out, size, mode):
         self.next_ptr += 4096
         out._obj.value = self.next_ptr
-        self.live.add(self.next_ptr)
+        self.live[self.next_ptr] = size
 
     def free(self, ptr):
-        self.live.remove(ptr)
+        del self.live[ptr]
 
     def load(self, blob, size, config, out):
         self.alloc(out, size, None)
@@ -59,7 +61,8 @@ class Native:
         self.records.append((rank, size, tuple(local), tuple(lengths), tuple(peers)))
 
     def copy(self, ptr, size, table, length, kind):
-        assert ptr - self.record_size in self.live
+        offset = self.record_size(self.records[-1][1])
+        assert self.live[ptr - offset] == offset + size
         self.suffixes.append(tuple(table))
 
     def submit(self, fn, blocks, stream, config, args, nbytes, *unused):
@@ -157,6 +160,24 @@ def test_async_rank_reuses_mapping_and_borrows_current_stream(native):
         dist.launch(k, x, Tensor(8192), ctx=ctx)
 
 
+def test_large_group_tables(native):
+    rank, size = 17, 32
+    group = SimpleNamespace(rank=lambda: rank, size=lambda: size)
+    bases = tuple(4096 * (p + 1) for p in range(size))
+    rows = tuple(tuple(0 if p == rank else 1 + lane * size + p for p in range(size)) for lane in range(2))
+    arena = Tensor(bases[rank], "uint8", (1024,))
+    comm = dist.CommRW(arena=arena, peer_ptrs=bases, handles=rows)
+    ctx = dist.bind(group=group, mesh_shape=(size,), commrw=comm)
+    peers = tuple(base + 64 for base in bases)
+    x = dist.bind_window(ctx, Tensor(peers[rank]), peer_ptrs=peers)
+    k = replace(kernel(), mesh_shape=(size,), protocols=("ub_mem", "ub_ctp"), lanes=2)
+    dist.wait(dist.launch(k, x, Tensor(262144), ctx=ctx, stream=11))
+    (record,) = native.records
+    assert record[:2] == (rank, size)
+    assert record[-1][size:] == peers[:rank] + (0,) + peers[rank + 1 :]
+    assert native.suffixes == [(bases[rank], *bases, *rows[0], *rows[1])]
+
+
 def test_context_and_address_validation(native):
     ctx = dist.bind(group=group(), mesh_shape=(2,))
     other = dist.bind(group=group(0), mesh_shape=(2,))
@@ -213,7 +234,7 @@ def test_hybrid_addresses_and_channel_ownership(native):
     dist.launch(k, x, signal, ctx=ctx, stream=3)
     assert native.records == [(1, 2, (1024, 1152), (64, 32), (4096, 1, 4224, 0))]
     (suffix,) = native.suffixes
-    assert suffix[:2] == (44, 0) and suffix[16:18] == (8192, 1024) and suffix[-1] == 1024
+    assert suffix == (1024, 8192, 1024, 44, 0)
     with pytest.raises(RuntimeError, match="CommRW queue"):
         dist.launch(k, x, signal, ctx=ctx, stream=4)
     native.ready = True
@@ -270,7 +291,7 @@ def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, mo
     stream.npu_stream = 32
     dist.launch(k, x, inbox, y, ctx=ctx)
     assert [s for s, _ in native.submits] == [31, 32]
-    assert len(native.records) == 1 and native.suffixes[0][-1] == 1024
+    assert len(native.records) == 1 and native.suffixes[0][0] == 1024
     comm.arena.ptr += 32
     with pytest.raises(ValueError, match="arena changed"):
         dist.launch(k, x, inbox, y, ctx=ctx)
@@ -293,7 +314,7 @@ def test_jit_rebinds_commrw(native, compiler):
         x = dist.bind_window(ctx, Tensor(base + 64, shape=(4, 64)))
         inbox = dist.bind_window(ctx, Tensor(base + 1088, shape=(2, 64)))
         dist.wait(dist.launch(kernel, x, inbox, Tensor(16384, shape=(2, 64)), ctx=ctx, stream=11))
-        assert native.suffixes[-1][0] == handle and native.suffixes[-1][-1] == base
+        assert native.suffixes[-1][3] == handle and native.suffixes[-1][0] == base
         dist.finalize(ctx=ctx)
     assert exchange() is kernel
 
@@ -334,9 +355,9 @@ def test_rank_lane_table(native, compiler):
     ready = dist.bind_window(ctx, Tensor(33792, "uint64", (32, 8)), signal=True)
     dist.wait(dist.launch(kernel, x, y, ready, ctx=ctx, stream=1))
     (table,) = native.suffixes
-    assert len(table) == 33 + 31 * 16
-    assert table[:2] == (100, 0) and table[16:18] == (81920, 1024) and table[32] == 1024
-    assert table[33::16] == tuple(range(101, 132))
+    assert table[:3] == (1024, 81920, 1024)
+    assert table[3::2] == tuple(range(100, 132))
+    assert table[4::2] == (0,) * 32
     assert len(native.submits) == 1
 
 
