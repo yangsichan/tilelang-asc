@@ -4,6 +4,33 @@
 
 #include "c_api/asc_simd.h"
 
+#if (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
+// A6 CANN packages ship no asc_duplicate_highest C API wrapper (the newer
+// reg_compute/compute/reg_broadcast.h is absent), while the bisheng vdup
+// builtin already supports POS_HIGHEST. Provide the missing overloads so
+// vdupv(..., POS_HIGHEST) works on dav-9201/9202. If a future CANN adds the
+// upstream wrapper, this fallback is skipped.
+#if !__has_include("c_api/reg_compute/compute/reg_broadcast.h")
+#define SIMD_INST_DEFINE_DUP_HIGHEST(TYPE)                                     \
+  __simd_callee__ inline void asc_duplicate_highest(TYPE &dst, TYPE src,       \
+                                                    vector_bool mask) {        \
+    vdup(dst, src, mask, POS_HIGHEST, MODE_ZEROING);                           \
+  }
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_uint8_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_int8_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_fp8_e4m3fn_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_fp8_e5m2_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_uint16_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_int16_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_half)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_bfloat16_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_uint32_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_int32_t)
+SIMD_INST_DEFINE_DUP_HIGHEST(vector_float)
+#undef SIMD_INST_DEFINE_DUP_HIGHEST
+#endif
+#endif
+
 namespace simd_inst {
 template <typename T> struct vec {};
 
