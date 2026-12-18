@@ -67,6 +67,29 @@ def get_bisheng_version() -> str:
     return lines[0].strip()
 
 
+@cache
+def supports_device_cvlink_mmap_flag() -> bool:
+    """Return whether bisheng accepts ``--cce-disable-device-cvlink-mmap``.
+
+    Older CANN toolchains (such as 9.2.0 clang 15.0.5) reject the option and
+    abort the whole device compilation, so probe once and only pass it when
+    supported.
+    """
+    command = [find_bisheng_path(), "--cce-disable-device-cvlink-mmap", "--version"]
+    timeout = env.get_compile_timeout_seconds()
+    timeout = 60 if timeout is None else min(timeout, 60)
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 # Prefer the metadata files used by ptoas, then the toolkit's top-level release.
 _CANN_VERSION_RELPATHS = (
     "compiler/version.info",
@@ -138,7 +161,7 @@ def normalize_options(options: str | Sequence[str] | None) -> list[str]:
 
 def get_npu_arch(npu_arch: str | None = None) -> str:
     """Resolve the Bisheng NPU architecture option."""
-    return npu_arch or os.environ.get("ASCEND_NPU_ARCH", "dav-3510")
+    return npu_arch or os.environ.get("ASCEND_NPU_ARCH", "dav-920r1")
 
 
 def get_target_npu_arch(target: Target) -> str:
@@ -190,7 +213,7 @@ def compile_ascend(
 
     npu_arch : str, optional
         NPU architecture string passed via ``--npu-arch=<arch>`` (e.g.
-        ``"dav-3510"``).  If *None*, ``ASCEND_NPU_ARCH`` env-var is used.
+        ``"dav-920r1"``).  If *None*, ``ASCEND_NPU_ARCH`` env-var is used.
 
     options : str or list of str, optional
         Extra flags forwarded to bisheng.
@@ -225,11 +248,11 @@ def compile_ascend(
         find_bisheng_path(),
         *compile_options,
         "--cce-aicore-only",
-        "--cce-disable-device-cvlink-mmap",  # Avoid ld.lld mmap write amplification on distributed FS
-        temp_code,
-        "-o",
-        file_target,
     ]
+    if supports_device_cvlink_mmap_flag():
+        # Avoid ld.lld mmap write amplification on distributed FS.
+        compile_command.append("--cce-disable-device-cvlink-mmap")
+    compile_command.extend([temp_code, "-o", file_target])
     _run_command(compile_command, code, verbose, "device compilation")
 
     with open(file_target, "rb") as f:
