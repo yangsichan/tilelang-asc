@@ -24,7 +24,7 @@ from .annotations import (  # noqa: F401
     annotate_manual_multi_buffer,
     annotate_unlimit_memory,
 )
-from .copy_op import copy, dual_copy  # noqa: F401
+from .copy_op import copy  # noqa: F401
 from .gemm_op import gemm, gemm_blockscaled  # noqa: F401
 
 # T.reduce and its thin wrappers shadow the common surface: inside SimdVF a
@@ -123,7 +123,6 @@ _ASCEND_API_ALL = (
     "copy",
     "gemm",
     "device_assert",
-    "dual_copy",
     "print",
     "rng_init",
     "rng_rand",

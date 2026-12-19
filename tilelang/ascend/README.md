@@ -1,18 +1,22 @@
 # TileLang Ascend A6 development backend
 
-This branch targets one AIC and one AIV per mixed group. The only valid
+A6 support is limited to AscendC (`target="ascend"`). PTO shares compiler
+passes with AscendC but is unsupported on A6.
+
+Each mixed group has one AIC and one AIV. The only valid
 sub-block ID is zero. Replace two-AIV splits with full-tile or explicitly
 sliced single-destination `T.copy` transfers. Update the UB shapes and vector
-loop bounds together. The compiler rejects `T.dual_copy` and `sids=2`.
+loop bounds together. The frontend no longer exports `T.dual_copy`
+and accepts only `sids=1`.
 
 The 384 KiB UB provides 376 KiB after system reservations. Kernels containing
 a SIMT VF retain the 32 KiB context reservation, leaving 344 KiB. Count every
 physical version and alignment gap against the budget. The mixed group has
 2 KiB of SS storage.
 
-To check GEMM, SIMD/SIMT vector addition and RMSNorm without an NPU, run
-`python -m pytest -q testing/ascend/transform/test_ascend_a6_lowering.py`
-from a built source tree. These checks stop at generated Ascend C.
+To inspect generated AscendC without compiling a device binary, use
+`tilelang.lower(func, target="ascend", enable_device_compile=False).kernel_source`
+with a TileLang PrimFunc.
 
 ## Installation
 
@@ -66,11 +70,6 @@ source, NPU architecture, compilation and linker options, TileLang version, and 
 toolchain stamp covering the Bisheng version line and the CANN release when the
 toolkit publishes it under `ASCEND_HOME_PATH` or `ASCEND_TOOLKIT_HOME`.
 
-The PTO `tvm_ffi` path uses the same cache root but stores its binaries in a
-separate `pto-binaries` namespace. Its key includes the PTODSL source, PTO
-architecture, ptoas flags, bisheng link flags, TileLang version, and a
-toolchain stamp covering ptoas, its CANN installation, and the selected Bisheng linker.
-
 The version line is read from the selected `bisheng --version` once per process.
 It preserves the compiler build time, Clang version, and revisions; the build
 time distinguishes releases that share the same Clang version and revisions.
@@ -84,37 +83,12 @@ even with the same TileLang version and target.
 
 ## Quick Start
 
-### Selecting AscendC or PTO code generation
+### Selecting AscendC
 
-On Ascend NPUs the default target is `ascend`, which uses the AscendC code
-generator. Select a different device code generator with
-`TILELANG_DEFAULT_TARGET` or the `target` argument of `@tilelang.jit` and
-`tilelang.compile`:
-
-```bash
-export TILELANG_DEFAULT_TARGET=ascend  # AscendC code generation
-export TILELANG_DEFAULT_TARGET=pto     # or PTO code generation
-```
-
-```python
-kernel = tilelang.compile(func, target="ascend")
-kernel = tilelang.compile(func, target="pto")
-```
-
-The execution backend can be selected separately with
-`TILELANG_EXECUTION_BACKEND` or the `execution_backend` argument. Both targets
-default to `tvm_ffi`; `ascend` also accepts `cython`, and `pto` also accepts
-`pto`, the legacy Cython launcher:
-
-```bash
-export TILELANG_EXECUTION_BACKEND=tvm_ffi  # default for both targets
-export TILELANG_EXECUTION_BACKEND=cython   # or: ascend only
-export TILELANG_EXECUTION_BACKEND=pto      # or: pto only (legacy Cython launcher)
-```
-
-`target="ascend", execution_backend="pto"` also selects PTO with the legacy
-Cython launcher. It remains supported for compatibility, but new code should
-use `target="pto"`.
+Set `TILELANG_DEFAULT_TARGET=ascend` or pass `target="ascend"` to
+`@tilelang.jit` or `tilelang.compile`. The default execution backend is
+`tvm_ffi`. To select the Cython launcher, set `TILELANG_EXECUTION_BACKEND=cython`
+or pass `execution_backend="cython"`.
 
 The following example implements the same GEMM with a fused ReLU epilogue as
 the [main README](../../README.md#quick-start), while using Huawei Ascend A6
@@ -193,23 +167,6 @@ print("GEMM + ReLU passed.")
 
 ## Writing Ascend Kernels
 
-### Selecting PTO code generation
-
-`target="pto"` uses the same Ascend lowering pipeline as AscendC but selects
-PTODSL code generation and the PTO backend module. For example, use
-`@tilelang.jit(target="pto")` for a PTO kernel.
-
-The default `tvm_ffi` launcher compiles the host program with the shared host
-codegen and launches the PTODSL-compiled aibin through the Ascend runtime
-module, just like an Ascend C kernel. `execution_backend="pto"` selects the
-legacy Cython launcher.
-
-For source-only inspection, call `tilelang.lower(kernel, target="pto")` and
-read its `kernel_source`. PTO JIT compilation additionally requires PTODSL,
-`ptoas`, `bisheng`, and a host C compiler; running the result requires the
-Ascend runtime and NPU. Automatic target detection selects the regular Ascend
-target, so specify `target="pto"` explicitly when PTO is required.
-
 - Use the ascend dialect `tilelang.ascend.language` for Ascend-specific operations.
 - Ascend supports mixing SIMT and SIMD code within a single kernel, so
   `T.Kernel(num_blocks)` specifies only the number of blocks in a
@@ -253,11 +210,12 @@ a DMA nor a fill. As with existing matrix copies, negative origins are outside
 the supported tail-padding contract.
 Matrix tails use the existing OOB clipping and L1 padding; padding is emitted
 separately for each valid batch. The destination must use a canonical matrix layout.
-This batched path is not supported by the PTO target.
-
 ## Examples
 
-Start with the [persistent GEMM](../../examples/ascend/example_gemm.py), which
+Some examples still use two AIVs. Before running those kernels on A6,
+adapt the copy regions, UB allocations and vector loops as shown above.
+
+The [persistent GEMM](../../examples/ascend/example_gemm.py)
 demonstrates swizzling, pipelining, precision modes and mixed-core epilogues.
 For advanced GEMM tiling, L0 staging, quantization and epilogues, use
 [DeepGEMM](../../examples/ascend/deepgemm). The separate
