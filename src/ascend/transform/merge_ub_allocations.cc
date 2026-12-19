@@ -34,7 +34,6 @@
 #include <tvm/tirx/transform.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -411,35 +410,25 @@ private:
 // Allocations are flattened and include every physical version and padding
 // element. Reserve exact intervals first, then first-fit the remaining buffers.
 // Placement never establishes permission to reuse storage, even when lifetimes
-// are disjoint. Private V0/V1 UB intervals occupy different physical memories.
+// are disjoint. All A6 vector tasks share one UB.
 MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
                                  const AllocationOrder &allocation_order,
                                  const BufferAddresses &addresses,
                                  const std::string &scope, int align_bytes,
-                                 bool has_simt_vf,
-                                 const AivStorageMap &aiv_storages) {
+                                 bool has_simt_vf) {
   auto info = GetBufferPlacementInfo(scope);
   int alignment = std::max(align_bytes, info.alignment);
-  int64_t capacity = info.capacity;
-  if (scope == "shared.dyn" && has_simt_vf)
-    capacity -= kAscendSimtContextBytes;
+  int64_t capacity =
+      scope == "shared.dyn" ? AscendUBBudget(has_simt_vf) : info.capacity;
 
   struct Interval {
     Var storage;
     int64_t begin;
     int64_t end;
-    int core_mask;
   };
   std::vector<Interval> intervals;
   MemoryPlan plan;
   int64_t peak = 0;
-  auto core_mask = [&](const Var &storage) {
-    if (scope == "shared.dyn") {
-      if (auto sid = aiv_storages.Get(storage))
-        return 1 << sid.value()->value;
-    }
-    return 3;
-  };
   auto size_bytes = [&](const Var &storage) {
     auto allocation = allocations.find(storage.get());
     ICHECK(allocation != allocations.end())
@@ -474,15 +463,13 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
         << " with size " << bytes << " exceeds " << scope << " capacity of "
         << capacity << " bytes";
     int64_t end = begin + bytes;
-    int mask = core_mask(storage);
     for (const Interval &other : intervals) {
-      ICHECK(!(mask & other.core_mask) || end <= other.begin ||
-             other.end <= begin)
+      ICHECK(end <= other.begin || other.end <= begin)
           << "Buffer placements overlap in " << scope << ": " << other.storage
           << " [" << other.begin << ", " << other.end << ") and " << storage
           << " [" << begin << ", " << end << ")";
     }
-    intervals.push_back({storage, begin, end, mask});
+    intervals.push_back({storage, begin, end});
     plan.byte_offsets[storage.get()] = IntImm(DataType::Int(32), begin);
     peak = std::max(peak, end);
   };
@@ -495,12 +482,11 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
       continue;
     int64_t bytes = size_bytes(storage);
     int64_t begin = 0;
-    int mask = core_mask(storage);
     std::sort(
         intervals.begin(), intervals.end(),
         [](const Interval &a, const Interval &b) { return a.begin < b.begin; });
     for (const Interval &other : intervals) {
-      if (!(mask & other.core_mask) || other.end <= begin)
+      if (other.end <= begin)
         continue;
       if (bytes <= other.begin - begin)
         break;
@@ -522,7 +508,6 @@ public:
   Stmt Extract(const Stmt &stmt) { return VisitStmt(stmt); }
   bool FoundContract() const { return found_contract_; }
   const BufferAliasMap &Aliases() const { return aliases_; }
-  const AivStorageMap &AivStorages() const { return aiv_storages_; }
   const Optional<BufferAddresses> &Addresses() const { return addresses_; }
 
 private:
@@ -535,8 +520,8 @@ private:
     }
     if (op->attr_key == kAivStorageMap) {
       for (const auto &[storage, sid] : op->node.cast<AivStorageMap>()) {
-        ICHECK(sid->value == 0 || sid->value == 1);
-        aiv_storages_.Set(storage, sid);
+        ICHECK_EQ(sid->value, 0)
+            << "A6 UB allocation requires sid=0: " << storage;
       }
       return VisitStmt(op->body);
     }
@@ -562,7 +547,6 @@ private:
   }
 
   BufferAliasMap aliases_;
-  AivStorageMap aiv_storages_;
   Optional<BufferAddresses> addresses_;
   bool found_contract_{false};
 };
@@ -580,7 +564,6 @@ Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
   BufferAliasMap aliases = extractor.Aliases();
   ValidateBufferAliasMap(aliases);
 
-  AivStorageMap aiv_storages = extractor.AivStorages();
   std::unordered_map<std::string, MemoryPlan> placed_plans;
   std::unordered_set<std::string> placed_scopes;
   if (extractor.Addresses().has_value()) {
@@ -603,51 +586,19 @@ Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
                                          : collector.ascend_scope_order[scope];
       placed_plans.emplace(
           scope, BuildPlacedMemoryPlan(allocations, order, addresses, scope,
-                                       align_bytes, validator.HasSimtVF(),
-                                       aiv_storages));
+                                       align_bytes, validator.HasSimtVF()));
     }
   }
-  auto planner = [aliases = std::move(aliases), aiv_storages, disable_reuse,
-                  placed_plans](const Stmt &, const AllocationMap &allocations,
-                                const AllocationOrder &allocation_order,
-                                const std::string &scope, int alignment,
-                                bool debug) {
+  auto planner = [aliases = std::move(aliases), disable_reuse, placed_plans](
+                     const Stmt &, const AllocationMap &allocations,
+                     const AllocationOrder &allocation_order,
+                     const std::string &scope, int alignment, bool debug) {
     auto placed = placed_plans.find(scope.empty() ? "shared.dyn" : scope);
     if (placed != placed_plans.end())
       return placed->second;
-    auto plan = [&](const AllocationMap &group, const AllocationOrder &order) {
-      return disable_reuse ? BuildSequentialPlan(group, alignment)
-                           : BuildAliasMemoryPlan(group, order, alignment,
-                                                  debug, aliases);
-    };
-    if (!scope.empty() || aiv_storages.empty())
-      return plan(allocations, allocation_order);
-    // Common allocations reserve a prefix in both UBs. Private allocations
-    // independently start after that prefix; equal numeric offsets on V0/V1
-    // are different physical memory, including when lifetime reuse is disabled.
-    std::array<AllocationMap, 3> groups;
-    std::array<AllocationOrder, 3> orders;
-    for (const auto &[storage, allocation] : allocations) {
-      auto sid = aiv_storages.Get(GetRef<Var>(storage));
-      int group = sid.has_value() ? static_cast<int>(sid.value()->value) : 2;
-      groups[group].emplace(storage, allocation);
-    }
-    for (const auto *storage : allocation_order) {
-      for (int group = 0; group < 3; ++group)
-        if (groups[group].count(storage))
-          orders[group].push_back(storage);
-    }
-    MemoryPlan result = plan(groups[2], orders[2]);
-    PrimExpr prefix = AlignPrimExpr(result.total_size, alignment);
-    PrimExpr private_size = make_zero(prefix.dtype());
-    for (int sid = 0; sid < 2; ++sid) {
-      MemoryPlan local = plan(groups[sid], orders[sid]);
-      for (const auto &[storage, offset] : local.byte_offsets)
-        result.byte_offsets[storage] = prefix + cast(prefix.dtype(), offset);
-      private_size = max(private_size, cast(prefix.dtype(), local.total_size));
-    }
-    result.total_size = prefix + private_size;
-    return result;
+    return disable_reuse ? BuildSequentialPlan(allocations, alignment)
+                         : BuildAliasMemoryPlan(allocations, allocation_order,
+                                                alignment, debug, aliases);
   };
   return merge_ub::MergeAllocations(std::move(stmt), align_bytes, verbose,
                                     false, planner, placed_scopes);
@@ -669,6 +620,24 @@ Pass MergeUBAllocations(int align_bytes = 16, bool disable_reuse = false) {
     PrimFuncNode *writer = func.CopyOnWrite();
     writer->body = tl::MergeUBAllocations(std::move(writer->body), align_bytes,
                                           verbose, disable_reuse);
+    // Check physical storage after padding and aliasing. A single UB
+    // allocation bypasses the planner, so check it here as well.
+    bool has_simt_vf = false;
+    int64_t ub_bytes = 0;
+    PostOrderVisit(writer->body, [&](const ObjectRef &node) {
+      if (const auto *block = node.as<SBlockNode>())
+        has_simt_vf |= block->name_hint == "SIMT_VF";
+      if (const auto *alloc = node.as<AllocBufferNode>()) {
+        if (!IsDynamicSharedMemory(alloc->buffer->data))
+          return;
+        PrimExpr size = GetBufferSizeBytes(alloc, DataType::Int(64));
+        if (const auto *bytes = as_const_int(size))
+          ub_bytes = std::max(ub_bytes, *bytes);
+      }
+    });
+    ICHECK_LE(ub_bytes, AscendUBBudget(has_simt_vf))
+        << "A6 UB allocation of " << ub_bytes << " bytes exceeds capacity of "
+        << AscendUBBudget(has_simt_vf) << " bytes";
     return func;
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.MergeUBAllocations", {});

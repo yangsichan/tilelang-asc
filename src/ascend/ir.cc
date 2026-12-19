@@ -42,10 +42,8 @@ KernelLaunchFrame MixedKernelLaunch(const Array<PrimExpr> &grid_size,
 
   ICHECK_EQ(grid_size.size(), 1) << "MixedKernel only supports 1-D grid";
   const auto *vector_count = cthread_extent.as<IntImmNode>();
-  ICHECK(vector_count != nullptr &&
-         (vector_count->value == 1 || vector_count->value == 2))
-      << "Mixed-kernel vector_count must be the constant integer 1 or 2, got "
-      << cthread_extent;
+  ICHECK(vector_count != nullptr && vector_count->value == 1)
+      << "A6 requires vector_count=1, got " << cthread_extent;
 
   // Frame 0: bx = blockIdx.x. Emit a target-neutral thread_binding For loop;
   // tl.MaterializeKernelLaunch turns it into a thread_extent AttrStmt.
@@ -54,7 +52,7 @@ KernelLaunchFrame MixedKernelLaunch(const Array<PrimExpr> &grid_size,
   n->grid_extents.push_back(grid_size[0]);
   n->frames.push_back(bx_frame);
 
-  // Frame 1: sid = asc_get_sub_block_id() via the Ascend "cthread" binding.
+  // Frame 1: sid = 0 via the Ascend "cthread" binding.
   // Also emitted as a thread_binding For loop; MaterializeKernelLaunch
   // recognizes the "cthread" tag (declared by the Ascend pipeline in
   // launch_dim_tags) and materializes it into a thread_extent AttrStmt. It is a
@@ -473,8 +471,8 @@ public:
 };
 
 VectorFrame Vector(int vector_count) {
-  ICHECK(vector_count >= 1 && vector_count <= 2)
-      << "Vector core count must be 1 or 2, got " << vector_count;
+  ICHECK(vector_count == 1)
+      << "A6 requires one vector core, got " << vector_count;
   auto n = tvm::ffi::make_object<VectorFrameNode>();
   n->vector_count = vector_count;
   n->sid_var = tvm::tirx::Var("sid", DataType::Int(32));

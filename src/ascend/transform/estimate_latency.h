@@ -113,7 +113,7 @@ struct AscendLatencyParams {
   int64_t mte2_gm_to_l1_min_ii{64};
 
   // AIV MTE completion overheads and bandwidths for pure-Vector and Mixed
-  // kernels. All AIV MTE bandwidths use the aggregate payload of two AIVs.
+  // kernels. Charge one AIV payload. A6 bandwidth calibration is pending.
   int64_t mte2_gm_to_ub_base_latency{90};
   int64_t mte2_gm_to_ub_bandwidth{100};
   int64_t mte3_ub_to_gm_base_latency{180};

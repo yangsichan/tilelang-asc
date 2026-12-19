@@ -218,7 +218,7 @@ private:
   void VisitStmt_(const SBlockNode *op) final {
     CoreMask saved = current_core_mask_;
     if (op->name_hint == "VECTOR")
-      current_core_mask_ = kCoreVector;
+      current_core_mask_ = kCoreVector0;
     else if (op->name_hint == "CUBE")
       current_core_mask_ = kCoreCube;
     // Scope blocks provide the pipe for bare BufferStore/BufferLoad accesses
@@ -1566,8 +1566,8 @@ private:
           for (size_t k = 0; k < n; ++k)
             AddEdge(sets[k], waits[k]);
         };
-        pair_across(kCoreCube, kCoreVector); // AIC set → AIV wait
-        pair_across(kCoreVector, kCoreCube); // AIV set → AIC wait
+        pair_across(kCoreCube, kCoreVector0); // AIC set → AIV wait
+        pair_across(kCoreVector0, kCoreCube); // AIV set → AIC wait
 
         // Defensive fallback for cross-core endpoints outside any
         // CUBE/VECTOR block (unassigned): pair them among themselves by

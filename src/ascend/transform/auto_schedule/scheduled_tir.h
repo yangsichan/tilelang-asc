@@ -94,6 +94,9 @@ struct ScheduledTIRMetadata {
   bool has_buffer_aliases{false};
   // Number of AIV subcores requested by T.MixedKernel. Absent for T.Kernel.
   std::optional<int> num_aiv_subcores;
+  // Plain T.Kernel has no explicit sid binding. Its vector tasks still
+  // execute on the single AIV of the A6 group.
+  int AivCount() const { return num_aiv_subcores.value_or(1); }
   // Conflict declarations attached to the kernel's outermost sequence.
   ffi::Array<ffi::Any> root_conflict_hints;
 };

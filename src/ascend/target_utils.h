@@ -14,12 +14,16 @@
 namespace tvm {
 namespace tl {
 
-constexpr int64_t kAscendUBMemoryBytes = 248 * 1024;
+// A6 exposes 384 KiB minus 8 KiB reserved by the system.
+constexpr int64_t kAscendUBMemoryBytes = 376 * 1024;
 constexpr int64_t kAscendSimtContextBytes = 32 * 1024;
+constexpr int64_t AscendUBBudget(bool has_simt_vf) {
+  return kAscendUBMemoryBytes - (has_simt_vf ? kAscendSimtContextBytes : 0);
+}
 constexpr int64_t kAscendL1MemoryBytes = 512 * 1024;
 constexpr int64_t kAscendL0ABMemoryBytes = 64 * 1024;
 constexpr int64_t kAscendL0CMemoryBytes = 256 * 1024;
-constexpr int64_t kAscendSSMemoryBytes = 3 * 1024;
+constexpr int64_t kAscendSSMemoryBytes = 2 * 1024;
 
 bool TargetIsAscend(Target target);
 // Whether the target selects PTO codegen within the Ascend architecture

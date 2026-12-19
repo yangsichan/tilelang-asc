@@ -423,7 +423,7 @@ AscendProfiler::KernelInfo QueryKernelInfo(AclFuncHandle function,
       const uint32_t aic_ratio =
           (static_cast<uint64_t>(ratio) >> 16) & UINT16_MAX;
       const uint32_t aiv_ratio = static_cast<uint64_t>(ratio) & UINT16_MAX;
-      if (aic_ratio == 1 && (aiv_ratio == 0 || aiv_ratio == 2)) {
+      if (aic_ratio == 1 && (aiv_ratio == 0 || aiv_ratio == 1)) {
         info.task_type = MSPROF_GE_TASK_TYPE_MIX_AIC;
         info.mix_ratio = aiv_ratio;
       } else if (aiv_ratio == 1 && (aic_ratio == 0 || aic_ratio == 2)) {

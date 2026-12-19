@@ -37,8 +37,8 @@ class VectorFrame(TIRFrame):
 
     In Mix mode, provides a subblock ID variable via ``as`` binding::
 
-        with T.Vector(vector=2) as sid:
-            # sid = asc_get_sub_block_id()
+        with T.Vector(vector=1) as sid:
+            # sid is always zero on A6
             ...
     """
 
@@ -47,19 +47,21 @@ class VectorFrame(TIRFrame):
         return self.sid_var
 
 
-def Vector(vector: int = 2) -> VectorFrame:
+def Vector(vector: int = 1) -> VectorFrame:
     """Construct a Vector (AIV) execution region frame.
 
     Parameters
     ----------
     vector : int
-        Number of AIV cores (1 or 2). Default 2.
+        A6 supports one AIV per AIC.
 
     Returns
     -------
     res : VectorFrame
         The VectorFrame used to denote an AIV execution region.
     """
+    if vector != 1:
+        raise ValueError(f"A6 requires T.Vector(vector=1). Got {vector}")
     return _ffi_api.Vector(vector)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
