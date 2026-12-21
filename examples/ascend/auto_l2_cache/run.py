@@ -54,6 +54,13 @@ def tensors(name: str, torch):
             "C": torch.zeros(tile, device="npu"),
         }, {"tile": tile, "a_tiles": a_tiles, "tiles": tiles}
 
+    if name == "hot_weight_stream_blocks":
+        tile, w_tiles, x_tiles, blocks = 8192, 2048, 4096, 8
+        return {
+            "W": torch.randn(tile * w_tiles, device="npu"),
+            "X": torch.randn(tile * x_tiles * blocks, device="npu"),
+            "C": torch.zeros(tile * blocks, device="npu"),
+        }, {"tile": tile, "w_tiles": w_tiles, "x_tiles": x_tiles, "blocks": blocks}
     if name == "shared_param_stream":
         tile, blocks, iters = 8192, 8, 4096
         return {
@@ -107,6 +114,11 @@ def reference(name: str, data: dict, meta: dict, torch):
         b_view = data["B"].view(tiles, tile)
         return a_view[-1] * 1e-3 + 1e-6 * b_view.double().sum(0).float() + 1e-3 * a_view.double().sum(0).float()
 
+    if name == "hot_weight_stream_blocks":
+        tile, w_tiles, x_tiles, blocks = meta["tile"], meta["w_tiles"], meta["x_tiles"], meta["blocks"]
+        w = data["W"].view(w_tiles, tile).double().sum(0)
+        x = data["X"].view(x_tiles, blocks, tile).double().sum(0)
+        return (2 * w.unsqueeze(0) * 1e-3 + x * 1e-6).float().reshape(-1)
     if name == "shared_param_stream":
         tile = meta["tile"]
         return data["X"].view(-1, tile) * data["W"]
@@ -134,6 +146,7 @@ def call_args(name: str, data: dict):
     order = {
         "reuse_around_stream": ("A", "B", "C"),
 
+        "hot_weight_stream_blocks": ("W", "X", "C"),
         "shared_param_stream": ("X", "W", "C"),
         "matrix_add_pingpong": ("X", "Y", "Z"),
         "vecadd": ("A", "B", "C"),

@@ -55,6 +55,50 @@ def reuse_around_stream(tile: int = 8192, a_tiles: int = 2048, stream_tiles: int
     return main
 
 
+def hot_weight_stream_blocks(tile: int = 8192, w_tiles: int = 2048, x_tiles: int = 4096, blocks: int = 8):
+    """The highest-benefit case of the v3 sweep: W -> X -> W over 8 blocks.
+
+    Every block reads the whole 64 MiB weight twice, once before and once
+    after its own 128 MiB one-pass stream, so the two W sites are a proven
+    across-site reuse whose retention interval is one block's stream and the
+    stream is a proven one-pass load. With the pass on and no hint at all the
+    device code carries mode 1 on both W sites and mode 4 on X, which measured
+    -6.648% against the hardware default modes (report v2, section 7.4).
+    """
+    n_w = tile * w_tiles
+    n_x = tile * x_tiles * blocks
+
+    @T.prim_func
+    def main(W: T.Tensor((n_w,), DTYPE), X: T.Tensor((n_x,), DTYPE), C: T.Tensor((tile * blocks,), DTYPE)):
+        with T.Kernel(blocks) as bx:
+            w1 = T.alloc_shared((tile,), DTYPE)
+            w2 = T.alloc_shared((tile,), DTYPE)
+            x = T.alloc_shared((tile,), DTYPE)
+            c = T.alloc_shared((tile,), DTYPE)
+            with T.SimtVF(threads=2048):
+                for i in T.Parallel(tile):
+                    c[i] = T.float32(0)
+            for it in T.serial(w_tiles):
+                T.copy(W[it * tile : (it + 1) * tile], w1)
+                with T.SimtVF(threads=2048):
+                    for i in T.Parallel(tile):
+                        c[i] = c[i] + w1[i] * T.float32(1e-3)
+            for s in T.serial(x_tiles):
+                begin = (s * blocks + bx) * tile
+                T.copy(X[begin : begin + tile], x)
+                with T.SimtVF(threads=2048):
+                    for i in T.Parallel(tile):
+                        c[i] = c[i] + x[i] * T.float32(1e-6)
+            for it in T.serial(w_tiles):
+                T.copy(W[it * tile : (it + 1) * tile], w2)
+                with T.SimtVF(threads=2048):
+                    for i in T.Parallel(tile):
+                        c[i] = c[i] + w2[i] * T.float32(1e-3)
+            T.copy(c, C[bx * tile : (bx + 1) * tile])
+
+    return main
+
+
 def matrix_add_pingpong(m: int = 8192, n: int = 8192, blocks: int = 64, tile_rows: int = 1, num_stages: int = 2):
     """Z = X + Y on two [8192, 8192] half matrices, ping-pong pipelined.
 
@@ -172,6 +216,7 @@ def gemm(M: int = 4096, N: int = 4096, K: int = 4096, dtype: str = "bfloat16"):
 # name -> (builder, description)
 CASES = {
     "reuse_around_stream": (reuse_around_stream, "A -> B -> A with a 64 MiB reused working set"),
+    "hot_weight_stream_blocks": (hot_weight_stream_blocks, "0.5x L2 hot weight read twice around a 1x L2 per-block stream, 8 blocks"),
     "shared_param_stream": (shared_param_stream, "shared parameter next to a private stream"),
     "matrix_add_pingpong": (matrix_add_pingpong, "half [8192, 8192] matrix add, ping-pong pipelined over 64 cores"),
     "vecadd": (vecadd, "streaming vector add"),
