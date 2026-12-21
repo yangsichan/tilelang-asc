@@ -909,7 +909,12 @@ __simd_callee__ inline SrcVec vdupv(SrcVec src, vector_bool mask, Pos pos,
   if constexpr (pos == POS_LOWEST) {
     asc_duplicate(dst, src, mask);
   } else {
+#if (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
+    // A6 CANN headers may lack asc_duplicate_highest.
+    ::vdup(dst, src, mask, POS_HIGHEST, MODE_ZEROING);
+#else
     asc_duplicate_highest(dst, src, mask);
+#endif
   }
   return dst;
 }
