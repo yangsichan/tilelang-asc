@@ -91,8 +91,7 @@ public:
 private:
   /*! \brief Visit the body of \p op with \p loop on the loop stack. The caller
    *         passes the handle because GetRef needs it spelled out. */
-  template <typename LoopNode>
-  void VisitLoop(Stmt loop, const LoopNode *op) {
+  template <typename LoopNode> void VisitLoop(Stmt loop, const LoopNode *op) {
     loops_.push_back(loop);
     StmtExprVisitor::VisitStmt_(op);
     loops_.pop_back();
@@ -234,7 +233,8 @@ public:
         continue;
       }
       if (then_changed && else_changed) {
-        Store(cell, MergeValues(cond, ValueOf(then_entry), ValueOf(else_entry)));
+        Store(cell,
+              MergeValues(cond, ValueOf(then_entry), ValueOf(else_entry)));
         continue;
       }
       if (!before_entry.has_value() ||
@@ -242,11 +242,10 @@ public:
         Invalidate(cell);
         continue;
       }
-      Store(cell, then_changed
-                      ? MergeValues(cond, ValueOf(then_entry),
-                                    before_entry->value)
-                      : MergeValues(cond, before_entry->value,
-                                    ValueOf(else_entry)));
+      Store(cell,
+            then_changed
+                ? MergeValues(cond, ValueOf(then_entry), before_entry->value)
+                : MergeValues(cond, before_entry->value, ValueOf(else_entry)));
     }
   }
 
@@ -261,7 +260,8 @@ private:
   }
 
   /*! \brief The value of an entry, or unset when the cell is untracked. */
-  static std::optional<PrimExpr> ValueOf(const std::optional<ScalarValue> &entry) {
+  static std::optional<PrimExpr>
+  ValueOf(const std::optional<ScalarValue> &entry) {
     return entry.has_value() ? entry->value : std::nullopt;
   }
 
@@ -282,9 +282,10 @@ private:
     return !a.has_value() || ExprDeepEqual()(a.value(), b.value());
   }
 
-  static std::optional<PrimExpr> MergeValues(
-      const std::optional<PrimExpr> &cond, const std::optional<PrimExpr> &a,
-      const std::optional<PrimExpr> &b) {
+  static std::optional<PrimExpr>
+  MergeValues(const std::optional<PrimExpr> &cond,
+              const std::optional<PrimExpr> &a,
+              const std::optional<PrimExpr> &b) {
     if (!a.has_value() || !b.has_value()) {
       return std::nullopt;
     }
@@ -331,12 +332,10 @@ public:
 
   /*! \brief \p expr with trusted values inlined, or unset when \p expr reads
    *         state that cannot be resolved. */
-  static std::optional<PrimExpr> Resolve(const PrimExpr &expr,
-                                         const ScalarState &state,
-                                         const VarMap &block_binds,
-                                         const std::vector<Constr> &constrs,
-                                         const StorageSet &params,
-                                         StorageSet *unmodeled) {
+  static std::optional<PrimExpr>
+  Resolve(const PrimExpr &expr, const ScalarState &state,
+          const VarMap &block_binds, const std::vector<Constr> &constrs,
+          const StorageSet &params, StorageSet *unmodeled) {
     IndexResolver resolver(state, block_binds, constrs, params, unmodeled);
     PrimExpr resolved = resolver(expr);
     if (resolver.unresolved_) {
@@ -577,7 +576,8 @@ private:
       PostOrderVisit(op->body, [&](const ObjectRef &node) {
         if (const auto *var = node.as<VarNode>()) {
           const Var handle = GetRef<Var>(var);
-          if (handle.dtype().is_handle() && global_storages_.count(handle) > 0) {
+          if (handle.dtype().is_handle() &&
+              global_storages_.count(handle) > 0) {
             collection_.unmodeled_storages.insert(handle);
           }
         }
@@ -715,8 +715,7 @@ private:
     if (path == DMAPath::kNone) {
       return;
     }
-    const bool gm_is_src =
-        path == DMAPath::kGMToUB || path == DMAPath::kGMToL1;
+    const bool gm_is_src = path == DMAPath::kGMToUB || path == DMAPath::kGMToL1;
 
     AccessSite site;
     site.call = GetRef<Call>(op);
@@ -735,8 +734,7 @@ private:
   }
 
   /*! \brief Record a GM access this analysis cannot model as a DMA copy. */
-  void RecordScalarSite(const Buffer &buffer, bool is_load,
-                        const char *note) {
+  void RecordScalarSite(const Buffer &buffer, bool is_load, const char *note) {
     AccessSite site;
     site.buffer = buffer;
     site.storage = buffer->data;
@@ -769,8 +767,8 @@ private:
       }
       site->innermost_loop = frame.node;
     }
-    const bool cube_path = site->path == AccessPath::kGMToL1 ||
-                           site->path == AccessPath::kL0CToGM;
+    const bool cube_path =
+        site->path == AccessPath::kGMToL1 || site->path == AccessPath::kL0CToGM;
     for (const BlockFrame &frame : block_frames_) {
       if (frame.is_subcore && cube_path) {
         // GM->L1 and L0C->GM execute on the shared Cube side of a mixed
@@ -838,8 +836,8 @@ private:
       return;
     }
     const DataType bits_dtype = DataType::Int(64);
-    const int64_t element_bits = static_cast<int64_t>(buffer->dtype.bits()) *
-                                 buffer->dtype.lanes();
+    const int64_t element_bits =
+        static_cast<int64_t>(buffer->dtype.bits()) * buffer->dtype.lanes();
     const PrimExpr element_bits_expr = IntImm(bits_dtype, element_bits);
     site->storage_min_bit = cast(bits_dtype, min.value()) * element_bits_expr;
     site->storage_end_bit =
@@ -918,8 +916,7 @@ std::vector<int64_t> ConditionalDivisors(const AccessSite &site) {
                                 ? as_const_int(site.loop_steps[i].value())
                                 : nullptr;
       if (min == nullptr || *min != 0 ||
-          (site.loop_steps[i].defined() &&
-           (step == nullptr || *step != 1)) ||
+          (site.loop_steps[i].defined() && (step == nullptr || *step != 1)) ||
           (divisors[i] != 1 && divisors[i] != period)) {
         return {};
       }
@@ -955,8 +952,8 @@ void ComputeFootprint(AccessSite *site) {
   const std::vector<int64_t> divisors = ConditionalDivisors(*site);
   int64_t per_block = site->bytes_per_exec;
   for (size_t i = 0; i < site->loop_extents.size(); ++i) {
-    int64_t trips = TripCountLowerBound(site->loop_extents[i],
-                                        site->loop_steps[i], &ana);
+    int64_t trips =
+        TripCountLowerBound(site->loop_extents[i], site->loop_steps[i], &ana);
     if (!divisors.empty() && divisors[i] > 1 && trips > 0) {
       // For min=0, step=1, this floor is a conservative lower bound of the
       // exact number of iterations satisfying loop_var % period == 0.

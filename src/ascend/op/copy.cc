@@ -921,8 +921,8 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
               dst_row_stride,
               loop_src_stride,
               I(op.L2CacheCtrlOr(kDefaultL2CacheCtrl)), // [7] l2_cache_ctl
-              zero,                   // [8] clip_relu_pre
-              unit_flag_ctl_val,      // [9] unit_flag_ctl
+              zero,                                     // [8] clip_relu_pre
+              unit_flag_ctl_val,                        // [9] unit_flag_ctl
               I(GetCCQuantPre(op.src->dtype, op.dst->dtype)), // [10] quant_pre
               zero,                                           // [11] relu_pre
               zero,                                           // [12] split_en

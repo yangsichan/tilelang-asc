@@ -154,8 +154,9 @@ PolicyDecision DecideL2CachePolicy(const PolicyInput &input,
   // 2. Only GM loads are optimized in this version.
   if (input.operation != AccessOperation::kLoad) {
     decision.reason = DecisionReason::kOperationNotEligible;
-    decision.detail = std::string("only GM loads are optimized, this access is ") +
-                      AccessOperationName(input.operation);
+    decision.detail =
+        std::string("only GM loads are optimized, this access is ") +
+        AccessOperationName(input.operation);
     return decision;
   }
 

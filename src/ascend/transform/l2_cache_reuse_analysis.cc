@@ -91,8 +91,7 @@ bool ProveRegionsDisjoint(const Array<Range> &a, const ConstrSet &a_ctx,
                           const Map<Var, PrimExpr> &a_sub,
                           const Array<Range> &b, const ConstrSet &b_ctx,
                           const Map<Var, PrimExpr> &b_sub,
-                          const std::vector<Var> &differ,
-                          ProofBudget *budget) {
+                          const std::vector<Var> &differ, ProofBudget *budget) {
   ProofQuery query(budget);
   if (!query.entered || a.size() != b.size() || a.empty()) {
     return false;
@@ -184,10 +183,10 @@ bool ComparisonRegions(const AccessSite &a, const AccessSite &b,
   if (!a.storage_range_resolved || !b.storage_range_resolved) {
     return false;
   }
-  *a_region = {Range::FromMinExtent(
-      a.storage_min_bit, a.storage_end_bit - a.storage_min_bit)};
-  *b_region = {Range::FromMinExtent(
-      b.storage_min_bit, b.storage_end_bit - b.storage_min_bit)};
+  *a_region = {Range::FromMinExtent(a.storage_min_bit,
+                                    a.storage_end_bit - a.storage_min_bit)};
+  *b_region = {Range::FromMinExtent(b.storage_min_bit,
+                                    b.storage_end_bit - b.storage_min_bit)};
   return true;
 }
 
@@ -538,15 +537,15 @@ Conclusion AnalyzeSameSite(const AccessSite &site, ProofBudget *budget) {
     if (trips < 1) {
       every_loop_runs = false;
     }
-    if (trips >= 2 &&
-        RegionIndependentOf(site.region, {site.loop_vars[i]})) {
+    if (trips >= 2 && RegionIndependentOf(site.region, {site.loop_vars[i]})) {
       region_repeats = true;
     }
   }
   if (!site.conditional && every_loop_runs && region_repeats) {
     conclusion.relation = RegionRelation::kIdentical;
     conclusion.level = EvidenceLevel::kProven;
-    conclusion.detail = "a loop the region does not read repeats the same region";
+    conclusion.detail =
+        "a loop the region does not read repeats the same region";
     return conclusion;
   }
   if (ProveSelfDisjoint(site, site.loop_vars, budget)) {
@@ -752,9 +751,9 @@ void ComputeRetentionIntervals(
       }
       // A load in the same loop body competes once per iteration; only a load
       // outside that body puts its whole block traffic between the two reads.
-      const bool same_loop =
-          middle.innermost_loop.defined() && a.innermost_loop.defined() &&
-          middle.innermost_loop.same_as(a.innermost_loop);
+      const bool same_loop = middle.innermost_loop.defined() &&
+                             a.innermost_loop.defined() &&
+                             middle.innermost_loop.same_as(a.innermost_loop);
       const int64_t bytes =
           same_loop ? middle.bytes_per_exec : middle.bytes_per_block;
       if (bytes > 0) {
@@ -876,10 +875,10 @@ ReuseAnalysis ReuseAnalysis::Analyze(const AccessCollection &collection) {
     region.kind = ConclusionKind::kRegionKnown;
     region.level =
         site.region_resolved ? EvidenceLevel::kProven : EvidenceLevel::kUnknown;
-    region.detail = site.region_resolved
-                        ? "the access region is resolved"
-                        : (site.note.empty() ? "the region is unresolved"
-                                             : site.note);
+    region.detail =
+        site.region_resolved
+            ? "the access region is resolved"
+            : (site.note.empty() ? "the region is unresolved" : site.note);
     reuse.conclusions.push_back(std::move(region));
 
     Conclusion footprint;
@@ -893,8 +892,7 @@ ReuseAnalysis ReuseAnalysis::Analyze(const AccessCollection &collection) {
 
     Conclusion alias;
     alias.kind = ConclusionKind::kNoUnmodeledAlias;
-    const bool aliased =
-        collection.unmodeled_storages.count(site.storage) > 0;
+    const bool aliased = collection.unmodeled_storages.count(site.storage) > 0;
     alias.level = aliased ? EvidenceLevel::kUnknown : EvidenceLevel::kProven;
     alias.detail = aliased
                        ? "the storage is also accessed outside the modelled "

@@ -58,7 +58,8 @@ enum class EvidenceLevel {
 enum class ConclusionKind {
   kRegionKnown,      /*!< the access region is resolved */
   kFootprintKnown,   /*!< a positive byte lower bound is known */
-  kNoUnmodeledAlias, /*!< nothing outside the modeled sites touches the storage */
+  kNoUnmodeledAlias, /*!< nothing outside the modeled sites touches the storage
+                      */
   kSameSite,         /*!< relation between two iterations of one site */
   kAcrossSite,       /*!< relation between two sites of one storage */
   kAcrossBlock,      /*!< relation between two blocks of one site */

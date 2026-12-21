@@ -277,8 +277,10 @@ std::string RenderReport(const FunctionReport &report, const char *arch) {
     os << ",\"retention_interval_bytes\":" << reuse.retention_interval_bytes;
     os << ",\"note\":" << JsonString(site.note);
     os << ",\"decision\":{";
-    os << "\"source\":" << JsonString(DecisionSourceName(entry.decision.source));
-    os << ",\"reason\":" << JsonString(DecisionReasonName(entry.decision.reason));
+    os << "\"source\":"
+       << JsonString(DecisionSourceName(entry.decision.source));
+    os << ",\"reason\":"
+       << JsonString(DecisionReasonName(entry.decision.reason));
     os << ",\"mode\":"
        << (entry.decision.mode.has_value()
                ? std::to_string(entry.decision.mode.value())
@@ -344,8 +346,8 @@ void LogReport(const FunctionReport &report) {
     const SiteReuse &reuse = report.reuse.sites[entry.index];
     LOG(INFO) << "[AutoL2Cache] " << site.buffer->name << " "
               << AccessOperationName(site.operation) << " on "
-              << AccessPathName(site.path) << ": reuse="
-              << ReuseResultName(reuse.result) << " ("
+              << AccessPathName(site.path)
+              << ": reuse=" << ReuseResultName(reuse.result) << " ("
               << EvidenceLevelName(reuse.evidence) << "), mode="
               << (entry.decision.mode.has_value()
                       ? std::to_string(entry.decision.mode.value())
@@ -382,9 +384,9 @@ tvm::transform::Pass AutoL2Cache(const String &arch) {
     }
     ascend::L2HwProfile profile = *base_profile;
     const int64_t capacity =
-        ctx->GetConfig<IntImm>(kL2CacheSizeBytes,
-                               IntImm(DataType::Int(64),
-                                      profile.l2_capacity_bytes))
+        ctx->GetConfig<IntImm>(
+               kL2CacheSizeBytes,
+               IntImm(DataType::Int(64), profile.l2_capacity_bytes))
             .value()
             ->value;
     if (capacity >= 0) {
@@ -459,8 +461,7 @@ String AutoL2CacheReport(IRModule mod, String arch, int64_t capacity_bytes) {
 String L2DecideCachePolicy(int64_t operation, int64_t path,
                            bool has_explicit_hint, int64_t explicit_mode,
                            bool region_resolved, int64_t reuse,
-                           int64_t evidence,
-                           int64_t retention_interval_bytes,
+                           int64_t evidence, int64_t retention_interval_bytes,
                            int64_t l2_capacity_bytes) {
   const ascend::L2HwProfile *base_profile =
       ascend::L2HwProfile::Get("dav-3510");
@@ -496,7 +497,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef().def("tl.transform.AutoL2Cache", AutoL2Cache);
   refl::GlobalDef().def("tl.transform.AutoL2CacheReport", AutoL2CacheReport);
-  refl::GlobalDef().def("tl.transform.L2DecideCachePolicy", L2DecideCachePolicy);
+  refl::GlobalDef().def("tl.transform.L2DecideCachePolicy",
+                        L2DecideCachePolicy);
 }
 
 } // namespace tl

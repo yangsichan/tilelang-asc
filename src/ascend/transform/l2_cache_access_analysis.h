@@ -97,7 +97,8 @@ struct AccessSite {
 
   // ---- region --------------------------------------------------------------
   Array<Range> region; /*!< GM-side ranges with scalar cells inlined */
-  bool region_resolved = false; /*!< false when an index reads unresolved state */
+  bool region_resolved =
+      false; /*!< false when an index reads unresolved state */
   // Inclusive lower and exclusive upper bounds in the underlying storage's bit
   // coordinates. Unlike region, these bounds include elem_offset and strides,
   // so different Buffer views of one storage can be compared conservatively.
@@ -127,7 +128,6 @@ struct AccessCollection {
   // opaque call may advance, a per-thread vector region, or a parameter the
   // user declared as possibly aliasing.
   StorageSet unmodeled_storages;
-
 
   /*! \brief Collect and normalize every GM access of \p func. */
   static AccessCollection Collect(const PrimFunc &func);
