@@ -333,6 +333,89 @@ def RewriteFlagToBuf():
     return _ffi_api.RewriteFlagToBuf()  # type: ignore
 
 
+def AutoL2Cache(arch: str):
+    """Select the L2 cache mode of Ascend DMA copies from their access pattern.
+
+    Runs right after :func:`AscendInsertOOBPadding`. Every GM access is
+    collected and normalized, its reuse is proven or refuted, and a copy that
+    carries no ``l2_cache_ctrl`` receives the policy verdict in that
+    annotation, which copy lowering already reads. A proven one-pass GM load
+    is lowered with ``NOTALLOC_KEEP`` whatever its size or the cache pressure,
+    and a load with a proven reuse whose retention interval reaches the L2
+    capacity is lowered with ``NORMAL_LAST_VICTIM``; every other verdict keeps
+    the path default.
+
+    The pass itself always runs. The pipeline inserts it only when
+    ``PassConfigKey.TL_ENABLE_AUTO_L2_CACHE`` is set, and an arch without a
+    verified hardware profile (anything but ``"dav-3510"``) leaves the
+    IRModule unchanged.
+
+    Parameters
+    ----------
+    arch : str
+        NPU arch of the target, as resolved by
+        ``tilelang.contrib.bisheng.get_target_npu_arch``.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.AutoL2Cache(arch)  # type: ignore
+
+
+def AutoL2CacheReport(mod, arch: str, capacity_bytes: int = -1):
+    """Analyze a module and return the whole AutoL2Cache report as JSON.
+
+    The report contains the coverage counters, the per-site analysis
+    (operation, DMA path, region, footprint, reuse verdict, evidence and every
+    conclusion) and the policy decision with its provenance. Nothing is
+    rewritten, so the report is the way to inspect a decision without
+    compiling a kernel.
+
+    Parameters
+    ----------
+    mod : tvm.IRModule
+        Module whose PrimFuncs are analyzed.
+    arch : str
+        NPU arch of the target, e.g. ``"dav-3510"``.
+    capacity_bytes : int
+        L2 capacity the policy assumes; negative keeps the profile value.
+    """
+    return _ffi_api.AutoL2CacheReport(mod, arch, capacity_bytes)  # type: ignore
+
+
+def L2DecideCachePolicy(
+    operation: int,
+    path: int,
+    has_explicit_hint: bool = False,
+    explicit_mode: int = 0,
+    region_resolved: bool = True,
+    reuse: int = 2,
+    evidence: int = 2,
+    retention_interval_bytes: int = -1,
+    l2_capacity_bytes: int = -1,
+):
+    """Decide one site from plain integers and return the verdict as JSON.
+
+    Exposes the policy without IR, for tests and probe programs. Ordinals:
+    ``operation`` 0..3 = load, store, atomic, other; ``path`` 0..4 = gm_to_ub,
+    ub_to_gm, gm_to_l1, l0c_to_gm, unknown; ``reuse`` 0..2 = reuse, no_reuse,
+    unknown; ``evidence`` 0..2 = proven, likely, unknown.
+    """
+    return _ffi_api.L2DecideCachePolicy(  # type: ignore
+        operation,
+        path,
+        has_explicit_hint,
+        explicit_mode,
+        region_resolved,
+        reuse,
+        evidence,
+        retention_interval_bytes,
+        l2_capacity_bytes,
+    )
+
+
 __all__ = [
     "NormalizeAscendFractalStorage",
     "AnnotateMultiBufferEligible",
@@ -344,6 +427,9 @@ __all__ = [
     "AscendLowerTileOp",
     "AssignCore",
     "AutoSchedule",
+    "AutoL2Cache",
+    "AutoL2CacheReport",
+    "L2DecideCachePolicy",
     "InsertSync",
     "LowerScheduledTIR",
     "EstimateLatency",

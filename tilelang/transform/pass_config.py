@@ -86,6 +86,25 @@ class PassConfigKey(str, Enum):
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 
+    TL_ENABLE_AUTO_L2_CACHE = "tl.enable_auto_l2_cache"
+    """Let the Ascend AutoL2Cache pass select the L2 cache mode of DMA copies
+    from their access pattern. Default: False (opt-in).
+
+    A GM load whose reuse is proven is lowered with NORMAL_LAST_VICTIM once the
+    bytes competing between its two reads reach the L2 capacity, and a GM load
+    proven to read each byte once is lowered with NOTALLOC_KEEP whatever its
+    size or the cache pressure. Every other copy keeps its path default, and
+    an explicit ``T.copy(..., l2_cache_ctrl=...)`` always wins.
+    """
+
+    TL_AUTO_L2_CACHE_VERBOSE = "tl.auto_l2_cache_verbose"
+    """Log the verdict of every GM access site and annotate each analyzed copy
+    with ``l2_cache_policy_reason``. Default: False."""
+
+    TL_L2_CACHE_SIZE_BYTES = "tl.l2_cache_size_bytes"
+    """L2 capacity in bytes used by AutoL2Cache; it is the threshold the retained
+    mode requires. Default: the dav-3510 profile (128 MiB)."""
+
     TL_ENABLE_AUTO_WARP_SPECIALIZATION = "tl.enable_auto_warp_specialization"
     """Name of the automatic warp-specialization scheduler to run (e.g.
     "role_based"). Default: unset (disabled)."""

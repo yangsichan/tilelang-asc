@@ -18,6 +18,13 @@
 namespace tvm {
 namespace tl {
 
+/*! \brief L2 cache mode lowering uses for a copy without an annotation: the
+ *         GM->UB and GM->L1 loads and the L0C->GM store. */
+constexpr int kDefaultL2CacheCtrl = 0;
+/*! \brief L2 cache mode lowering uses for a UB->GM store without an
+ *         annotation (asc_store_l2_cache_mode::NOTALLOC_CLEAN). */
+constexpr int kDefaultStoreL2CacheCtrl = 4;
+
 /*!
  * \brief Typed Ascend view of a tile copy.
  *

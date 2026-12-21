@@ -449,7 +449,7 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
   PrimExpr sid = I(0);
   PrimExpr zero = I(0);
-  PrimExpr l2_cache_ctrl = I(op.L2CacheCtrlOr(0));
+  PrimExpr l2_cache_ctrl = I(op.L2CacheCtrlOr(kDefaultL2CacheCtrl));
 
   PrimExpr call;
   if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
@@ -531,9 +531,8 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                      plan_src_stride_bytes, plan_dst_stride_bytes});
       }
     } else {
-      constexpr int kStoreDefaultL2CacheCtrl = 4;
       PrimExpr store_l2_cache_ctrl =
-          I(op.L2CacheCtrlOr(kStoreDefaultL2CacheCtrl));
+          I(op.L2CacheCtrlOr(kDefaultStoreL2CacheCtrl));
       if (plan_single_row) {
         call = Call(DataType::Void(), ascend_copy_ubuf_to_gm(),
                     {plan_dst_ptr, plan_src_ptr, sid, I(1), plan_total_bytes,
@@ -921,9 +920,9 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
               dst_row.size,
               dst_row_stride,
               loop_src_stride,
-              I(op.L2CacheCtrlOr(0)), // [7] l2_cache_ctl
-              zero,                   // [8] clip_relu_pre
-              unit_flag_ctl_val,      // [9] unit_flag_ctl
+              I(op.L2CacheCtrlOr(kDefaultL2CacheCtrl)), // [7] l2_cache_ctl
+              zero,                                     // [8] clip_relu_pre
+              unit_flag_ctl_val,                        // [9] unit_flag_ctl
               I(GetCCQuantPre(op.src->dtype, op.dst->dtype)), // [10] quant_pre
               zero,                                           // [11] relu_pre
               zero,                                           // [12] split_en

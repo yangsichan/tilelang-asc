@@ -14,6 +14,11 @@ namespace tl {
 // Ascend-specific pass configuration keys. Their string values remain stable
 // because they are part of the Python PassContext interface.
 static constexpr const char *kEnableAutoSchedule = "tl.enable_auto_schedule";
+// AutoL2Cache keys, consumed by src/ascend/transform/auto_l2_cache_pass.cc;
+// registered in builtin.cc because PassContext rejects unregistered names.
+static constexpr const char *kEnableAutoL2Cache = "tl.enable_auto_l2_cache";
+static constexpr const char *kAutoL2CacheVerbose = "tl.auto_l2_cache_verbose";
+static constexpr const char *kL2CacheSizeBytes = "tl.l2_cache_size_bytes";
 
 /*!
  * \brief Marker op for user-declared auto-schedule conflict facts.
