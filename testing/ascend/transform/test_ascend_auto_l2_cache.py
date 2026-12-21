@@ -385,7 +385,6 @@ def test_policy_keeps_an_unresolved_access_at_the_default():
     assert decision["reason"] == "unknown_access"
 
 
-
 @pytest.mark.parametrize("operation", ["store", "atomic", "other"])
 def test_policy_never_optimizes_a_non_load(operation):
     decision = _decide(operation=OPERATION[operation], reuse=REUSE["no_reuse"])
@@ -426,7 +425,6 @@ def test_policy_does_not_retain_without_a_provable_interval():
     )
     assert decision["mode"] is None
     assert decision["reason"] == "no_benefit"
-
 
 
 def test_policy_selects_only_modes_the_path_accepts():
@@ -490,9 +488,6 @@ def test_small_proven_stream_is_still_bypassed():
     # one-pass load is bypassed regardless.
     after = _run(_loop_load(num_blocks=2, tile=1, loops=1))
     assert _modes(after) == [4]
-
-
-
 
 
 def test_explicit_hint_is_never_overwritten():
@@ -606,9 +601,7 @@ def test_atomic_armed_on_one_branch_keeps_a_later_store_atomic():
     a = _gm("A", 64)
     ub = _ub("ub", 64)
     flag = tirx.Var("flag", "int32")
-    arm = tirx.Evaluate(
-        tirx.call_intrin("void", tvm.ir.Op.get("tl.ascend_set_atomic"), tirx.StringImm("add"), tirx.const(0, "float32"))
-    )
+    arm = tirx.Evaluate(tirx.call_intrin("void", tvm.ir.Op.get("tl.ascend_set_atomic"), tirx.StringImm("add"), tirx.const(0, "float32")))
     disarm = tirx.Evaluate(tirx.call_intrin("void", tvm.ir.Op.get("tl.ascend_set_atomic_none")))
     body = seq(tirx.IfThenElse(flag > 0, arm, disarm), copy(ub, a, dst_indices=[0], dst_shape=[64]))
     body, _ = _in_blocks(body, 1)

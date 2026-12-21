@@ -5,7 +5,6 @@ driver (``run.py``) analyzes the pass decision, runs the kernel on the NPU and
 times it; nothing here knows about cache modes.
 """
 
-import tilelang
 import tilelang.ascend.language as T
 
 # No `from __future__ import annotations` here: T.prim_func evaluates the

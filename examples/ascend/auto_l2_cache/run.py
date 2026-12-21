@@ -145,7 +145,6 @@ def reference(name: str, data: dict, meta: dict, torch):
 def call_args(name: str, data: dict):
     order = {
         "reuse_around_stream": ("A", "B", "C"),
-
         "hot_weight_stream_blocks": ("W", "X", "C"),
         "shared_param_stream": ("X", "W", "C"),
         "matrix_add_pingpong": ("X", "Y", "Z"),
@@ -176,9 +175,8 @@ def lower_with_trace(func, config: dict):
                 order.append(str(name))
                 snapshots.setdefault(str(name), mod)
 
-    with tvm.transform.PassContext(config=dict(config), instruments=[Capture()]):
-        with tvm.target.Target("ascend"):
-            artifact = tilelang.lower(func, target="ascend")
+    with tvm.transform.PassContext(config=dict(config), instruments=[Capture()]), tvm.target.Target("ascend"):
+        artifact = tilelang.lower(func, target="ascend")
     return {"artifact": artifact, "order": order, "snapshots": snapshots}
 
 
@@ -359,6 +357,7 @@ PIPE_COUNTERS = COMMON_COUNTERS + (
     "cube_utilization(%)",
 )
 
+
 def time_ms(fn, torch) -> float:
     from tilelang.profiler import do_bench
 
@@ -446,6 +445,7 @@ def l2_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
 def pipe_counters(kernel, args, torch, torch_npu, steps: int = 3) -> dict:
     """MTE2 / MTE3 / vec / scalar time and cycle ratio breakdown."""
     return profile_counters(kernel, args, torch, torch_npu, "PipeUtilization", PIPE_COUNTERS, steps)
+
 
 def bench(name: str, capacity: int | None, rounds: int, torch, torch_npu) -> dict:
     data, meta = tensors(name, torch)

@@ -48,6 +48,7 @@ def allow_auto_l2_cache(pass_ctx=None) -> bool:
     # PassContext may hand the value back as a TVM object; callers want a bool.
     return bool(pass_ctx.config.get(tilelang.PassConfigKey.TL_ENABLE_AUTO_L2_CACHE, False))
 
+
 def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.BindTarget(target)(mod)
     # Materialize the target-neutral kernel-launch nest emitted by T.Kernel.
