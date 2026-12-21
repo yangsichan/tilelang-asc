@@ -1608,8 +1608,26 @@ void CodeGenTileLangAscend::EmitUbufToGmCopy_(const CallNode *op) {
 }
 
 void CodeGenTileLangAscend::EmitGmToL1Copy_(const CallNode *op) {
+  if (op->args.size() == 4) {
+    // One contiguous burst. The GM bytes already have the L1 NZ layout.
+    constexpr const char *kOp = "tl.ascend_copy_gm_to_cbuf";
+    const auto bytes = GetIntImmArg(op, 2, kOp, "tile_bytes");
+    const auto cache = GetIntImmArg(op, 3, kOp, "l2_cache_ctrl");
+    ICHECK(bytes > 0 && bytes % 32 == 0);
+    ICHECK(cache >= 0 && cache <= 15 && cache != 7);
+    const auto dst = PrintExpr(op->args[0]);
+    const auto src = PrintExpr(op->args[1]);
+    PrintIndent();
+    stream << "asc_set_gm2l1_loop_size(1, 1);\n";
+    PrintIndent();
+    stream << "asc_copy_gm2l1_align((__cbuf__ uint8_t*)(" << dst
+           << "), (__gm__ uint8_t*)(" << src << "), 1, " << bytes
+           << ", 0, 0, false, static_cast<asc_load_l2_cache_mode>(" << cache
+           << "), " << bytes << ", " << bytes << ");\n";
+    return;
+  }
   ICHECK(op->args.size() == 12 || op->args.size() == 14)
-      << "tl.ascend_copy_gm_to_cbuf expects 12 or 14 arguments";
+      << "tl.ascend_copy_gm_to_cbuf expects 4, 12 or 14 arguments";
 
   const bool use_dn2nz =
       GetIntImmArg(op, 9, "tl.ascend_copy_gm_to_cbuf", "transpose") != 0;

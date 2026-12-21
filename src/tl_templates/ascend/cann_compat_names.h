@@ -16,6 +16,8 @@
   X(set_atomic_min_int32, 0)                                                   \
   X(load_dev, 1)                                                               \
   X(set_gm2l1_nz_para)                                                         \
+  X(set_gm2l1_loop_size)                                                       \
+  X(copy_gm2l1_align)                                                          \
   X(set_l0c_copy_nz_para)                                                      \
   X(copy_l0c2gm)                                                               \
   X(copy_l0c2ub)                                                               \

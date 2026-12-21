@@ -304,6 +304,9 @@ TVM_DLL const Op &ascend_copy_ubuf_to_gm();
 /*!
  * \brief Ascend DMA copy from GM to CBuf (L1).
  *
+ * ascend_copy_gm_to_cbuf(dst, src, tile_bytes, l2_cache_ctrl) copies one
+ * contiguous, pre-packed NZ panel without reformatting (Ascend backend).
+ *
  * ascend_copy_gm_to_cbuf(dst, src, sid, loop1_src_stride, l2_cache_ctrl,
  * n_value, d_value, loop4_src_stride, smallc0_en, transpose, dst_n_value,
  * physical_dtype)
