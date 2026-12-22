@@ -724,6 +724,9 @@ Stmt LowerScheduledKernel(const Stmt &scheduled_body,
       vector_body = IfThenElse(sid == 1, aiv1.value());
     // Shared tasks can contain nested Bind/For/AllocBuffer definitions too.
     vector_body = ConvertSSA(vector_body.value());
+  } else if (needs_sid && AscendAivCount() == 1) {
+    vector_body =
+        Substitute(vector_body.value(), {{sid, make_zero(sid.dtype())}});
   }
   if (vector_body.has_value() && !external_sid.has_value() &&
       (cube_body.has_value() || needs_sid)) {
@@ -768,8 +771,7 @@ tvm::transform::Pass LowerScheduledTIR() {
           SBlock root = context.root;
           ScheduledTIR scheduled_tir =
               DecodeScheduledTIR(root, context.outer_ctx);
-          int vector_count =
-              scheduled_tir.metadata.num_aiv_subcores.value_or(2);
+          int vector_count = scheduled_tir.metadata.AivCount();
           Optional<BufferAliasMap> aliases;
           if (auto value = root->annotations.Get(kBufferAliasMap)) {
             aliases = value.value().cast<BufferAliasMap>();

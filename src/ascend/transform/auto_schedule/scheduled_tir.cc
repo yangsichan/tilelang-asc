@@ -484,9 +484,8 @@ ScheduledTIR DecodeScheduledTIR(const SBlock &root, const ConstrSet &outer_ctx,
   }
   if (auto value = root->annotations.Get(kVectorCount)) {
     const auto *count = value.value().as<IntImmNode>();
-    ICHECK(count != nullptr && (count->value == 1 || count->value == 2))
-        << "Mixed-kernel vector_count must be the constant integer 1 or 2, got "
-        << value.value();
+    ICHECK(count && count->value >= 1 && count->value <= AscendAivCount())
+        << "Invalid vector_count for Ascend target: " << value.value();
     scheduled_tir.metadata.num_aiv_subcores = static_cast<int>(count->value);
   }
   if (auto value = root->annotations.Get(kRootConflictHints)) {

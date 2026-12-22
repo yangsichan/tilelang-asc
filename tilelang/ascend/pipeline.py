@@ -35,6 +35,11 @@ def allow_autoschedule(pass_ctx=None) -> bool:
 
 
 def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
+    with target:
+        return _lower_ascend(mod, target)
+
+
+def _lower_ascend(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.BindTarget(target)(mod)
     # Materialize the target-neutral kernel-launch nest emitted by T.Kernel.
     # Ascend's NPU launch is a real 1-D blockIdx.x core grid, so the grid loop
@@ -70,11 +75,7 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     if target_is_pto(target):
         mod = ascend_transform.NormalizePTOAllocMarkers()(mod)
         mod = ascend_transform.LegalizePTOVMIMemoryAccess()(mod)
-    # Expand AIV-side dual copies before layout, OOB, and scheduling passes.
-    # Reuse an enclosing cthread sid from an explicit T.Vector block; an
-    # auto-scheduled mixed T.Kernel gets one synthesized before its core
-    # sections are materialized. L0C->UB remains a hardware dual-destination
-    # copy on AIC.
+    # Expand A5 dual copies or validate single-AIV routes on A6.
     mod = ascend_transform.RewriteDualCopy()(mod)
     # MODE_MERGING preserves inactive destination lanes, so it is a
     # read-modify-write operation rather than a pure value expression. Expose

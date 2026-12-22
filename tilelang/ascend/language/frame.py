@@ -47,20 +47,28 @@ class VectorFrame(TIRFrame):
         return self.sid_var
 
 
-def Vector(vector: int = 2) -> VectorFrame:
+def Vector(vector: int | None = None) -> VectorFrame:
     """Construct a Vector (AIV) execution region frame.
 
     Parameters
     ----------
     vector : int
-        Number of AIV cores (1 or 2). Default 2.
+        Defaults to two AIVs on A5 and one on A6.
 
     Returns
     -------
     res : VectorFrame
         The VectorFrame used to denote an AIV execution region.
     """
-    return _ffi_api.Vector(vector)  # type: ignore[attr-defined] # pylint: disable=no-member
+    from tilelang.ascend.target import current_aiv_count
+
+    count = current_aiv_count()
+    if vector is not None and vector not in (1, 2):
+        raise ValueError("Vector core count must be 1 or 2")
+    if count == 1 and vector == 2:
+        raise ValueError("A6 requires T.Vector(vector=1)")
+    implicit = vector is None and count in (None, 1)
+    return _ffi_api.Vector(vector or count or 2, implicit)
 
 
 def _next_vf_source_index(kind: str) -> int:

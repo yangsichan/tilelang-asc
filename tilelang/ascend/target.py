@@ -10,6 +10,26 @@ from tilelang.backend.target import (
 )
 
 
+A5_ARCH = "dav-3510"
+A6_ARCH = "dav-920r1"
+
+
+def current_aiv_count() -> int | None:
+    """Unbound PrimFuncs defer the default count to RewriteDualCopy."""
+    target = Target.current(allow_none=True)
+    if target is None or not target_is_plain_ascend(target):
+        return None
+    arch = target.attrs.get("arch") or target.attrs.get("mcpu")
+    if arch in (A6_ARCH, "dav-9201"):
+        return 1
+    return 2 if arch == A5_ARCH else None
+
+
+def ss_capacity() -> int:
+    # Unbound IR is checked again against the final target during lowering.
+    return 2048 if current_aiv_count() == 1 else 3072
+
+
 def _target_ffi_api():
     from tilelang import _ffi_api
 

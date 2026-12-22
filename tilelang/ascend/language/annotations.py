@@ -19,14 +19,14 @@ __all__ = [
 _VALID_BUFFER_VERSION_MODES = ("auto", "iteration", "counter", "write_counter")
 
 
-# Physical pools on dav-3510: (base alignment, capacity), in bytes.
+# Physical pools (base alignment, capacity in bytes). SS depends on the target.
 _BUFFER_PLACEMENT_SCOPES = {
     "shared.dyn": (32, 248 * 1024),
     "shared.l1": (512, 512 * 1024),
     "shared.l0a": (512, 64 * 1024),
     "shared.l0b": (512, 64 * 1024),
     "shared.l0c": (1024, 256 * 1024),
-    "shared.ss": (32, 3 * 1024),
+    "shared.ss": (32, None),
 }
 
 
@@ -87,6 +87,10 @@ def annotate_buffer_addresses(buffer_addresses: dict):
                 "expected UB, L1, L0A, L0B, L0C or SS. Place bound L0 scale-factor handles through their data buffer."
             )
         alignment, capacity = _BUFFER_PLACEMENT_SCOPES[scope]
+        if scope == "shared.ss":
+            from tilelang.ascend.target import ss_capacity
+
+            capacity = ss_capacity()
         if isinstance(address, bool) or not isinstance(address, int) or address < 0 or address % alignment:
             raise ValueError(f"{scope} byte address must be a non-negative integer divisible by {alignment}, got {address!r}")
         if address >= capacity:
