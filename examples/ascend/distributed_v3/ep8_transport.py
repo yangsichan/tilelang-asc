@@ -89,7 +89,8 @@ class Transport:
             view = arena[self.offset : self.offset + size].view(dtype).view(shape)
             self.offset += size
             view.view(torch.int32).zero_()
-            return view, mesh.bind_window(self.ctx, view, signal=signal)
+            bind_view = mesh.bind_signal if signal else mesh.bind_window
+            return view, bind_view(self.ctx, view)
 
         self.tx, self.steps, self.ops = [], [], []
         for kernel, words, peers in zip(kernels, (PACK, PARTIAL), (1, WORLD), strict=True):

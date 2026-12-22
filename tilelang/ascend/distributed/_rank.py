@@ -163,12 +163,12 @@ class RankContext:
         base, capacity = self._arena[2:]
         return base <= ptr and ptr + nbytes <= base + capacity
 
-    def bind_window(self, tensor, peer_ptrs, signal, owner):
+    def _bind_window(self, tensor, peer_ptrs, owner, *, signal):
         with self._lock:
             self._require()
             view = _view(tensor, self.device)
             _, dtype, ptr, nbytes = view
-            if type(signal) is not bool or signal and (dtype != "uint64" or ptr % 64 or not self._in_arena(ptr, nbytes)):
+            if signal and (dtype != "uint64" or ptr % 64 or not self._in_arena(ptr, nbytes)):
                 raise ValueError("Signals require a 64-byte aligned uint64 view in the registered CommRW arena")
             if peer_ptrs is None:
                 if not self._in_arena(ptr, nbytes):
