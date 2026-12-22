@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from math import prod
 from weakref import WeakSet
 
+from ._aiv_runtime import _scalar
 from ._kernel import Mc2Kernel
+from ._mc2_agreement import check_rank_layout
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -84,6 +86,9 @@ class Mc2Context:
         buffers = {}
         spans = []
         for (name, shape, dtype), t in zip(kernel.params, args):
+            if not shape:
+                buffers[name] = _scalar(t, dtype)
+                continue
             if (
                 tuple(t.shape) != shape
                 or str(t.dtype).removeprefix("torch.") != dtype
@@ -99,6 +104,7 @@ class Mc2Context:
             spans.append((start, end))
             buffers[name] = t
         ordered = tuple(buffers[name] for name in kernel.source.device_params)
+        check_rank_layout(kernel.source, ordered, self.rank, self.size)
         # The framework matches the collective sequence across ranks, checks
         # dynamic tables, and retains its tiling, windows and workspace until wait.
         request = self.session.launch(kernel.source, kernel.binary, ordered, sequence=self.sequence)

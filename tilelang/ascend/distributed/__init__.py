@@ -96,6 +96,7 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None)
                 lanes=config.lanes,
                 arena_bytes=config.arena_bytes,
                 timeout_ms=config.timeout_ms,
+                mc2_engine=config.mc2_engine,
             )
         return _init_mesh(devices, mesh_shape, library=library, protocols=("ub_mem",) if protocols is None else protocols)
 

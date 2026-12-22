@@ -133,7 +133,7 @@ In the third example, `T.drain(ch)` completes the outgoing write. `T.wait_until(
 
 ## MC2 collective tasks
 
-[mc2_collectives.py](mc2_collectives.py) defines six independent kernels for two ranks. Each uses one AIV. The command line and `run()` share one lazy JIT entry per engine. The command line compiles kernels without creating a communication group or launching them. Run from the repository root with the matching CANN SDK. A positional case name selects one kernel. By default, the script compiles all cases supported by the selected engine.
+[mc2_collectives.py](mc2_collectives.py) defines six two-rank kernels. Use it to compile one case or all cases for an engine without creating a group. Run these commands from the repository root with the matching CANN SDK.
 
 ```bash
 ex=examples/ascend/distributed_v3
@@ -142,25 +142,93 @@ python "$ex/mc2_collectives.py" --engine aicpu_ts
 python "$ex/mc2_collectives.py" all_gather --engine ccu
 ```
 
-Every task has three steps. Prepare a work handle, call `T.mc2_commit(work)` to submit a round, then call `T.mc2_wait(work)` before consuming that round's result. With `repeat=2`, the same handle needs two commits and two waits. Keep the calls in a straight-line schedule and use the same collective order on both ranks.
+All six calls return a work handle and accept `world_size=None` and `commit=False`. The mesh supplies the rank count. An explicit `world_size` must match it. By default, call `T.mc2_commit(work)` once per round. With `commit=True`, preparation submits all rounds. In both cases call `T.mc2_wait(work)` once per round before consuming its result. Wait in preparation order and use the same schedule on every rank. A serial loop may issue commits and waits on one handle.
 
-| Case | FP32 input per rank | Result per rank |
+| DSL call | Layout arguments | FP32 example per rank |
 | --- | --- | --- |
-| `all_gather` | Two rounds of 64 elements | `[2, 2, 64]` ordered by source rank, round, element |
-| `all_reduce` | `[64]` | Each rank gets the same elementwise sum |
-| `reduce_scatter` | `[2, 64]` | Rank `r` gets row `r` of the sum |
-| `all_to_all` | `[2, 64]` indexed by destination | `[2, 64]` indexed by source |
-| `all_to_all_varlen` | `[128]` and four tables | `[128]` with segment locations specified by the receive tables |
-| `all_to_all_v_write` | `[2, 64]` and two tables | Two 256-byte slots in the group's receive window, CCU only |
+| `T.mc2_all_gather(x, y)` | `send_count`, `stride_count` between output ranks | Two rounds of 64 produce `[2, 2, 64]` in source, round, element order |
+| `T.mc2_all_reduce(x, y, op=...)` | `count` only, since both buffers are contiguous | Both ranks receive the same 64 sums |
+| `T.mc2_reduce_scatter(x, y, op=...)` | `recv_count`, `stride_count` between input shards | Rank `r` gets row `r` of the `[2, 64]` sum |
+| `T.mc2_all_to_all(x, y, count=...)` | Required per-peer `count`, same `stride_count` on both sides | `[2, 64]` by destination becomes `[2, 64]` by source |
+| `T.mc2_all_to_all_varlen(x, y, **tables)` | Per-peer `send_counts`, `send_displs`, `recv_counts`, `recv_displs` | Exchange uneven slices of 128 elements |
+| `T.mc2_all_to_all_v_write(x, **layout)` | `send_offsets`, `send_sizes`, `remote_win_offset`, `local_data_size` in bytes | Write two 256-byte slots directly into the receive window on CCU |
 
-**Variable exchange.** Each table has two contiguous `uint64` entries, indexed by peer. Counts and displacements are in elements. This example exchanges 96 elements with the peer and keeps 32 locally. Each send count must match the corresponding receive count.
+The first five HCCL operations support `repeat` from 1 to 255. The window API issues one round per preparation. For reductions choose `op="sum"`, `"prod"`, `"min"` or `"max"`. Fixed counts are in elements per round. By default, AllGather and AllReduce divide the input length by `repeat`, while ReduceScatter divides the output length. A zero `stride_count` packs each rank's rounds together. A nonzero pitch must hold all rounds for that rank.
+
+Counts, strides and repeat may be uniform launch scalars. Supply the count explicitly for a runtime repeat on fixed-size operations. Keep tensor shapes static and pass Python integers for `int32`, `uint32`, `int64` or `uint64` scalar parameters. The [MC2 tests](../../../testing/ascend/target/test_distributed_mc2.py) cover the six operations and runtime layouts.
+
+**Variable exchange.** Each table has one contiguous `uint64` entry per peer. Counts and displacements are in elements. Each round advances each peer's displacement by its count. Keep receive slices disjoint across all rounds. This example exchanges 96 elements with the peer and keeps 32 locally. Each send count must match the corresponding receive count.
 
 | Rank | Send counts | Send displacements | Receive counts | Receive displacements |
 | --- | --- | --- | --- | --- |
 | 0 | `[32, 96]` | `[0, 32]` | `[32, 96]` | `[0, 32]` |
 | 1 | `[96, 32]` | `[0, 96]` | `[96, 32]` | `[0, 96]` |
 
-**Window write.** All sizes and offsets are in bytes. Set `send_offsets=[0, 256]` and `send_sizes=[256, 256]` on both ranks. The self transfer uses `local_data_size=256`. The framework must reserve at least 512 writable bytes per rank. Sender 0 writes at offset 0 and sender 1 at 256. The AI CPU engine in CANN 9.2.1 cannot run this case.
+**Window write.** Use two `uint64` tables with `send_offsets=[0, 256]` and `send_sizes=[256, 256]` on both ranks. The self transfer uses `local_data_size=256`. Reserve at least 512 writable bytes per rank. With `remote_win_offset=rank * 256`, sender 0 writes at offset 0 and sender 1 at 256. This case requires CCU.
+
+### AllGather layout and scheduling
+
+Here each rank fills 256 elements of a 320-element output slot. The two waits correspond to the two rounds submitted at preparation.
+
+```python
+from tilelang.ascend import language as T
+
+@T.prim_func
+def gather(x: T.Tensor((256,), "float32"), y: T.Tensor((960,), "float32")):
+    with T.Kernel(1, mesh=(3,)) as (rank, bx):
+        work = T.mc2_all_gather(x, y, send_count=128, stride_count=320, repeat=2, commit=True)
+        T.mc2_wait(work)
+        T.mc2_wait(work)
+```
+
+The exporter allows up to eight preparations per launch on CCU and two on AICPU. Repeating one handle uses one preparation. Submit rounds in preparation order. For a CCU request longer than the 64-entry queue, finish its waits before submitting another request. CCU limits the fixed per-round count and the window write's local byte count to 256 MiB. AllToAllV supports up to 32 ranks on CCU with CANN 9.1, 64 on CCU with CANN 9.2, and 256 on AICPU.
+
+### Schedule multiple blocks and mix communication
+
+- **Whole grid.** Put the same MC2 calls on every participating vector block. The distributed backend supports 1 to 32 local blocks, subject to the device's core count. The runtime synchronizes local producers before submission. Physical AIV 0 issues the collective once per rank and publishes each completion to the other blocks. Variable-size operations read the tables during preparation, even with deferred commit.
+- **One logical block.** Guard the complete sequence with `if bx == k:` for a constant in-range block index. The compiler maps that logical block to physical AIV 0. This schedule skips synchronization with other blocks, so explicitly order any producers and consumers on them.
+- **Several logical blocks.** To operate on different slices, put each sequence in its own `if bx == k:` guard. Keep these guards free of other operations and omit the `else` branch. The compiler substitutes each block's index and issues the collectives in program order across the grid. All ranks must follow the same collective schedule. Rank-dependent branches can strand peers and are rejected.
+- **Serial loops.** A loop over a live handle may interleave copies and computation with one commit and wait per round. To prepare a new handle in each iteration, use a small constant trip count and finish the handle within the iteration. Each preparation uses one tiling slot. Keep channel operations outside loops that require this expansion. See the [loop and block tests](../../../testing/ascend/target/test_distributed_mc2.py).
+- **Cube and vector.** Use `T.MixedKernel(..., sids=1, mesh=...)` with `T.Vector(1)` for either transport. UB_MEM also supports `sids=2` with `T.Vector(2)`. Use cross-core flags for dependencies with the cube core.
+- **UB_MEM and UB_CTP.** A kernel may combine UB_MEM pulls, UB_CTP channels and MC2. Use `T.commit(ch)` for deferred channel requests and `T.drain(ch)` for outgoing completion. Wait for incoming notifications with `T.wait_until(...)` before using the data. The MC2 handle separately requires `T.mc2_wait(work)`. See the [mixed protocol test](../../../testing/ascend/target/test_distributed_mc2.py).
+
+### Check and benchmark the six operations
+
+With `--devices`, [mc2_collectives.py](mc2_collectives.py) manages both ranks in one process and compares each result with NumPy. Use two connected NPUs and a build with the Ascend distributed Host adapter. CCU uses the version 100 tiling format with `libhcomm.so`. The adapter queries `HcclGetCcuTaskInfo` and submits each mission on its own reusable stream with `rtCCULaunch`. AICPU uses `Mc2CcKernelLaunch` or the KFC Host adapter.
+
+```bash
+ex=examples/ascend/distributed_v3
+export HCCL_BUFFSIZE=32
+python "$ex/mc2_collectives.py" --devices 0 1 --engine ccu --iterations 0
+MC2_COUNT=16384 python "$ex/mc2_collectives.py" --devices 0 1 --engine ccu --warmup 10 --iterations 50
+MC2_COUNT=16384 python "$ex/mc2_collectives.py" all_reduce --devices 0 1 --engine aicpu_ts
+```
+
+`MC2_COUNT` defaults to 64 FP32 elements per shard. Each case checks both ranks against NumPy before warmup. Set `--iterations 0` for correctness only. By default the driver warms up five times and reports the median wall time in microseconds over 20 calls to `dist.launch` plus `dist.wait`. It includes Host submission, table checks and synchronization. Compilation, mesh setup, buffer initialization and NumPy comparison are outside the timed interval. Each AllGather launch includes both rounds. The other cases run one round. AICPU_TS skips the CCU-only window write.
+
+Select the same engine for compilation and the mesh. This example uses the driver's `check` helper to allocate inputs, run `dist.wait(dist.launch(...))` and compare both ranks.
+
+```python
+import tilelang
+from examples.ascend.distributed_v3 import mc2_collectives as mc2
+from tilelang.ascend import distributed as dist
+
+engine = "ccu"
+kernel = tilelang.compile(
+    mc2.all_reduce, target="ascend", execution_backend="distributed",
+    pass_configs={"tl.ascend.mc2_engine": engine},
+)
+config = dist.InitConfig(protocols=("ub_mem",), mc2_engine=engine)
+mesh = dist.init_mesh((0, 1), (2,), config=config)
+try:
+    mc2.check(mesh, "all_reduce", kernel)
+finally:
+    dist.finalize(mesh=mesh)
+```
+
+The mesh checks scalar layouts and per-rank tables before submission. Populate the tables before launch. Use `dist.alloc_local` for ordinary buffers and `dist.alloc_window` for remote views. The window-write example reserves the first window at byte offset zero. For kernels using both transports, pass `protocols=("ub_mem", "ub_ctp")` and enough `lanes` for the compiled kernel. Wait for each launch before reusing the mesh.
+
+Set `InitConfig(mc2_engine="ccu")` at mesh initialization for window writes. They target the same registered windows as AIV. Both CCU and AICPU can use their HCCL buffers as scratch during ordinary collectives. The mesh creates a separate group on the first such launch and reuses it to protect live AIV buffers. A mesh can alternate window writes and ordinary collectives between launches. Keep them in separate kernels because they require different HCCL contexts. Both can share a kernel with AIV operations. The mesh owns the groups and releases them at finalization.
 
 ### Launch from a framework
 
@@ -170,7 +238,7 @@ Call `run` once on each rank with a bound group and local contiguous NPU tensors
 import torch
 from examples.ascend.distributed_v3 import mc2_collectives as mc2
 
-x = torch.full((64,), group.rank() + 1, device="npu", dtype=torch.float32)
+x = torch.full((mc2.N,), group.rank() + 1, device="npu", dtype=torch.float32)
 y = torch.empty_like(x)
 mc2.run(group, "all_reduce", x, y, engine="ccu")
 torch.testing.assert_close(y, torch.full_like(y, 3.0))
@@ -197,12 +265,16 @@ finally:
 
 ### Framework binding
 
-JIT compilation requires the matching SDK. Launch requires a framework adapter. A bare HCCL handle or unmodified process group does not provide the context, tiling and engine service. The [host test](../../../testing/python/runtime/test_ascend_distributed_mc2.py) illustrates this boundary with a mock.
+Both framework paths require a group with `rank()`, `size()` and `bind_tilelang_mc2(engine=...)`. The adapter returns a session with the local NPU `device` index. Its `validate(source)` checks collective, engine and layout support. `source.plan` lists preparations in order. `source.mc2_tasks` describes layouts and table bindings. The adapter checks agreement across ranks, including dynamic values and tables, and supplies the HCCL context, tiling and receive window as needed.
 
-* The group supplies `rank()`, `size()` and `bind_tilelang_mc2(engine=...)`. The latter returns a session with a local NPU `device` index. The engine is `ccu` or `aicpu_ts`.
-* `session.validate(artifact)` checks collective, engine and layout support. `artifact.plan` lists preparations in order. The device source is in `artifact.source`.
-* `session.launch(artifact, binary, ordered_tensors, sequence=...)` verifies agreement across ranks including dynamic counts, binds any receive window, prepares tiling and workspace, and enqueues the AIBIN on the framework stream. Append a GM pointer to the [launch record](../../../src/tl_templates/ascend/distributed_mc2.h) after the device-ordered tensor pointers. The record contains the context, a pointer to one `Mc2InitTiling` followed by one `Mc2CcTiling` per preparation, and up to 16 GM addresses in device order.
-* Retain all adapter-owned resources through the returned request's `wait()`. `dist.finalize` waits for outstanding launches and calls `session.close()`. The framework retains ownership of the group and tensors.
+- **Framework submits the kernel.** With `dist.init(mc2=...)`, TileLang calls `session.launch(source, binary, ordered, sequence=...)`. The adapter starts the engine service, submits the AIBIN on its stream and returns a request with `wait()`. See the [session test](../../../testing/python/runtime/test_ascend_distributed_mc2.py).
+- **Reuse a bound rank.** With `dist.bind(group=group, mesh_shape=(2,))`, keep the existing stream and window bindings. Pass `commrw=...` for UB_CTP. TileLang opens the session on the first MC2 launch and reuses it for the same engine. The [rank launcher](../../../tilelang/ascend/distributed/_rank.py) calls `session.prepare(source, ordered, sequence=..., stream=handle)` and expects two positive integer device pointers `(context, tiling)`. TileLang writes the launch record and calls `session.start(context)` to start the engine service. TileLang then submits the kernel on that stream and records a completion event.
+
+In both paths `ordered` contains the local tensors and integer arguments in device parameter order. Keep adapter resources alive through completion. `dist.finalize(ctx=ctx)` waits for outstanding launches and calls `session.close()`. The framework retains the group and tensors.
+
+For adapters that submit the AIBIN, append a GM pointer to the [launch record](../../../src/tl_templates/ascend/distributed_mc2.h) after the device arguments. Tiling uses 64 bytes plus 512 bytes per preparation. A pure single-block MC2 kernel without window writes can use the 144-byte prefix with context, tiling pointer and 16 argument slots. The full record has a counter pointer at byte 144 and the mesh at byte 152, followed at byte 416 by the peer table and any CommRW data. For multi-block launches or window writes, supply a fresh zeroed array of `blocks + 1` 64-bit counters for completion and producer arrivals.
+
+For window writes, reserve scratch immediately after the counters. Round the start address up to 64 bytes and reserve `round_up(32 * world_size, 64)` bytes per write. The device packs two rows of byte counts and two rows of offsets for CCU into this area. The two public tables remain independent. See [the launch record helpers](../../../tilelang/ascend/distributed/_aiv_runtime.py) for allocation and initialization.
 
 ## MegaMoE EP2 with a borrowed UB_MEM mapping
 

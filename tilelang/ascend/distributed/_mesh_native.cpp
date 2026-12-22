@@ -13,6 +13,18 @@
 
 using tl::dist_mesh::Launch;
 
+// HcclCommInitAll cannot select an accelerator per group. Use the SDK's
+// initializer so the config layout and defaults follow the installed CANN.
+extern "C" size_t tl_mesh_root_bytes() { return sizeof(HcclRootInfo); }
+
+extern "C" int tl_mesh_init_rank(uint32_t world, const HcclRootInfo *root,
+                                 uint32_t rank, uint32_t mode, HcclComm *comm) {
+  HcclCommConfig config{};
+  HcclCommConfigInit(&config);
+  config.hcclOpExpansionMode = mode;
+  return HcclCommInitRootInfoConfig(world, root, rank, &config, comm);
+}
+
 static int mesh_windows(HcclComm comm, int rank, int world,
                                uint64_t *local, uint64_t *capacity, uint64_t *peers,
                                char *error, size_t error_size, uint64_t *ctp, int lanes = 1) {

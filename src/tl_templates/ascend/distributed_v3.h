@@ -9,7 +9,6 @@
 #endif
 
 namespace tl::dist_v3 {
-using Launch = ::tl::dist_mesh::Launch;
 struct Region {
   uint32_t index, width;
   uint64_t offset, count;
@@ -24,20 +23,30 @@ struct Remote {
 inline constexpr AscendC::UrmaWqeEntry kIntermediate = {5, 1, 0, 0, 0};
 #endif
 
-class Context {
-  __gm__ const Launch *launch_;
+class AivContext {
+  __gm__ const ::tl::dist_mesh::Launch *mesh_ = nullptr;
+
+protected:
+  // Pure single-block MC2 kernels use the legacy launch prefix without a mesh.
+  __aicore__ AivContext() = default;
+
+  __aicore__ void InitMesh(__gm__ const ::tl::dist_mesh::Launch *mesh, int world) {
+    mesh_ = mesh;
+    Require(WorldSize() == world && Rank() >= 0 && Rank() < world);
+  }
 
   __aicore__ static void Require(bool ok) {
     if (!ok)
       trap();
   }
 
+private:
   __aicore__ void Peer(int p) const {
     Require(p >= 0 && p < WorldSize() && p != Rank());
   }
 
   __aicore__ __gm__ const uint64_t *PeerRow(uint32_t index) const {
-    auto table = reinterpret_cast<__gm__ const uint64_t *>(launch_ + 1);
+    auto table = reinterpret_cast<__gm__ const uint64_t *>(mesh_ + 1);
     return table + static_cast<uint64_t>(index) * WorldSize();
   }
 
@@ -55,7 +64,7 @@ class Context {
 
   __aicore__ GM_ADDR Address(Region r, int peer = -1, bool ctp = false) const {
     Require(r.index < ::tl::dist_mesh::kMaxParams && r.width != 0);
-    auto &window = launch_->windows[r.index];
+    auto &window = mesh_->windows[r.index];
     uint64_t capacity = window.bytes / r.width;
     Require(r.offset <= capacity && r.count <= capacity - r.offset);
     uint64_t base = window.local;
@@ -76,11 +85,11 @@ class Context {
   }
 
 public:
-  __aicore__ Context(__gm__ const Launch *launch, int world) : launch_(launch) {
-    Require(WorldSize() == world && Rank() >= 0 && Rank() < world);
+  __aicore__ AivContext(__gm__ const ::tl::dist_mesh::Launch *mesh, int world) {
+    InitMesh(mesh, world);
   }
-  __aicore__ int Rank() const { return launch_->rank; }
-  __aicore__ int WorldSize() const { return launch_->world; }
+  __aicore__ int Rank() const { return mesh_->rank; }
+  __aicore__ int WorldSize() const { return mesh_->world; }
   __aicore__ void Finish() const {}
 
   template <typename T>
@@ -185,4 +194,9 @@ public:
   }
 #endif
 };
+
+#ifndef TL_MC2_WORLD
+using Launch = ::tl::dist_mesh::Launch;
+using Context = AivContext;
+#endif
 } // namespace tl::dist_v3

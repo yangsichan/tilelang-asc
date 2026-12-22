@@ -1,5 +1,7 @@
 """Preserve mesh regions and communication order through Ascend lowering."""
 
+from math import prod
+
 from tvm import ir, tirx
 
 PRESERVE_ORDER = "tl.distributed.preserve_order"
@@ -16,6 +18,12 @@ def _op_name(node):
 
 def _name(node):
     return _op_name(node).removeprefix(_PREFIX)
+
+
+def _mc2_world_arg(name):
+    # Fixed layouts end with ranks/count/stride/repeat/commit. Variable
+    # layouts supply tables instead and window writes have one round.
+    return {"mc2_all_to_all_varlen": -3, "mc2_all_to_all_v_write": -2}.get(name, -5)
 
 
 def _lower_region(arg, *, remotely_mutable=False):
@@ -61,6 +69,11 @@ def prepare_distributed(func, _mod, _ctx):
         detected = True
         mutates_remotely = name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}
         args = [_lower_region(arg, remotely_mutable=mutates_remotely) for arg in node.args]
+        if name.startswith("tl.distributed.mc2_") and name not in {"tl.distributed.mc2_commit", "tl.distributed.mc2_wait"}:
+            index = _mc2_world_arg(name.removeprefix(_PREFIX))
+            if isinstance(args[index], tirx.IntImm) and args[index].value == 0:
+                world = prod(int(n) for n in func.attrs["tl.distributed.mesh_shape"])
+                args[index] = tirx.const(world, "uint32")
         if all(a.same_as(b) for a, b in zip(args, node.args)):
             return None
         return tirx.Call(node.dtype, node.op, args, node.annotations, node.span)

@@ -103,3 +103,81 @@ def test_mc2_layout_and_repetition_errors():
 
     with pytest.raises(NotImplementedError, match="CCU"):
         export_source(collective("AllToAllVWrite", commits=1), backend="mc2_aicpu_ts")
+
+
+@pytest.mark.parametrize("op", ["all_gather", "all_reduce", "reduce_scatter", "all_to_all"])
+def test_round_layout(op):
+    @T.prim_func
+    def kernel(x: T.Tensor((320,), "float32"), y: T.Tensor((320,), "float32"), count: T.int32, rounds: T.int32):
+        with T.Kernel(2, mesh=(2,)) as (rank, bx):
+            if op == "all_gather":
+                work = T.mc2_all_gather(x, y, send_count=count, stride_count=160, repeat=rounds, commit=True)
+            elif op == "all_reduce":
+                work = T.mc2_all_reduce(x, y, op="sum", count=count, repeat=rounds, commit=True)
+            elif op == "reduce_scatter":
+                work = T.mc2_reduce_scatter(x, y, op="sum", recv_count=count, stride_count=160, repeat=rounds, commit=True)
+            else:
+                work = T.mc2_all_to_all(x, y, count=count, stride_count=160, repeat=rounds, commit=True)
+            for _ in T.serial(rounds):
+                T.mc2_wait(work)
+
+    (task,) = export_source(kernel, backend="mc2_ccu").mc2_tasks
+    assert task.resolve_layout(0, 2, dict(count=64, rounds=2)) == (64, 0 if op == "all_reduce" else 160, 2)
+    for count, rounds in [(161, 2), (64, 0), (1, 256)]:
+        with pytest.raises(ValueError):
+            task.resolve_layout(0, 2, dict(count=count, rounds=rounds))
+
+
+@pytest.mark.parametrize("backend", ["mc2_ccu", "mc2_aicpu_ts"])
+def test_mc2_with_both_aiv_protocols(backend):
+    @T.prim_func
+    def kernel(x: T.Tensor((2, 64), "float32"), inbox: T.Tensor((2, 128), "float32"), y: T.Tensor((2, 128), "float32")):
+        with T.Kernel(2, mesh=(2,)) as (rank, bx):
+            ub = T.alloc_shared((64,), "float32")
+            T.copy(T.remote(x[bx, :], peer=1 - rank), ub)
+            T.ascend_set_flag("MTE2_MTE3", 0)
+            T.ascend_wait_flag("MTE2_MTE3", 0)
+            T.copy(ub, inbox[bx, :64])
+            ch = T.channel(1 - rank, protocol="ub_ctp", lane=bx)
+            T.read(ch, T.remote(x[bx, :], peer=1 - rank), inbox[bx, 64:])
+            T.drain(ch)
+            work = T.mc2_all_reduce(inbox, y, op="sum", commit=True)
+            T.mc2_wait(work)
+
+    a = export_source(kernel, backend=backend)
+    assert a.protocols == ("ub_mem", "ub_ctp") and a.lanes == 2
+    assert a.aiv_plan == ("pull", "read", "drain") and a.plan == ("mc2_all_reduce",)
+    assert {a.device_params[i] for i in a.window_params} == {"x", "inbox"}
+
+
+def test_static_block_slices_and_order():
+    @T.prim_func
+    def kernel(x: T.Tensor((4, 64), "float32"), y: T.Tensor((4, 64), "float32")):
+        with T.Kernel(4, mesh=(2,)) as (rank, bx):
+            if bx == 1:
+                first = T.mc2_all_reduce(x[bx, :], y[bx, :], op="sum", count=bx * 8, commit=True)
+                T.mc2_wait(first)
+            if bx == 3:
+                second = T.mc2_all_reduce(x[bx, :], y[bx, :], op="max", count=bx * 8)
+                T.mc2_commit(second)
+                T.mc2_wait(second)
+
+    a = export_source(kernel, backend="mc2_ccu")
+    assert [task.count for task in a.mc2_tasks] == [8, 24]
+    assert a.source.count(".Wait(") == 2
+
+
+@pytest.mark.parametrize("rounds", [2, 3])
+def test_serial_tiling_limit(rounds):
+    @T.prim_func
+    def kernel(x: T.Tensor((3, 64), "float32"), y: T.Tensor((3, 64), "float32")):
+        with T.Kernel(2, mesh=(2,)) as (rank, bx):
+            for i in T.serial(rounds):
+                work = T.mc2_all_reduce(x[i, :], y[i, :], op="sum", commit=True)
+                T.mc2_wait(work)
+
+    if rounds == 3:
+        with pytest.raises(ValueError, match="tiling"):
+            export_source(kernel, backend="mc2_aicpu_ts")
+    else:
+        assert export_source(kernel, backend="mc2_aicpu_ts").plan == ("mc2_all_reduce",) * rounds

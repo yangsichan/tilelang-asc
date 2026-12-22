@@ -3,7 +3,7 @@
 from functools import partial
 
 from tilelang.ascend import distributed as dist
-from tilelang.ascend.distributed._kernel import _build_aiv_comm_kernel, _build_mc2_kernel
+from tilelang.ascend.distributed._kernel import build_distributed_kernel
 from tilelang.ascend.distributed.codegen import DistributedArtifact, lower_distributed
 from tilelang.contrib.bisheng import get_target_npu_arch
 from tilelang.jit.adapter.base import BaseKernelAdapter
@@ -29,10 +29,7 @@ class DistributedKernelAdapter(BaseKernelAdapter):
     def __init__(self, func, artifact: DistributedArtifact):
         self._kernel_source = artifact.kernel_source
         source = artifact.communication
-        if source.backend == "aiv_comm":
-            self.kernel = _build_aiv_comm_kernel(func, source)
-        else:
-            self.kernel = _build_mc2_kernel(func, source)
+        self.kernel = build_distributed_kernel(func, source)
         super().__init__(None, artifact.params, None)
 
     def get_kernel_source(self, kernel_only=True):

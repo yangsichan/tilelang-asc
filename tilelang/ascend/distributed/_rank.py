@@ -8,6 +8,8 @@ from math import prod
 from threading import RLock
 
 from . import _aiv_runtime as aiv_runtime
+from ._kernel import Mc2Kernel
+from ._mc2_agreement import check_rank_layout
 
 _WIDTH = {"float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "uint64": 8}
 
@@ -43,6 +45,7 @@ class RankWork:
     _record: int
     _keepalive: tuple
     _ctp: bool
+    _owns_record: bool = False
     _recorded: bool = False
     _done: bool = False
     _error: Exception | None = None
@@ -81,12 +84,7 @@ class RankContext:
     def __init__(self, group, mesh_shape, current_stream, commrw, library):
         self.group = group
         self.rank, self.size = group.rank(), group.size()
-        if (
-            type(self.size) is not int
-            or not 2 <= self.size < 2**31
-            or type(self.rank) is not int
-            or not 0 <= self.rank < self.size
-        ):
+        if type(self.size) is not int or not 2 <= self.size < 2**31 or type(self.rank) is not int or not 0 <= self.rank < self.size:
             raise ValueError("Invalid group rank or size")
         self.shape = aiv_runtime._mesh_shape(mesh_shape, self.size)
         if current_stream is not None and not callable(current_stream):
@@ -101,6 +99,8 @@ class RankContext:
         self._pending = {}  # stream handle -> ordered outstanding work
         self._ctp_pending = 0
         self._ctp_stream = None
+        self._mc2 = self._mc2_engine = None
+        self._mc2_sequence = 0
         self._n = aiv_runtime._Native(library)
         self.device = self._device()
         cube, vec = C.c_int64(), C.c_int64()
@@ -194,10 +194,14 @@ class RankContext:
             raise ValueError("CommRW arena changed after binding")
         bindings, spans = {}, []
         for (name, shape, dtype), arg in zip(kernel._parameters, args):
+            if not shape:
+                bindings[name] = aiv_runtime._scalar(arg, dtype), 0, None, arg
+                continue
             window = arg if isinstance(arg, BoundWindow) else None
             if window is not None and window not in self._windows:
                 raise ValueError(f"{name}: closed or foreign window")
-            view = _view(self._windows[window][0] if window else arg, self.device)
+            tensor = self._windows[window][0] if window else arg
+            view = _view(tensor, self.device)
             if view[:2] != (shape, dtype) or window and window._view != view:
                 raise ValueError(f"{name}: tensor layout or address does not match the binding")
             ptr, nbytes = view[2:]
@@ -206,11 +210,12 @@ class RankContext:
             if any(ptr < hi and lo < ptr + span for lo, hi in spans):
                 raise ValueError("Overlapping kernel arguments or signal cache lines")
             spans.append((ptr, ptr + span))
-            bindings[name] = ptr, nbytes, window
-        pointers, regions = [], []
+            bindings[name] = ptr, nbytes, window, tensor
+        pointers, regions, ordered = [], [], []
         for i, name in enumerate(kernel.device_params):
-            ptr, nbytes, window = bindings[name]
+            ptr, nbytes, window, tensor = bindings[name]
             pointers.append(ptr)
+            ordered.append(tensor)
             if i not in kernel.window_params:
                 continue
             if ctp and (window is None or not self._in_arena(ptr, nbytes)):
@@ -225,9 +230,29 @@ class RankContext:
                 # CTP uses its own base table plus the local view offset.
                 peers = window._peers or self._bases
             regions.append((i, ptr, nbytes, peers, signal))
-        return pointers, tuple(regions)
+        return pointers, tuple(regions), tuple(ordered)
 
-    def _prepare(self, kernel, regions):
+    def _mc2_session(self, kernel):
+        engine = kernel.source.backend.removeprefix("mc2_")
+        if self._mc2 is None:
+            bind = getattr(self.group, "bind_tilelang_mc2", None)
+            if not callable(bind):
+                raise NotImplementedError("The group needs a bind_tilelang_mc2 adapter")
+            session = bind(engine=engine)
+            if not all(callable(getattr(session, name, None)) for name in ("validate", "prepare", "start", "close")):
+                if callable(getattr(session, "close", None)):
+                    session.close()
+                raise NotImplementedError("dist.bind requires an MC2 session with validate, prepare, start and close")
+            self._mc2, self._mc2_engine = session, engine
+        if engine != self._mc2_engine:
+            raise ValueError("MC2 kernel and group require the same engine")
+        if self._mc2.device != self.device:
+            raise ValueError("MC2 session must use the bound NPU")
+        if kernel not in self._functions:
+            self._mc2.validate(kernel.source)
+        return self._mc2
+
+    def _prepare(self, kernel, regions, mc2):
         n = self._n
         if kernel not in self._functions:
             binary, fn = aiv_runtime._P(), aiv_runtime._P()
@@ -235,22 +260,28 @@ class RankContext:
             self._loaded.append(binary.value)
             n.function(binary, kernel.symbol.encode(), C.byref(fn))
             self._functions[kernel] = fn.value
-        # Records are immutable while kernels can read them, including on other streams.
+        # MC2 records carry per-call pointers and writable completion counters.
+        # Plain AIV records remain immutable and can be shared across streams.
         key = kernel, regions
-        if key not in self._records:
-            ctp = "ub_ctp" in kernel.protocols
-            suffix = aiv_runtime._ctp_bytes(self.size, self.lanes) if ctp else 0
-            ptr = aiv_runtime._P()
-            n.alloc(C.byref(ptr), n.record_size(self.size) + suffix, aiv_runtime._NORMAL_ONLY)
-            try:
-                aiv_runtime._write_rank_record(n, ptr.value, kernel, self.rank, self.size, regions)
-                if ctp:
-                    aiv_runtime._write_ctp(n, ptr.value, self._channels, self._bases, self._arena[2])
-            except Exception:
-                n.free(ptr.value)
-                raise
+        if not mc2 and key in self._records:
+            return self._functions[kernel], self._records[key], 0
+        ctp = "ub_ctp" in kernel.protocols
+        suffix = aiv_runtime._ctp_bytes(self.size, self.lanes) if ctp else 0
+        record_bytes = n.record_size(self.size) + suffix
+        ptr = aiv_runtime._P()
+        extra = aiv_runtime._mc2_extra(kernel.blocks, self.size, kernel.write_tasks) if mc2 else 0
+        n.alloc(C.byref(ptr), record_bytes + extra, aiv_runtime._NORMAL_ONLY)
+        mesh_ptr = ptr.value + (aiv_runtime._MC2_PREFIX if mc2 else 0)
+        try:
+            aiv_runtime._write_rank_record(n, mesh_ptr, kernel, self.rank, self.size, regions)
+            if ctp:
+                aiv_runtime._write_ctp(n, mesh_ptr, self._channels, self._bases, self._arena[2])
+        except Exception:
+            n.free(ptr.value)
+            raise
+        if not mc2:
             self._records[key] = ptr.value
-        return self._functions[kernel], self._records[key]
+        return self._functions[kernel], ptr.value, record_bytes
 
     def _complete(self, work, *, poll=False):
         if work._done:
@@ -267,6 +298,9 @@ class RankContext:
                     return False
             else:
                 n.wait_event(work._event)
+            if work._owns_record:
+                n.free(work._record)
+                work._owns_record = False
             n.destroy_event(work._event)
         except Exception as exc:
             self._failed = True
@@ -303,24 +337,41 @@ class RankContext:
     def launch(self, kernel, args, stream):
         with self._lock:
             self._require()
-            pointers, regions = self._arguments(kernel, args)
+            pointers, regions, ordered = self._arguments(kernel, args)
             stream, handle = self._stream(stream)
             self._reap()
             ctp = "ub_ctp" in kernel.protocols
             if ctp and self._ctp_pending and self._ctp_stream != handle:
                 raise RuntimeError("Wait before sharing a CommRW queue across streams")
-            fn, record = self._prepare(kernel, regions)
+            mc2 = isinstance(kernel, Mc2Kernel)
+            if mc2:
+                check_rank_layout(kernel.source, ordered, self.rank, self.size)
+                session = self._mc2_session(kernel)
+            fn, record, record_bytes = self._prepare(kernel, regions, mc2)
             event = aiv_runtime._P()
-            self._n.event(C.byref(event))
-            work = RankWork(self, handle, event.value, record, (args, stream), ctp)
+            try:
+                self._n.event(C.byref(event))
+            except Exception:
+                if mc2:
+                    self._n.free(record)
+                raise
+            work = RankWork(self, handle, event.value, record, (args, stream), ctp, _owns_record=mc2)
             self._pending.setdefault(handle, {})[work] = None
             if ctp:
                 self._ctp_stream = handle
                 self._ctp_pending += 1
             try:
-                aiv_runtime._submit_rank(self._n, fn, kernel.blocks, handle, pointers, record)
+                if mc2:
+                    context, tiling = session.prepare(kernel.source, ordered, sequence=self._mc2_sequence, stream=handle)
+                    if any(type(p) is not int or not 0 < p < 2**64 for p in (context, tiling)):
+                        raise ValueError("Expected valid MC2 context and tiling pointers")
+                    aiv_runtime._write_mc2_record(self._n, record, record_bytes, kernel, pointers, context, tiling)
+                    session.start(context)
+                aiv_runtime._submit_rank(self._n, fn, kernel.blocks, handle, pointers, record, scalar_types=kernel.scalar_types)
                 self._n.record_event(work._event, handle)
                 work._recorded = True
+                if mc2:
+                    self._mc2_sequence += 1
             except Exception:
                 self._failed = True
                 raise
@@ -352,6 +403,9 @@ class RankContext:
             self._failed = True
             for work in tuple(self._outstanding()):
                 self._complete(work)
+            if self._mc2 is not None:
+                self._mc2.close()
+                self._mc2 = None
             while self._records:
                 key = next(iter(self._records))
                 self._n.free(self._records[key])

@@ -28,6 +28,7 @@ class AivCommKernel:
     _signals: tuple = ()
     _zeros: tuple = ()
     lanes: int = 1
+    scalar_types: tuple = ()
 
     def dump_plan(self):
         """Static sites before control flow expansion, not dynamic invocation counts."""
@@ -43,13 +44,36 @@ class AivCommKernel:
         )
 
 
-def _build_aiv_comm_kernel(func, source):
-    """Build a kernel with explicit AIV communication in the original DSL argument order."""
+@dataclass(frozen=True, eq=False, kw_only=True)
+class Mc2Kernel(AivCommKernel):
+    """An ordinary distributed image with an additional collective task plan."""
+
+    source: object
+
+    @property
+    def write_tasks(self):
+        return self.source.plan.count("mc2_all_to_all_v_write")
+
+    @property
+    def binary(self):
+        return self._binary
+
+    @property
+    def params(self):
+        return self._parameters
+
+
+def build_distributed_kernel(func, source):
+    """One argument map and one image for AIV, MC2 and combined kernels."""
     from .codegen import compile_device
 
+    mc2 = source.backend.startswith("mc2_")
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
+            if mc2 and str(p.dtype) in ("int32", "uint32", "int64", "uint64"):
+                specs.append((p.name, (), str(p.dtype)))
+                continue
             raise ValueError("Only static buffer parameters are supported by AIV communication kernels")
         buf = func.buffer_map[p]
         name, dtype = buf.name, str(buf.dtype)
@@ -65,15 +89,22 @@ def _build_aiv_comm_kernel(func, source):
             raise ValueError("Expected a supported mesh dtype with positive static dimensions")
         specs.append((name, shape, dtype))
     order = source.device_params
-    if not 1 <= len(specs) <= _MAX_PARAMS or len(order) != len(specs) or len(set(order)) != len(order) or set(order) != {p[0] for p in specs}:
+    if (
+        not 1 <= len(specs) <= _MAX_PARAMS
+        or len(order) != len(specs)
+        or len(set(order)) != len(order)
+        or set(order) != {p[0] for p in specs}
+    ):
         raise ValueError("Cannot map the original buffers to the device ABI")
-    if not source.remote_params or not set(source.remote_params).issubset(source.window_params):
+    if (not mc2 and not source.remote_params) or not set(source.remote_params).issubset(source.window_params):
         raise ValueError("Expected compiler-identified remote windows")
     remote = frozenset(order[i] for i in source.remote_params)
     binary = bytes(compile_device(source))
-    if len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00":
+    if not mc2 and (len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00"):
         raise ValueError("Expected an executable little-endian AIBIN")
-    return AivCommKernel(
+    cls = Mc2Kernel if mc2 else AivCommKernel
+    scalars = {name: dtype for name, shape, dtype in specs if not shape}
+    return cls(
         source.symbol,
         source.mesh_shape,
         source.blocks,
@@ -84,39 +115,10 @@ def _build_aiv_comm_kernel(func, source):
         remote,
         source.mixed,
         protocols=source.protocols,
-        _plan=source.plan,
+        _plan=source.aiv_plan if mc2 else source.plan,
         _signals=source.signal_params,
         _zeros=source.zero_params,
         lanes=source.lanes,
+        scalar_types=tuple(scalars.get(name) for name in order) if scalars else (),
+        **({"source": source} if mc2 else {}),
     )
-
-
-@dataclass(frozen=True, eq=False)
-class Mc2Kernel:
-    """Device code and static communication requirements, independent of a session."""
-
-    source: object
-    binary: bytes
-    params: tuple
-
-
-def _build_mc2_kernel(func, source):
-    from .codegen import compile_device
-
-    params = []
-    for key in func.params:
-        if key not in func.buffer_map:
-            raise TypeError("MC2 expects static GM tensors")
-        buf = func.buffer_map[key]
-        dims = tuple(int(n) for n in buf.shape)
-        if (
-            not dims
-            or min(dims) < 1
-            or int(buf.elem_offset)
-            or (buf.strides and tuple(map(int, buf.strides)) != tuple(prod(dims[i + 1 :]) for i in range(len(dims))))
-        ):
-            raise ValueError("MC2 expects compact, positive, zero-offset tensor parameters")
-        params.append((buf.name, dims, str(buf.dtype)))
-    if len(params) != len(source.device_params) or set(source.device_params) != {p[0] for p in params}:
-        raise ValueError("Cannot map MC2 arguments to the device ABI")
-    return Mc2Kernel(source, bytes(compile_device(source)), tuple(params))

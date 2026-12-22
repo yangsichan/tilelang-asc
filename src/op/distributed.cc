@@ -26,13 +26,14 @@ TL_DIST_OP("remote", 2, kPure);
 // Post-frontend descriptor: (GM base pointer, element offset, count, mask).
 TL_DIST_OP("region", 4, kPure);
 
-// MC2 collective tasks.
-TL_DIST_OP("mc2_all_gather", 3, kOpaque);
-TL_DIST_OP("mc2_all_reduce", 4, kOpaque);
-TL_DIST_OP("mc2_reduce_scatter", 4, kOpaque);
-TL_DIST_OP("mc2_all_to_all", 4, kOpaque);
-TL_DIST_OP("mc2_all_to_all_varlen", 7, kOpaque);
-TL_DIST_OP("mc2_all_to_all_v_write", 5, kOpaque);
+// Fixed-count collectives end in ranks, count, stride, repeat, commit.
+// AllReduce and ReduceScatter also carry the reduction op after src and dst.
+TL_DIST_OP("mc2_all_gather", 7, kOpaque);
+TL_DIST_OP("mc2_all_reduce", 8, kOpaque);
+TL_DIST_OP("mc2_reduce_scatter", 8, kOpaque);
+TL_DIST_OP("mc2_all_to_all", 7, kOpaque);
+TL_DIST_OP("mc2_all_to_all_varlen", 9, kOpaque); // src, dst, four tables, ranks, repeat, commit
+TL_DIST_OP("mc2_all_to_all_v_write", 7, kOpaque); // src, two tables, offset, size, ranks, commit
 TL_DIST_OP("mc2_commit", 1, kOpaque);
 TL_DIST_OP("mc2_wait", 1, kOpaque);
 

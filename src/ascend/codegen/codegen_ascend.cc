@@ -618,21 +618,31 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_cooperative_groups = false;
   int vector_count = 2;
   bool incompatible_distributed = false;
+  const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
+  bool reads_sid = false;
+  bool needs_mixed_sync = false;
+  bool has_one_sid_binding = false;
   const bool is_aiv_comm = f->HasNonzeroAttr("tl.distributed.v3");
   bool single_aiv_regions = true;
-  // Each UB_MEM pull uses the issuing AIV's own UB. CommRW needs a single
-  // owner per queue.
-  bool independent_mesh_pulls = is_aiv_comm && distributed_mesh_world_ != 0;
+  // UB_MEM uses the issuing AIV's own UB. MC2 issues on physical AIV 0.
+  // CommRW still needs a single owner per queue.
+  bool supports_dual_aiv = true;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
-    if (const auto *alloc = n.as<AllocBufferNode>()) {
-      auto scope = GetPtrStorageScope(alloc->buffer->data);
-      incompatible_distributed |= !is_aiv_comm && (scope == "shared" || GetAscendScopeQualifier(scope) == "__ubuf__");
-    }
     if (const auto *attr = n.as<AttrStmtNode>()) {
       incompatible_distributed |= attr->attr_key == tirx::attr::pragma_import_c;
+      if (mc2 && attr->attr_key == tirx::attr::thread_extent) {
+        const auto *iv = attr->node.as<IterVarNode>();
+        if (iv && iv->thread_tag == "cthread") {
+          const auto *extent = attr->value.as<IntImmNode>();
+          has_one_sid_binding |= extent && extent->value == 1;
+          reads_sid |= tirx::UsesVar(attr->body, [&](const VarNode *v) {
+            return v == iv->var.get();
+          });
+        }
+      }
     }
     if (const auto *block = n.as<SBlockNode>()) {
-      incompatible_distributed |= (!is_aiv_comm && block->name_hint == "SIMD_VF") || block->name_hint == "SIMT_VF";
+      incompatible_distributed |= block->name_hint == "SIMT_VF";
       if (block->name_hint == "CUBE")
         has_cube = true;
       else if (block->name_hint == "VECTOR") {
@@ -654,9 +664,10 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     if (const auto *call = n.as<CallNode>()) {
       auto dist_op = DistributedOp(call);
       has_distributed_ |= !dist_op.empty();
-      if (!dist_op.empty() && dist_op != "v3_pull" && dist_op != "remote" &&
+      if (!dist_op.empty() && dist_op.substr(0, 4) != "mc2_" &&
+          dist_op != "v3_pull" && dist_op != "remote" &&
           dist_op != "region" && dist_op != "rank" && dist_op != "world_size")
-        independent_mesh_pulls = false;
+        supports_dual_aiv = false;
       if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
           call->op.same_as(tl::ascend_cross_core_wait_flag())) {
         ICHECK_EQ(call->args.size(), 3)
@@ -670,6 +681,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
         // mode.
         if (mode->value == 0)
           require_batch_mode_ = true;
+        else
+          needs_mixed_sync = true;
       }
       if (call->op.same_as(tl::ascend_gemm_l1()) ||
           call->op.same_as(tl::ascend_blockscaled_gemm_l1())) {
@@ -733,6 +746,23 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     has_cooperative_groups_included_ = true;
   }
 
+  if (mc2 && !has_cube && has_vector_subcores && !single_aiv_regions &&
+      !reads_sid && !needs_mixed_sync) {
+    // T.Vector() defaults to two subcores even inside an ordinary T.Kernel.
+    // Preserve one producer per bx there. An outer cthread binding identifies
+    // an explicit MixedKernel, whose physical subcore geometry must be kept.
+    has_vector_subcores = false;
+    tirx::PreOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
+      if (const auto *block = n.as<SBlockNode>())
+        return block->name_hint != "VECTOR";
+      if (const auto *attr = n.as<AttrStmtNode>()) {
+        const auto *iv = attr->node.as<IterVarNode>();
+        if (iv && iv->thread_tag == "cthread")
+          has_vector_subcores = true;
+      }
+      return !has_vector_subcores;
+    });
+  }
   if (has_vector && (has_cube || has_vector_subcores)) {
     // An explicit subcore group needs the 1C2V launch geometry even when
     // its Cube stream is empty. A pure Vector launch exposes only sid 0.
@@ -751,39 +781,45 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   }
 
   if (has_distributed_) {
-    const auto mc2 = f->GetAttr<ffi::String>("tl.distributed.mc2");
     ICHECK(distributed_mesh_world_ >= 2)
         << "Distributed mesh kernels require execution_backend=\"distributed\"";
-    ICHECK(is_aiv_comm != static_cast<bool>(mc2)) << "Expected one mesh communication backend";
-    ICHECK(!mc2 || kernel_mode_ == AscendKernelMode::kVector)
-        << "MC2 requires one AIV";
+    ICHECK(is_aiv_comm || static_cast<bool>(mc2)) << "Expected at least one mesh communication backend";
     ICHECK(!incompatible_distributed)
-        << "Unsupported distributed kernel region (imported C, SIMT or MC2 user UB/VF)";
+        << "Unsupported distributed kernel region (imported C or SIMT)";
     ICHECK(kernel_mode_ != AscendKernelMode::kCube &&
            (kernel_mode_ != AscendKernelMode::kMix || single_aiv_regions ||
-            independent_mesh_pulls))
-        << "Distributed communication requires a vector kernel or "
-           "T.MixedKernel(..., sids=1) with T.Vector(1). "
-           "Only independent V3 mesh pulls support two active AIVs";
+            supports_dual_aiv))
+        << "Distributed communication requires an AIV region. "
+           "CommRW in T.MixedKernel requires sids=1 with T.Vector(1)";
     ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed mesh launch table capacity";
     auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
-    if (is_aiv_comm) {
-      ICHECK(grid && grid.value().count("blockIdx.x"))
-          << "Distributed mesh requires a static local block grid";
-      const auto *blocks = grid.value()["blockIdx.x"].as<IntImmNode>();
-      ICHECK(blocks && blocks->value >= 1 && blocks->value <= 32)
-          << "Distributed mesh supports 1 to 32 local blocks";
-    } else {
-      ICHECK(grid && grid.value().count("blockIdx.x") &&
-             is_const_int(grid.value()["blockIdx.x"], 1))
-          << "MC2 requires exactly one block";
-    }
+    ICHECK(grid && grid.value().count("blockIdx.x"))
+        << "Distributed mesh requires a static local block grid";
+    const auto *blocks = grid.value()["blockIdx.x"].as<IntImmNode>();
+    ICHECK(blocks && blocks->value >= 1 && blocks->value <= 32)
+        << "Distributed mesh supports 1 to 32 local blocks";
     name_supply_->ReserveName("tl_dist_launch");
     name_supply_->ReserveName("tl_dist_context");
     for (size_t i = 0; i < f->params.size(); ++i)
       distributed_param_index_[f->params[i].get()] = i;
     if (mc2) {
       ICHECK(mc2.value() == "aicpu_ts" || mc2.value() == "ccu");
+      ICHECK(has_vector || !reads_sid || has_one_sid_binding)
+          << "Indexing both MC2 subcores requires an explicit T.Vector(2) region";
+      const bool dual =
+          kernel_mode_ == AscendKernelMode::kMix && !single_aiv_regions;
+      ICHECK(!dual || (mix_aiv_count_ == 2 && !has_one_sid_binding))
+          << "Two active MC2 subcores require sids=2 and T.Vector(2) "
+             "in every vector region";
+      // A grid-wide MC2 commit synchronizes the producing AIVs before the
+      // issuing core can release the request to HCCL. A single 1C2V block
+      // also needs batch scheduling when both AIVs participate.
+      if ((blocks->value > 1 &&
+           !f->HasNonzeroAttr("tl.distributed.mc2_single_issuer")) ||
+          (dual && blocks->value == 1))
+        require_batch_mode_ = true;
+      if (kernel_mode_ == AscendKernelMode::kMix)
+        preamble_stream_ << "#define TL_MC2_MIXED " << mix_aiv_count_ << "\n";
       if (mc2.value() == "ccu")
         preamble_stream_ << "#define TL_MC2_CCU 1\n";
       preamble_stream_ << "#include <tl_templates/ascend/distributed_mc2.h>\n";
@@ -1969,69 +2005,91 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
     return true;
   }
   ICHECK(kernel_mode_ == AscendKernelMode::kVector || inside_distributed_vector_)
-      << "Distributed mesh communication must execute inside T.Vector(1), not on the AIC";
+      << "Distributed mesh communication requires an AIV region";
+  auto element_type = [](const VarNode *base) {
+    ICHECK(base);
+    const auto *ptr = base->type_annotation.as<PointerTypeNode>();
+    ICHECK(ptr && ptr->storage_scope == "global");
+    const auto *type = ptr->element_type.as<PrimTypeNode>();
+    ICHECK(type);
+    return type->dtype;
+  };
   if (name == "region") {
     ICHECK_EQ(op->args.size(), 4U);
     const auto *base = op->args[0].as<VarNode>();
     auto param = distributed_param_index_.find(base);
     ICHECK(base && param != distributed_param_index_.end())
         << "Distributed mesh windows must be backed by a GM kernel parameter";
-    const auto *ptr = base->type_annotation.as<PointerTypeNode>();
-    ICHECK(ptr && ptr->storage_scope == "global");
-    const auto *type = ptr->element_type.as<PrimTypeNode>();
-    ICHECK(type && (type->dtype == DataType::Int(32) ||
-                    type->dtype == DataType::Float(32) ||
-                    type->dtype == DataType::UInt(64) ||
-                    type->dtype == DataType::Float(16) ||
-                    type->dtype == DataType::BFloat(16)))
+    const auto dtype = element_type(base);
+    ICHECK(dtype == DataType::Int(32) || dtype == DataType::Float(32) ||
+           dtype == DataType::UInt(64) || dtype == DataType::Float(16) ||
+           dtype == DataType::BFloat(16))
         << "Unsupported distributed element type";
-    os << "tl::dist_v3::Region{" << param->second << ", " << type->dtype.bytes()
+    os << "tl::dist_v3::Region{" << param->second << ", " << dtype.bytes()
        << ", static_cast<uint64_t>(" << PrintExpr(op->args[1])
        << "), static_cast<uint64_t>(" << PrintExpr(op->args[2]) << ")}";
     return true;
   }
+  auto emit_args = [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      if (i != begin)
+        os << ", ";
+      os << PrintExpr(op->args[i]);
+    }
+  };
   if (name == "remote") {
     ICHECK_EQ(op->args.size(), 2U);
-    os << "tl::dist_v3::Remote{" << PrintExpr(op->args[0]) << ", "
-       << PrintExpr(op->args[1]) << "}";
+    os << "tl::dist_v3::Remote{";
+    emit_args(0, 2);
+    os << "}";
     return true;
   }
   const char *collective =
-      name == "mc2_all_gather"          ? "AllGather"
-      : name == "mc2_all_reduce"        ? "AllReduce"
-      : name == "mc2_reduce_scatter"    ? "ReduceScatter"
-      : name == "mc2_all_to_all"        ? "AllToAll"
-      : name == "mc2_all_to_all_varlen" ? "AllToAllV"
-                                        : nullptr;
+      name == "mc2_all_gather"           ? "AllGather"
+      : name == "mc2_all_reduce"         ? "AllReduce"
+      : name == "mc2_reduce_scatter"     ? "ReduceScatter"
+      : name == "mc2_all_to_all"         ? "AllToAll"
+      : name == "mc2_all_to_all_varlen"  ? "AllToAllV"
+      : name == "mc2_all_to_all_v_write" ? "AllToAllVWrite"
+                                         : nullptr;
   if (collective) {
+    const bool variable = name == "mc2_all_to_all_varlen";
+    const bool reduces = name == "mc2_all_reduce" || name == "mc2_reduce_scatter";
+    ICHECK_EQ(op->args.size(), variable ? 9U : reduces ? 8U : 7U);
+    const auto *commit = op->args.back().as<IntImmNode>();
+    ICHECK(commit && commit->dtype.is_bool()) << "MC2 commit must be constant";
+    const size_t end = op->args.size() - 1;
+    os << "tl_dist_context." << collective << (commit->value ? "<true>(" : "(");
+    if (name == "mc2_all_to_all_v_write") {
+      // The window interface uses byte sizes and has no dtype or repetition.
+      emit_args(0, end);
+      os << ")";
+      return true;
+    }
+    emit_args(0, 2);
     const auto *region = op->args[0].as<CallNode>();
     ICHECK(region && DistributedOp(region) == "region");
-    const auto *base = region->args[0].as<VarNode>();
-    ICHECK(base);
-    const auto *ptr = base->type_annotation.as<PointerTypeNode>();
-    ICHECK(ptr);
-    const auto *element = ptr->element_type.as<PrimTypeNode>();
-    ICHECK(element);
-    auto dtype = element->dtype;
+    const auto dtype = element_type(region->args[0].as<VarNode>());
     const char *suffix = dtype == DataType::Float(32)    ? "FP32"
                          : dtype == DataType::Int(32)    ? "INT32"
                          : dtype == DataType::Float(16)  ? "FP16"
                          : dtype == DataType::BFloat(16) ? "BFP16"
-                                 : nullptr;
+                                                         : nullptr;
     ICHECK(suffix) << "Unsupported MC2 element type";
-    os << "tl_dist_context." << collective << "(" << PrintExpr(op->args[0])
-       << ", " << PrintExpr(op->args[1]) << ", AscendC::HCCL_DATA_TYPE_"
-       << suffix;
-    for (size_t i = 2; i < op->args.size(); ++i) {
-      os << ", ";
-      if (i == 2 && (name == "mc2_all_reduce" || name == "mc2_reduce_scatter")) {
-        const auto *reduction = op->args[i].as<IntImmNode>();
-        ICHECK(reduction && reduction->value >= 0 && reduction->value < 4);
-        static const char *const ops[] = {"SUM", "PROD", "MAX", "MIN"};
-        os << "AscendC::HCCL_REDUCE_" << ops[reduction->value];
-      } else {
-        os << PrintExpr(op->args[i]);
-      }
+    os << ", AscendC::HCCL_DATA_TYPE_" << suffix;
+    if (reduces) {
+      const auto *reduction = op->args[2].as<IntImmNode>();
+      ICHECK(reduction && reduction->value >= 0 && reduction->value < 4);
+      static const char *const ops[] = {"SUM", "PROD", "MAX", "MIN"};
+      os << ", AscendC::HCCL_REDUCE_" << ops[reduction->value];
+    }
+    os << ", ";
+    if (variable) {
+      emit_args(2, end);
+    } else {
+      os << "tl::dist_v3::CollectiveLayout{";
+      emit_args(reduces ? 3 : 2, end);
+      os << "}";
     }
     os << ")";
     return true;
@@ -2045,17 +2103,12 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
                        : name == "v3_write_value" ? "WriteValue"
                        : name == "v3_read_signal" ? "ReadSignal"
                        : name == "v3_poll" ? "Poll"
-                       : name == "mc2_all_to_all_v_write" ? "AllToAllVWrite"
                        : name == "mc2_commit" ? "Commit"
                        : name == "mc2_wait" ? "Wait"
                        : nullptr;
   ICHECK(method) << "Unsupported Distributed mesh intrinsic " << std::string(name);
   os << "tl_dist_context." << method << "(";
-  for (size_t i = 0; i < op->args.size(); ++i) {
-    if (i != 0)
-      os << ", ";
-    os << PrintExpr(op->args[i]);
-  }
+  emit_args(0, op->args.size());
   os << ")";
   return true;
 }

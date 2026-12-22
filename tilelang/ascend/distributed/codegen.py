@@ -8,8 +8,8 @@ import tvm
 from tvm import tirx
 
 from tilelang.ascend.backend import _compile_aibin_with_cache
-from tilelang.ascend.transform.distributed_mc2 import verify_mc2_protocol
-from tilelang.ascend.transform.distributed import has_distributed_calls
+from tilelang.ascend.transform.distributed_mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
+from tilelang.ascend.transform.distributed import _name, has_distributed_calls
 from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
 from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.contrib import bisheng
@@ -36,6 +36,8 @@ class DistributedSource:
     signal_params: tuple[int, ...] = ()
     zero_params: tuple[int, ...] = ()
     lanes: int = 1
+    mc2_tasks: tuple[Mc2Task, ...] = ()
+    aiv_plan: tuple[str, ...] = ()
 
 
 @dataclass(kw_only=True)
@@ -49,6 +51,29 @@ def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_comm") -> Distribu
     """Inspect JIT source and communication requirements without compiling a device image."""
     context = create_backend_context("ascend", None, "distributed")
     return lower_distributed(func, context, backend=backend).communication
+
+
+def _assign_mc2_owner(kernel, owner):
+    """Place the guarded logical block on HCCL's physical AIV 0."""
+    kernel = kernel.with_attr("tl.distributed.mc2_single_issuer", 1)
+    if owner == 0:
+        return kernel
+
+    def remap(node):
+        if node.attr_key != "thread_extent" or node.node.thread_tag != "blockIdx.x":
+            return None
+        physical = node.node.var
+        logical = tirx.Var("tl_logical_bx", physical.dtype)
+        zero = tirx.const(0, physical.dtype)
+        chosen = tirx.const(owner, physical.dtype)
+        swap = tirx.Select(physical == zero, chosen, tirx.Select(physical == chosen, zero, physical))
+        # Swap across the whole grid, including AIC, AIV, VF captures and SQ
+        # lanes. The SDK still reads the unmodified hardware block index.
+        body = tirx.stmt_functor.substitute(node.body, {physical: logical})
+        body = tirx.SeqStmt([tirx.Bind(logical, swap), body])
+        return tirx.AttrStmt(node.node, node.attr_key, node.value, body)
+
+    return kernel.with_body(tirx.stmt_functor.ir_transform(kernel.body, None, remap, ["tirx.AttrStmt"]))
 
 
 def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: str) -> DistributedArtifact:
@@ -71,63 +96,79 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         if len(device.functions) != 1:
             raise ValueError("Distributed JIT requires one split device kernel")
         [(gvar, kernel)] = device.functions.items()
+        owner = None
+        if mc2:
+            kernel, owner = prepare_mc2_owner(kernel)
         window_params, remote_params = set(), set()
         signals, zeros = set(), set()
+        mc2_tasks = ()
+        aiv_ops = set()
+
+        indices = {param: i for i, param in enumerate(kernel.params)}
+
+        def param_index(region):
+            base = region.args[0]
+            if base not in indices:
+                raise ValueError("Mesh regions must use a kernel parameter")
+            return indices[base]
 
         def visit(node):
-            if not isinstance(node, tirx.Call) or not isinstance(node.op, tvm.ir.Op):
-                return
-            name = node.op.name
-            if not name.startswith("tl.distributed."):
-                return
-            if name.startswith("tl.distributed.mc2_") and not mc2:
+            name = _name(node)
+            if name.startswith("mc2_") and not mc2:
                 raise ValueError("MC2 operations require an explicit MC2 backend")
-            if mc2 and (name == "tl.distributed.remote" or name.startswith("tl.distributed.v3_")):
-                raise ValueError("MC2 cannot mix AIV communication and MC2 tasks")
-            if name == "tl.distributed.remote":
-                region = node.args[0]
-                for i, param in enumerate(kernel.params):
-                    if region.args[0].same_as(param):
-                        remote_params.add(i)
-                        break
-                else:
-                    raise ValueError("Mesh remote regions must use a kernel parameter")
-            if name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}:
-                signals.add(node.args[0].args[0])
-            elif name == "tl.distributed.v3_write_notify":
-                signals.add(node.args[4].args[0].args[0])
-            elif name == "tl.distributed.v3_write_value" and isinstance(node.args[3], tirx.IntImm) and int(node.args[3]) == 0:
-                zeros.add(node.args[2].args[0].args[0])
-            if name == "tl.distributed.region":
-                for i, param in enumerate(kernel.params):
-                    if node.args[0].same_as(param):
-                        window_params.add(i)
-                        break
+            if name == "remote":
+                remote_params.add(param_index(node.args[0]))
+            if name.startswith("v3_"):
+                aiv_ops.add(name)
+                # MC2 arguments have their own GM table. Register only the
+                # windows used by AIV, even when an operand serves both.
+                window_params.update(param_index(arg) for arg in node.args if _name(arg) == "region")
+            if name in {"v3_poll", "v3_read_signal"}:
+                signals.add(param_index(node.args[0]))
+            elif name == "v3_write_notify":
+                signals.add(param_index(node.args[4].args[0]))
+            elif name == "v3_write_value" and isinstance(node.args[3], tirx.IntImm) and int(node.args[3]) == 0:
+                zeros.add(param_index(node.args[2].args[0]))
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
+        window_params.update(remote_params)
         if signals & zeros:
             raise ValueError("Signal epochs must be nonzero")
+        protocols, aiv_plan, lanes = (), (), 1
+        if aiv_ops or not mc2:
+            kernel, protocols, aiv_plan, lanes = prepare_aiv_comm(kernel)
+            if not aiv_plan:
+                raise ValueError("Expected an explicit AIV communication operation")
+        plan = aiv_plan
         if mc2:
-            plan = verify_mc2_protocol(kernel.body, world)
+            # Only collective tasks consume MC2 tiling records.
+            prepares = verify_mc2_protocol(kernel.body, world)
+            mc2_tasks = describe_mc2_tasks(
+                prepares, indices, func, world=world, engine=mc2, cann_version=bisheng.get_cann_version(bisheng.get_cann_home())
+            )
+            plan = tuple(task.name for task in mc2_tasks)
+            # AICPU SetCcTilingV2 searches only HCCL_ALG_SUPPORT_NUM offsets.
+            if mc2 == "aicpu_ts" and len(plan) > 2:
+                raise ValueError("MC2 AICPU supports up to 2 tiling records in one launch")
             if mc2 != "ccu" and "mc2_all_to_all_v_write" in plan:
                 raise NotImplementedError("MC2 window writes require CCU on Ascend 950")
+            if owner is not None:
+                kernel = _assign_mc2_owner(kernel, owner)
             kernel = kernel.with_attr("tl.distributed.mc2", mc2)
-            protocols, lanes = (), 1
-        else:
-            kernel, protocols, plan, lanes = prepare_aiv_comm(kernel)
-            if not plan:
-                raise ValueError("Expected an explicit AIV communication operation")
 
         build = tvm.get_global_func("target.source.tilelang_ascend_distributed_mesh")
         device = tvm.IRModule({gvar: kernel})
         kernel_source = str(build(device, world))
         blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
         if mc2:
-            kernel_source = f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n" + kernel_source
-        else:
-            if "ub_ctp" in protocols:
-                kernel_source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + kernel_source
-            kernel_source = kernel_source.replace("ascend_gemm_l1<", "tl::dist_v3::GemmConservative<")
+            kernel_source = (
+                f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n#define TL_MC2_BLOCKS {blocks}\n" + kernel_source
+            )
+            if owner is not None:
+                kernel_source = "#define TL_MC2_SINGLE_ISSUER 1\n" + kernel_source
+        if "ub_ctp" in protocols:
+            kernel_source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + kernel_source
+        kernel_source = kernel_source.replace("ascend_gemm_l1<", "tl::dist_v3::GemmConservative<")
     source = DistributedSource(
         source=kernel_source,
         symbol=str(kernel.attrs["global_symbol"]),
@@ -141,9 +182,11 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         mixed="__mix__(1, 2)" in kernel_source,
         protocols=protocols,
         plan=plan,
-        signal_params=tuple(i for i, param in enumerate(kernel.params) if param in signals),
-        zero_params=tuple(i for i, param in enumerate(kernel.params) if param in zeros),
+        signal_params=tuple(sorted(signals)),
+        zero_params=tuple(sorted(zeros)),
         lanes=lanes,
+        mc2_tasks=mc2_tasks,
+        aiv_plan=aiv_plan,
     )
     return DistributedArtifact(host, device, params, kernel_source, target=target, target_host=target_host, communication=source)
 
