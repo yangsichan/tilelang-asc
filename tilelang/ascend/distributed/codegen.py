@@ -7,6 +7,7 @@ from pathlib import Path
 import tvm
 from tvm import tirx
 
+from tilelang.ascend.backend import _compile_aibin_with_cache
 from tilelang.ascend.transform.distributed_mc2 import verify_mc2_protocol
 from tilelang.ascend.transform.distributed import has_distributed_calls
 from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
@@ -25,6 +26,7 @@ class DistributedSource:
     device_params: tuple[str, ...]
     window_params: tuple[int, ...]
     backend: str
+    target_arch: str
     blocks: int = 1
     mesh_shape: tuple[int, ...] = ()
     remote_params: tuple[int, ...] = ()
@@ -132,6 +134,7 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         device_params=tuple(param.name for param in kernel.params),
         window_params=tuple(sorted(window_params)),
         backend=backend,
+        target_arch=bisheng.get_target_npu_arch(target),
         blocks=blocks,
         mesh_shape=shape,
         remote_params=tuple(sorted(remote_params)),
@@ -195,8 +198,9 @@ def compile_device(artifact: DistributedSource) -> bytearray:
         # assignment in CCE device compilation.
         # Disable the library feature test, not C++20 syntax.
         options.append("-U__cpp_concepts")
-    return bisheng.compile_ascend(
+    return _compile_aibin_with_cache(
         artifact.source,
-        npu_arch="dav-3510",
+        target_kind="ascend",
+        target_arch=artifact.target_arch,
         options=options,
     )

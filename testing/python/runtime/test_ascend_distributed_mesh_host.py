@@ -7,6 +7,7 @@ import pytest
 import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend.distributed import _mesh as m
+from tilelang.testing import without_kernel_cache
 
 
 class Fake:
@@ -117,6 +118,7 @@ def kernel():
     )
 
 
+@without_kernel_cache()
 def test_jit_checks_mesh_at_launch(live, monkeypatch):
     from tilelang.ascend import language as T
     from tilelang.ascend.distributed import codegen

@@ -94,7 +94,9 @@ finally:
     dist.finalize(ctx=ctx)
 ```
 
-Repeated calls to the same decorated function with the same arguments reuse the kernel within a process. Distributed kernels bypass the generic disk cache. To inspect the `PrimFunc` without compiling a device image, call `hybrid_gemm.get_tir()`.
+With caching enabled, `@tilelang.jit` and `tilelang.compile` can reuse the same unbound `JITKernel` within a process. A new process sharing `TILELANG_CACHE_DIR` still lowers the kernel to recover its communication plan. On an AIBIN cache hit it skips Bisheng compilation and linking. Each launch uses the communication resources supplied by the caller.
+
+To inspect the `PrimFunc` without compiling a device image, call `hybrid_gemm.get_tir()`.
 
 You can reuse the kernel with another compatible mesh or a bound rank. Match the compiled mesh shape, protocols and lane requirements. Pass buffers from the new context in DSL order, including outputs.
 

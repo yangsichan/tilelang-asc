@@ -259,6 +259,12 @@ def test_failure_keeps_buffers_until_drain(native):
 @pytest.fixture
 def compiler(monkeypatch):
     from tilelang.ascend.distributed import codegen
+    from tilelang.ascend.kernel_cache import AscendDistributedKernelCache
+
+    # Never reuse a simulated device image outside this test.
+    monkeypatch.setattr(AscendDistributedKernelCache(), "_memory_cache", {})
+    monkeypatch.setattr(codegen.bisheng, "get_bisheng_version", lambda: "mock")
+    monkeypatch.setattr(tilelang.env, "is_cache_enabled", lambda: True)
 
     monkeypatch.setattr(codegen, "compile_device", lambda _: b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(64))
 
@@ -305,6 +311,7 @@ def test_jit_rebinds_commrw(native, compiler):
         return reduce_scatter
 
     kernel = exchange()
+    assert tilelang.compile(reduce_scatter, target="ascend", execution_backend="distributed") is kernel
     dist_source = kernel.artifact.communication
     assert dist_source.protocols == ("ub_ctp",) and dist_source.lanes == 1
     assert kernel.get_kernel_source() == dist_source.source

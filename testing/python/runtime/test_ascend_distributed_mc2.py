@@ -9,6 +9,7 @@ import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed import codegen
+from tilelang.testing import without_kernel_cache
 
 
 @T.prim_func
@@ -19,6 +20,7 @@ def gather(Z: T.Tensor((4,), "float32"), A: T.Tensor((8,), "float32")):
         T.mc2_wait(work)
 
 
+@without_kernel_cache()
 def compile_gather():
     return tilelang.compile(gather, target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": "ccu"})
 

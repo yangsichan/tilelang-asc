@@ -243,7 +243,7 @@ def _par_compile_process(
 
     cache_dir = os.pathsep.join(env.get_cache_read_dirs())
     cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
-    if cache is None or not cache.supports_disk_cache:
+    if not cache.supports_disk_cache:
         raise ValueError(
             f'executor="process" does not support execution_backend="{backend_context.execution_backend.name}" '
             "because it does not persist kernels to the disk cache"

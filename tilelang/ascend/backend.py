@@ -20,31 +20,33 @@ def tilelang_callback_ascend_compile(code, target, pass_config=None):
 
     target_arch = bisheng.get_target_npu_arch(target)
 
-    compile_options = bisheng.get_bisheng_compile_options(target_arch, options)
-    linker_options = bisheng.get_aibin_linker_options()
+    return _compile_aibin_with_cache(code, target_kind=target.kind.name, target_arch=target_arch, options=options)
 
+
+def _compile_aibin_with_cache(code, *, target_kind, target_arch, options):
     from tilelang.cache.ascend_binary_cache import AscendBinaryCache
+
+    def compile_binary():
+        return bisheng.compile_ascend(code, npu_arch=target_arch, options=options, verbose=env.get_default_verbose())
+
+    if not env.is_cache_enabled():
+        return compile_binary()
 
     compile_format = AscendBinaryCache.binary_format
     cache_key = AscendBinaryCache.make_key(
         code=code,
-        target_kind=target.kind.name,
+        target_kind=target_kind,
         target_arch=target_arch,
         compile_format=compile_format,
-        options=compile_options,
-        linker_options=linker_options,
+        options=bisheng.get_bisheng_compile_options(target_arch, options),
+        linker_options=bisheng.get_aibin_linker_options(),
         toolchain=bisheng.toolchain_stamp(),
     )
     cached_binary = AscendBinaryCache.load(cache_key, compile_format)
     if cached_binary is not None:
         return bytearray(cached_binary)
 
-    aibin = bisheng.compile_ascend(
-        code,
-        npu_arch=target_arch,
-        options=options,
-        verbose=env.get_default_verbose(),
-    )
+    aibin = compile_binary()
     AscendBinaryCache.save(cache_key, compile_format, aibin)
     return aibin
 

@@ -13,7 +13,12 @@ from tilelang.jit.adapter.cython.kernel_cache import CythonKernelCache
 from tilelang.jit.adapter.nvrtc.kernel_cache import NVRTCKernelCache
 from tilelang.jit.adapter.torch.kernel_cache import TorchKernelCache
 from tilelang.jit.adapter.kernel_cache import TVMFFIKernelCache
-from tilelang.ascend.kernel_cache import AscendCythonKernelCache, AscendTVMFFIKernelCache, PTOTVMFFIKernelCache
+from tilelang.ascend.kernel_cache import (
+    AscendCythonKernelCache,
+    AscendDistributedKernelCache,
+    AscendTVMFFIKernelCache,
+    PTOTVMFFIKernelCache,
+)
 
 if TYPE_CHECKING:
     from .kernel_cache import KernelCache
@@ -30,8 +35,8 @@ _dispatch_map: dict[str, KernelCache] = {
     "torch": TorchKernelCache(),
 }
 
-_ascend_dispatch_map: dict[str, KernelCache | None] = {
-    "distributed": None,  # AIBIN and launch metadata do not have a generic disk cache format.
+_ascend_dispatch_map: dict[str, KernelCache] = {
+    "distributed": AscendDistributedKernelCache(),
     "tvm_ffi": AscendTVMFFIKernelCache(),
     "cython": AscendCythonKernelCache(),
 }
@@ -100,15 +105,6 @@ def cached(
     Caches and reuses compiled kernels (using KernelCache class).
     """
     cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
-    if cache is None:
-        return JITKernel(
-            func,
-            out_idx=out_idx,
-            backend_context=backend_context,
-            verbose=verbose,
-            pass_configs=pass_configs,
-            compile_flags=compile_flags,
-        )
     return cache.cached(
         func,
         out_idx,

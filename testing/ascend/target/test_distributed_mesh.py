@@ -7,6 +7,7 @@ import tilelang
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import export_source
 from tilelang.contrib import bisheng
+from tilelang.testing import without_kernel_cache
 
 BACKEND = "aiv_comm"
 
@@ -97,6 +98,7 @@ def test_mesh_is_the_only_new_launch_keyword(launch):
             pytest.fail("invalid local grid accepted")
 
 
+@without_kernel_cache()
 def test_grid_only_launch_keeps_local_bindings_and_abi():
     @T.prim_func
     def local(Y: T.Tensor((4,), "int32")):
@@ -116,6 +118,7 @@ def test_grid_only_launch_keeps_local_bindings_and_abi():
             tilelang.compile(func, target="ascend", execution_backend="distributed")
 
 
+@without_kernel_cache()
 def test_window_pull_requires_explicit_mesh():
     @T.prim_func
     def missing_mesh(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
