@@ -6,7 +6,7 @@ kernel adapter using TVM.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 import inspect
 import multiprocessing
@@ -573,6 +573,48 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         self._kernel_cache: dict[tuple, Kernel] = {}
         self._call_form_cache: _CallFormCache = _CallFormCache()
         self._tuner_cache: dict[tuple, Kernel] = {}
+        self._target_variants = {}
+        self._target_bound = False
+
+    def _target_variant(self):
+        """Bind Ascend before the call-form, TIR template and kernel caches."""
+        if self._target_bound:
+            return self
+        from tilelang import env
+
+        spec = self.target if self.target is not None else env.get_default_target()
+        if isinstance(spec, Target):
+            kind = spec.kind.name
+        elif isinstance(spec, dict):
+            kind = spec.get("kind")
+        else:
+            kind = spec.strip()
+        if kind not in ("ascend", "asc", "auto"):
+            return self
+        if kind == "auto" and Target.current(allow_none=True) is None:
+            from tilelang.ascend.target import check_ascend_availability
+
+            if not check_ascend_availability():
+                return self
+        target = determine_target(spec, return_object=True)
+        if target.kind.name != "ascend":
+            return self
+        from tilelang.ascend.target import target_is_plain_ascend
+        from tilelang.backend.target import normalize_target_for_execution
+
+        backend = self.execution_backend or env.get_default_execution_backend()
+        target = normalize_target_for_execution(target, backend)
+        if not target_is_plain_ascend(target):
+            return self
+        key = (str(target), backend)
+        variant = self._target_variants.get(key)
+        if variant is None:
+            # Each JITFunc owns phase-one templates and phase-two matchers.
+            func = replace(self.func) if isinstance(self.func, JITFunc) else self.func
+            variant = replace(self, target=target, execution_backend=backend, func=func)
+            variant._target_bound = True
+            variant = self._target_variants.setdefault(key, variant)
+        return variant
 
     def _get_frontend_target_context(self):
         if self.target is None:
@@ -589,8 +631,11 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         """
         Retrieve a TIR (Tensor Intermediate Representation) PrimFunc from the stored callable or object.
         """
-        self.initialize_jit_mode(*args, **kwargs)
+        variant = self._target_variant()
+        if variant is not self:
+            return variant.get_tir(*args, **kwargs)
         with self._get_frontend_target_context():
+            self.initialize_jit_mode(*args, **kwargs)
             if isinstance(self.func, PrimFunc):
                 tir = self.func
             elif callable(self.func):
@@ -654,6 +699,9 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             A list of compiled JITKernel objects corresponding to the provided configs.
         """
 
+        variant = self._target_variant()
+        if variant is not self:
+            return variant.par_compile(configs, num_workers, ignore_error, executor=executor)
         configs = list(configs)
         funcs = []
         for cfg in tqdm(configs, desc="Elaborating"):
@@ -678,6 +726,9 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         )
 
     def compile(self, *args: _P.args, **kwargs: _P.kwargs) -> _Ret:
+        variant = self._target_variant()
+        if variant is not self:
+            return variant.compile(*args, **kwargs)
         prim_func = self.get_tir(*args, **kwargs)
         func_pass_configs = prim_func.attrs.get("tilelang_pass_configs", {}) if prim_func.attrs else {}
         effective_pass_configs = {**func_pass_configs, **(self.pass_configs or {})}
@@ -758,6 +809,11 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             if "__tune_params" in kwargs:
                 has_tune_params = True
                 kwargs.update(kwargs.pop("__tune_params"))
+
+        variant = self._target_variant()
+        if variant is not self:
+            with variant.target:
+                return variant(*args, **kwargs)
 
         # infer mode early, before argument resolution needs it
         if self.mode == "auto":

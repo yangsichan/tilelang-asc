@@ -535,8 +535,9 @@ private:
     }
     if (op->attr_key == kAivStorageMap) {
       for (const auto &[storage, sid] : op->node.cast<AivStorageMap>()) {
-        ICHECK(sid->value == 0 || sid->value == 1);
-        aiv_storages_.Set(storage, sid);
+        ICHECK(sid->value >= 0 && sid->value < AscendAivCount());
+        if (AscendAivCount() == 2)
+          aiv_storages_.Set(storage, sid);
       }
       return VisitStmt(op->body);
     }
@@ -666,6 +667,7 @@ Pass MergeUBAllocations(int align_bytes = 16, bool disable_reuse = false) {
         context
             ->GetConfig<Bool>(kDebugMergeSharedMemoryAllocations, Bool(false))
             .value();
+    AscendTargetScope scope(func->GetAttr<Target>(tvm::attr::kTarget));
     PrimFuncNode *writer = func.CopyOnWrite();
     writer->body = tl::MergeUBAllocations(std::move(writer->body), align_bytes,
                                           verbose, disable_reuse);

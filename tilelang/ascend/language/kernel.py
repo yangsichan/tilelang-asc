@@ -175,7 +175,7 @@ def Kernel(
 @kernel_launch_factory
 def MixedKernel(
     *blocks: int | tirx.PrimExpr,
-    sids: int = 2,
+    sids: int | None = None,
     prelude: str | None = None,
 ):
     """Construct an Ascend NPU Mixed-kernel launch frame with sub-kernel ID binding.
@@ -185,7 +185,7 @@ def MixedKernel(
     blocks : int
         Number of blocks in the 1-D grid (blockIdx.x extent).
     sids : int
-        Number of active AIV sub-cores (1 or 2). Default is 2. On dav-3510,
+        Defaults to two AIVs on A5 and one on A6. On dav-3510,
         mixed kernels always launch the physical ``__mix__(1, 2)`` group;
         ``sids=1`` restricts the vector body to sub-core 0. Binds as ``sid``
         via ``asc_get_sub_block_id()`` in generated code.
@@ -217,10 +217,18 @@ def MixedKernel(
     if len(blocks) != 1:
         raise ValueError(f"T.MixedKernel() only supports 1-D block grid. Got {len(blocks)}-D: {blocks}")
 
+    from tilelang.ascend.target import current_aiv_count
+
+    count = current_aiv_count()
+    attrs: dict = {}
+    if sids is None:
+        if count in (None, 1):
+            attrs["tl.auto_aiv_count"] = 1
+        sids = count or 2
     if sids not in (1, 2):
         raise ValueError(f"T.MixedKernel() sids must be 1 or 2. Got {sids}")
-
-    attrs: dict = {}
+    if count == 1 and sids != 1:
+        raise ValueError("A6 requires T.MixedKernel(..., sids=1)")
 
     if prelude is not None:
         attrs["pragma_import_c"] = prelude

@@ -5,6 +5,7 @@ and performance optimization through configuration search.
 """
 
 from __future__ import annotations
+from copy import copy
 from dataclasses import dataclass, replace
 
 import tilelang
@@ -1301,6 +1302,18 @@ class AutoTuneImpl(Generic[_P, _T]):
         return autotuner
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> JITKernel | _T:
+        variant = self.jit_impl._target_variant()
+        if variant is self.jit_impl:
+            return self._call(None, *args, **kwargs)
+
+        # Share the result cache, but bind every tuning callback to this
+        # invocation's resolved target, including compilation on worker threads.
+        bound = copy(self)
+        bound.jit_impl = variant
+        with variant.target:
+            return bound._call((str(variant.target), variant.execution_backend), *args, **kwargs)
+
+    def _call(self, target_key, /, *args: _P.args, **kwargs: _P.kwargs) -> JITKernel | _T:
         return_kernel = kwargs.pop("__return_kernel", False)
 
         mode = self.jit_impl.initialize_jit_mode(*args, **kwargs)
@@ -1318,7 +1331,8 @@ class AutoTuneImpl(Generic[_P, _T]):
         else:
             norm_args = _normalize_value(args, sort_dict_items=True)
             norm_kwargs = _normalize_value(kwargs, sort_dict_items=True)
-        key = (norm_args, norm_kwargs)
+        parameters = (norm_args, norm_kwargs)
+        key = (target_key, parameters) if target_key is not None else parameters
         if key not in self._tuner_cache:
 
             def jit_elaborate(**config_arg):
@@ -1329,7 +1343,7 @@ class AutoTuneImpl(Generic[_P, _T]):
 
             autotuner.jit_compile = self._make_jit_compile_func(mode, args, kwargs)
             autotuner.jit_elaborate = jit_elaborate
-            autotuner.set_kernel_parameters(key, self.jit_impl.signature.parameters)
+            autotuner.set_kernel_parameters(parameters, self.jit_impl.signature.parameters)
 
             artifact = autotuner.run()
             self._tuner_cache[key] = artifact.kernel, artifact.config

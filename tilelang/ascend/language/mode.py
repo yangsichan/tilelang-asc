@@ -63,8 +63,8 @@ _ATOMIC_DTYPES = ("float32", "float", "float16", "bfloat16", "int8", "int16", "i
 def set_atomic(op="add", dtype="float32"):
     """Arm an Ascend hardware store-mode atomic op.
 
-    Call once before the stores it should affect. With the flag armed, an
-    ordinary L0C->GM (``T.copy``) or UB->GM (``T.dual_copy``) store reduces into
+    Call once before the stores it should affect. With the flag armed,
+    an L0C->GM or UB->GM store via ``T.copy`` reduces into
     GM (``D op= tile``) in hardware instead of overwriting — no vector loop.
     Clear with :func:`set_atomic_none` to restore plain stores.
 
