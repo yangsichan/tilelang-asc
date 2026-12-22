@@ -180,6 +180,10 @@ def test_window_address_and_real_device_parameter_order(live):
 
 def test_preflight_refusals(live):
     mesh, fake = live
+    with pytest.raises(TypeError, match="dtype"):
+        dist.alloc_window((1,), ctx=mesh)
+    with pytest.raises(NotImplementedError, match="UB_CTP"):
+        dist.alloc_window((1,), ctx=mesh, signal=True)
     a = dist.alloc_window((8,), "int32", mesh=mesh)
     local = dist.alloc_local((8,), "int32", mesh=mesh)
     with pytest.raises(ValueError, match="remote input"):
@@ -268,7 +272,8 @@ def test_v3_unsupported_resources():
         dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("unknown",)))
 
 
-def test_standalone_ctp_lanes(monkeypatch):
+@pytest.fixture
+def ctp_mesh(monkeypatch):
     fake = Fake()
     tables = []
 
@@ -284,13 +289,31 @@ def test_standalone_ctp_lanes(monkeypatch):
     monkeypatch.setattr(m, "_Native", lambda _: fake)
     ctx = dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_ctp",), lanes=32))
     try:
-        assert len(tables) == 2
-        assert tables[0][4::2] == tuple(range(101, 164, 2))
-        assert tables[1][3::2] == tuple(range(100, 164, 2))
-        x = dist.alloc_window((8,), "int32", ctx=ctx)
-        y = dist.alloc_window((8,), "int32", ctx=ctx)
-        spec = replace(kernel(), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)
-        dist.wait(dist.launch(spec, x, y, ctx=ctx))
-        assert sum(call[0] == "submit" for call in fake.calls) == 2
+        yield ctx, fake, tables
     finally:
         dist.finalize(ctx=ctx)
+
+
+def test_signal_window(ctp_mesh):
+    ctx, fake, _ = ctp_mesh
+    copies = []
+    fake.copy = lambda dst, count, src, nbytes, kind: copies.append((fake.dev, C.string_at(src, nbytes)))
+    control = dist.alloc_window((1,), "uint64", ctx=ctx)
+    assert not control._signal and not copies
+    with pytest.raises(TypeError, match="uint64"):
+        dist.alloc_window((1,), "int32", ctx=ctx, signal=True)
+    ready = dist.alloc_window((1,), ctx=ctx, signal=True)
+    assert ready._signal and ready.dtype == "uint64"
+    assert copies == [(dev, bytes(8)) for dev in ctx.devices]
+
+
+def test_standalone_ctp_lanes(ctp_mesh):
+    ctx, fake, tables = ctp_mesh
+    assert len(tables) == 2
+    assert tables[0][4::2] == tuple(range(101, 164, 2))
+    assert tables[1][3::2] == tuple(range(100, 164, 2))
+    x = dist.alloc_window((8,), "int32", ctx=ctx)
+    y = dist.alloc_window((8,), "int32", ctx=ctx)
+    spec = replace(kernel(), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)
+    dist.wait(dist.launch(spec, x, y, ctx=ctx))
+    assert sum(call[0] == "submit" for call in fake.calls) == 2

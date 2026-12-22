@@ -338,8 +338,8 @@ def _test_peers(devices):
     try:
         x = dist.alloc_window((128,), "bfloat16", ctx=ctx)
         y = dist.alloc_window((4, 128), "bfloat16", ctx=ctx)
-        flag = dist.alloc_signal((4, 8), ctx=ctx)
-        seen = dist.alloc_signal((4,), ctx=ctx)
+        flag = dist.alloc_window((4, 8), ctx=ctx, signal=True)
+        seen = dist.alloc_window((4,), ctx=ctx, signal=True)
         data = np.arange(512, dtype=np.float32).reshape(4, 128).astype(ml_dtypes.bfloat16)
         for r in range(4):
             x.copy_from(r, data[r])
@@ -362,8 +362,8 @@ def _device_test(func, devices):
     kernel, ctx = _jit_mesh(func, devices)
     try:
         args = [
-            dist.alloc_signal(p.shape, ctx=ctx) if str(p.dtype) == "uint64" else dist.alloc_window(p.shape, str(p.dtype), ctx=ctx)
-            for p in kernel.params
+            dist.alloc_window(p.shape, str(p.dtype), ctx=ctx, signal=func is hybrid and i == 3)
+            for i, p in enumerate(kernel.params)
         ]
         for i in range(4):
             x = np.arange(512, dtype=np.float32).reshape(2, *args[0].shape) + i * 2000

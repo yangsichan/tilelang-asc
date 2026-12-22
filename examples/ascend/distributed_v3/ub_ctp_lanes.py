@@ -36,7 +36,7 @@ def check(ctx, kernel):
     inputs = np.arange(2 * BLOCKS * WIDTH, dtype=np.float32).reshape(2, BLOCKS, WIDTH)
     x = dist.alloc_window((BLOCKS, WIDTH), "float32", ctx=ctx)
     y = dist.alloc_window((BLOCKS, WIDTH), "float32", ctx=ctx)
-    ready = dist.alloc_signal((BLOCKS, 8), ctx=ctx)
+    ready = dist.alloc_window((BLOCKS, 8), ctx=ctx, signal=True)
     for rank in range(2):
         x.copy_from(rank, inputs[rank])
     dist.wait(dist.launch(kernel, x, y, ready, ctx=ctx))

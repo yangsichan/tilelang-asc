@@ -25,13 +25,11 @@ from ._rank import BoundWindow, CommRW, RankContext, RankWork
 __all__ = [
     "bind",
     "bind_window",
-    "bind_signal",
     "CommRW",
     "InitConfig",
     "Mc2Config",
     "init",
     "alloc_window",
-    "alloc_signal",
     "close",
     "finalize",
     "host",
@@ -63,27 +61,20 @@ def bind(*, group, mesh_shape, current_stream=None, commrw=None, library=None):
         return ctx
 
 
-def bind_window(ctx, tensor, *, peer_ptrs=None, owner=None):
-    """Borrow a contiguous data view without copying, registering or clearing it.
+def bind_window(ctx, tensor, *, peer_ptrs=None, owner=None, signal=False):
+    """Borrow a contiguous view without copying, registering or clearing it.
 
     peer_ptrs are the addresses of that exact view mapped into this rank,
     in group order. CTP-only views can derive addresses from the bound arena.
     Pass owner to retain a framework allocation whose views do not own storage.
-    """
-    if not isinstance(ctx, RankContext):
-        raise TypeError("Expected a framework context from dist.bind")
-    return ctx._bind_window(tensor, peer_ptrs, owner, signal=False)
-
-
-def bind_signal(ctx, tensor, *, peer_ptrs=None, owner=None):
-    """Bind a 64-byte aligned uint64 signal view in the registered CommRW arena.
-
+    Set signal=True for a 64-byte aligned uint64 view in the CommRW arena.
     The caller initializes the counters. Binding preserves their current values.
-    For hybrid kernels, pass the mapped addresses of the view as in bind_window.
     """
     if not isinstance(ctx, RankContext):
         raise TypeError("Expected a framework context from dist.bind")
-    return ctx._bind_window(tensor, peer_ptrs, owner, signal=True)
+    if type(signal) is not bool:
+        raise TypeError("signal must be a boolean")
+    return ctx._bind_window(tensor, peer_ptrs, owner, signal=signal)
 
 
 def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None):
@@ -122,8 +113,12 @@ def init(*, mc2):
         return _mc2_context
 
 
-def alloc_window(shape, dtype, *, ctx=None, mesh=None, protocols=None):
-    """Allocate a peer-visible window on every device in a standalone mesh."""
+def alloc_window(shape, dtype=None, *, ctx=None, mesh=None, protocols=None, signal=False):
+    """Allocate a peer-visible window on every device in a standalone mesh.
+
+    Data windows require a dtype and are left uninitialized. With signal=True,
+    allocate zeroed uint64 counters on a UB_CTP mesh. The dtype may be omitted.
+    """
     if ctx is not None and mesh is not None:
         raise TypeError("Specify ctx or mesh, not both")
     if ctx is not None:
@@ -132,7 +127,28 @@ def alloc_window(shape, dtype, *, ctx=None, mesh=None, protocols=None):
         raise TypeError("Expected a standalone mesh from dist.init_mesh")
     if protocols is not None and set(protocols) != set(mesh.protocols):
         raise ValueError("Mesh windows use the complete protocol set of their registered arena")
-    return mesh._buffer(shape, dtype, shared=True)
+    if type(signal) is not bool:
+        raise TypeError("signal must be a boolean")
+    if not signal:
+        if dtype is None:
+            raise TypeError("Data windows require a dtype")
+        return mesh._buffer(shape, dtype, shared=True)
+
+    if "ub_ctp" not in mesh.protocols:
+        raise NotImplementedError("Signal windows require UB_CTP")
+    import numpy as np
+
+    if dtype is not None and np.dtype(dtype) != np.uint64:
+        raise TypeError("Signal windows require uint64")
+    buf = mesh._buffer(shape, "uint64", shared=True, signal=True)
+    try:
+        zeros = np.zeros(buf.shape, dtype=np.uint64)
+        for rank in range(len(mesh.devices)):
+            buf.copy_from(rank, zeros)
+    except Exception:
+        mesh._close_buffer(buf)
+        raise
+    return buf
 
 
 def alloc_local(shape, dtype, *, mesh):
@@ -162,25 +178,6 @@ def launch(kernel, *args, ctx=None, stream=None, mesh=None):
             raise ValueError("The mesh backend uses owned streams")
         return mesh._launch(kernel, args)
     raise ValueError("Provide a bound rank, standalone mesh or MC2 context")
-
-
-def alloc_signal(shape, *, ctx):
-    """Allocate a symmetric uint64 window with zero-initialized counters."""
-    if not isinstance(ctx, MeshContext):
-        raise TypeError("Expected a standalone mesh from dist.init_mesh")
-    if "ub_ctp" not in ctx.protocols:
-        raise NotImplementedError("signal is not supported by the UB_MEM Pull-only mesh backend")
-    import numpy as np
-
-    buf = ctx._buffer(shape, "uint64", shared=True, signal=True)
-    try:
-        zeros = np.zeros(buf.shape, dtype=np.uint64)
-        for rank in range(len(ctx.devices)):
-            buf.copy_from(rank, zeros)
-    except Exception:
-        ctx._close_buffer(buf)
-        raise
-    return buf
 
 
 class _Host:

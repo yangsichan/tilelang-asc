@@ -305,9 +305,9 @@ class MeshContext:
             if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in kernel.window_params):
                 raise ValueError("CTP communication regions require registered windows")
             if any(not order[i]._signal for i in kernel._signals):
-                raise ValueError("Window waits, samples and notifications require dist.alloc_signal")
+                raise ValueError("Window waits, samples and notifications require dist.alloc_window(..., signal=True)")
             if any(order[i]._signal for i in kernel._zeros):
-                raise ValueError("Zero is reserved for signal initialization. Use dist.alloc_window for control values")
+                raise ValueError("Signal epochs must be nonzero. Use signal=False for ordinary control values")
             work = MeshWork(self)
             try:
                 fns = self._prepare(kernel)

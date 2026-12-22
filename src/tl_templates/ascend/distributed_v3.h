@@ -47,7 +47,7 @@ class Context {
   }
 #endif
 
-  // The V3 host marks alloc_signal in the unused self peer entry.
+  // The host marks signal windows in the unused self peer entry.
   __aicore__ bool IsSignal(Region r) const {
     Require(r.index < ::tl::dist_mesh::kMaxParams);
     return PeerRow(r.index)[Rank()] == 1;

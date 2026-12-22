@@ -216,8 +216,8 @@ def test_hybrid_addresses_and_channel_ownership(native):
         dist.bind(group=group(), mesh_shape=(2,), commrw=commrw)
     x = dist.bind_window(ctx, Tensor(1152), peer_ptrs=(4224, 1152))
     with pytest.raises(ValueError, match="uint64"):
-        dist.bind_signal(ctx, Tensor(1024))
-    signal = dist.bind_signal(ctx, Tensor(1024, "uint64"), peer_ptrs=(4096, 1024))
+        dist.bind_window(ctx, Tensor(1024), signal=True)
+    signal = dist.bind_window(ctx, Tensor(1024, "uint64"), peer_ptrs=(4096, 1024), signal=True)
     k = replace(
         kernel(),
         blocks=1,
@@ -361,7 +361,7 @@ def test_rank_lane_table(native, compiler):
     ctx = bind(32)
     x = dist.bind_window(ctx, Tensor(1024, shape=(32, 128)))
     y = dist.bind_window(ctx, Tensor(17408, shape=(32, 128)))
-    ready = dist.bind_signal(ctx, Tensor(33792, "uint64", (32, 8)))
+    ready = dist.bind_window(ctx, Tensor(33792, "uint64", (32, 8)), signal=True)
     dist.wait(dist.launch(kernel, x, y, ready, ctx=ctx, stream=1))
     (table,) = native.suffixes
     assert table[:3] == (1024, 81920, 1024)

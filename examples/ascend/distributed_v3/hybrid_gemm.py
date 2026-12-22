@@ -84,7 +84,7 @@ def check(ctx, kernel):
     peer_x = dist.alloc_local((M, K), "float32", mesh=ctx)
     send = dist.alloc_window((M, N), "float32", ctx=ctx)
     y = dist.alloc_window((2 * M, N), "float32", ctx=ctx)
-    ready = dist.alloc_signal((1,), ctx=ctx)  # A fresh, zeroed slot for this single launch.
+    ready = dist.alloc_window((1,), ctx=ctx, signal=True)  # A fresh, zeroed slot for this single launch.
     for rank in range(2):
         x.copy_from(rank, inputs[rank])
         w.copy_from(rank, weights[rank])
