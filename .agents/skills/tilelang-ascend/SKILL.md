@@ -27,7 +27,11 @@ documentation and [tilelang-build](../tilelang-build/SKILL.md).
 Resolve the target before choosing the kernel's execution geometry. On A5
 (`dav-3510`), one AIC pairs with two AIVs; both AscendC and PTO are supported.
 On A6 (`dav-920r1` or `dav-9201`), one AIC pairs with one AIV; use AscendC
-only. All targets use 248 KiB usable UB per AIV;
+only. The usual `target="ascend"` detects the device and defaults to A5 if
+no device or architecture is available. For offline A6 compilation, set
+Target `arch`/`mcpu` or `ASCEND_NPU_ARCH`. See the
+[backend guide](../../../tilelang/ascend/README.md) for target precedence and
+supported architecture names. All targets use 248 KiB usable UB per AIV;
 SIMT VF reserves 32 KiB, leaving 216 KiB. SS capacity is 3 KiB on A5 and
 2 KiB on A6 per mixed group.
 

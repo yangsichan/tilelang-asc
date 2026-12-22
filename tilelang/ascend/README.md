@@ -14,6 +14,17 @@ execution.
 | A5 (Ascend950) | `dav-3510` | `__mix__(1, 2)` | 3 KiB | AscendC and PTO |
 | A6 (Ascend960) | `dav-920r1` | `__mix__(1, 1)` | 2 KiB | AscendC |
 
+The normal `target="ascend"` path resolves the architecture from Target
+`arch`, Target `mcpu`, `ASCEND_NPU_ARCH`, then the active device name, in that
+order. If no architecture or device name is available, the original A5
+default (`dav-3510`) is used. Unknown explicit architectures or device names
+are rejected. For offline A6 lowering, use
+`target={"kind": "ascend", "arch": "dav-9201"}` or set `ASCEND_NPU_ARCH`.
+Both `dav-9201` and `dav-920r1` normalize to the A6 Target. The actual
+Bisheng `--npu-arch` spelling is probed separately, preferring `dav-9201`.
+The resolved Target controls frontend validation, lowering, scheduling, code
+generation, and cache selection.
+
 On A5, `T.MixedKernel` defaults to two active AIVs; `sids=1` restricts
 execution to AIV0 while preserving the physical two-AIV launch. On A6 the
 only valid sub-block ID is zero, and explicit two-AIV launches and
@@ -46,8 +57,8 @@ TileLang. No specific setup script or installation path is assumed.
 
 Ensure that `bisheng` is available through `PATH` or `BISHENG_HOME/bin`, and
 that the Ascend runtime libraries are discoverable by the dynamic linker.
-The backend defaults to `dav-3510` for Ascend 950, so setting
-`ASCEND_NPU_ARCH` is optional for this target.
+The compiler normally detects the target architecture; offline compilation
+defaults to A5 unless an explicit Target or `ASCEND_NPU_ARCH` selects A6.
 
 ### Build from Source
 
