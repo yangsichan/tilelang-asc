@@ -2375,8 +2375,16 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK(addr && addr->op.same_as(tirx::builtin::address_of()));
     const auto *load = addr->args[0].as<BufferLoadNode>();
     ICHECK(load && load->indices.size() == 1);
-    os << "tl::read_gm_bypass_dcache("
-       << GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0])
+    // The scalar helper cannot be called from a SIMT VF. Keep relaxed
+    // control reads opaque and use the SIMT cache-global load there.
+    if (IsInsideSimtVF() && op->op.same_as(tl::ascend_control_load())) {
+      ICHECK(load->dtype == DataType::UInt(32) ||
+             load->dtype == DataType::UInt(64));
+      os << "::asc_ldcg(";
+    } else {
+      os << "tl::read_gm_bypass_dcache(";
+    }
+    os << GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0])
        << ")";
   } else if (op->op.same_as(tl::ascend_control_store()) ||
              op->op.same_as(tl::ascend_write_gm_bypass_dcache())) {

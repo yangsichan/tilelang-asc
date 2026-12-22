@@ -27,6 +27,20 @@ def test_local_read_only_control():
     assert "asc_sync_data_barrier(DSB_DDR)" in s and "PIPE_S, PIPE_MTE2" in s
 
 
+def test_simt_control_load():
+    @T.prim_func
+    def kernel(c: T.Tensor((512,), "uint32"), flag: T.Tensor((512,), "uint64"), y: T.Tensor((512,), "uint64")):
+        with T.Kernel(1), T.SimtVF(threads=512):
+            t = T.get_thread_binding(0)
+            count = T.atomic_load(c[t], memory_order="relaxed")
+            epoch = T.atomic_load(flag[t], memory_order="relaxed")
+            y[t] = T.uint64(count) + epoch
+
+    s = lower(kernel)
+    assert s.count("asc_ldcg(") == 2
+    assert "tl::read_gm_bypass_dcache(" not in s
+
+
 def test_progress_lowering():
     @T.prim_func
     def kernel(c: T.Tensor((32,), "uint32"), buf: T.Tensor((512,), "uint8"), off: T.Tensor((2,), "int64")):
