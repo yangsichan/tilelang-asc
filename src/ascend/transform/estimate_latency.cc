@@ -52,6 +52,7 @@
 #include "ascend/op/copy.h"
 #include "ascend/op/nd2nz.h"
 #include "ascend/op/utils.h"
+#include "ascend/target_utils.h"
 #include "ascend/transform/attr.h"
 #include "op/copy.h"
 #include "op/gemm.h"
@@ -2089,7 +2090,7 @@ private:
     // Projected tasks describe one AIV's traffic; a collective task
     // describes the same operation on both AIVs.
     auto attributes = task_metadata_detail::CopyTaskMetadata(op->node);
-    estimator_.SetAivLanes(attributes.count("subcore") ? 1 : 2);
+    estimator_.SetAivLanes(attributes.count("subcore") ? 1 : AscendAivCount());
     auto task = NewTask(op->body);
     ApplyTaskResourceUsage(AnalyzeTaskResourceUsage(op->body), task.get());
     ApplyTaskAccesses(AnalyzeTaskAccesses(op->body), task.get());

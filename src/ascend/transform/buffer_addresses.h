@@ -37,7 +37,7 @@ inline BufferPlacementInfo GetBufferPlacementInfo(const std::string &scope) {
   if (scope == "shared.l0c")
     return {1024, kAscendL0CMemoryBytes};
   if (scope == "shared.ss")
-    return {32, kAscendSSMemoryBytes};
+    return {32, AscendSSMemoryBytes()};
   LOG(FATAL)
       << kBufferAddresses << " does not support storage scope " << scope
       << "; expected UB, L1, L0A, L0B, L0C or SS allocations. "
