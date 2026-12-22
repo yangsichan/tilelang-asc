@@ -2,6 +2,10 @@
 
 #include <stdint.h>
 
+#if (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
+#include <type_traits>
+#endif
+
 namespace tl {
 
 // Scalar GM access that bypasses the per-core DCache. AscendC::{Read,Write}
@@ -16,6 +20,17 @@ __aicore__ inline T read_gm_bypass_dcache(__gm__ T *addr) {
                     sizeof(T) == 8,
                 "read_gm_bypass_dcache only supports 1/2/4/8-byte scalar "
                 "types");
+#if (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
+  // A6 CANN headers may lack asc_load_dev. The pointer selects the LD_DEV
+  // width and already includes the element offset.
+  using UInt = std::conditional_t<
+      sizeof(T) == 8, uint64_t,
+      std::conditional_t<
+          sizeof(T) == 4, uint32_t,
+          std::conditional_t<sizeof(T) == 2, uint16_t, uint8_t>>>;
+  UInt bits = ld_dev(reinterpret_cast<__gm__ UInt *>(addr), 0);
+  return *reinterpret_cast<T *>(&bits);
+#else
   if constexpr (sizeof(T) == 8) {
     uint64_t bits = asc_load_dev(reinterpret_cast<__gm__ uint64_t *>(addr));
     return *reinterpret_cast<T *>(&bits);
@@ -29,6 +44,7 @@ __aicore__ inline T read_gm_bypass_dcache(__gm__ T *addr) {
     uint8_t bits = asc_load_dev(reinterpret_cast<__gm__ uint8_t *>(addr));
     return *reinterpret_cast<T *>(&bits);
   }
+#endif
 }
 
 template <typename T>
