@@ -21,6 +21,9 @@ debug/
 build/
 *dist/
 dist*/
+!tilelang/ascend/distributed/
+!tilelang/ascend/transform/distributed/
+!examples/ascend/distributed/
 wheelhouse/
 __pycache__
 nnfusion.tar.gz

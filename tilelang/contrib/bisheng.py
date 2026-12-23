@@ -163,6 +163,11 @@ def get_bisheng_compile_options(
     return result
 
 
+def get_aibin_linker_options() -> list[str]:
+    """Return options used to turn relocatable code into executable ELF."""
+    return ["-static", "-m", "aicorelinux", "-Ttext", "0", "--no-mmap-output-file"]
+
+
 def _run_command(command: list[str], code: str, verbose: bool, stage: str) -> None:
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     output = py_str(proc.stdout)
@@ -172,6 +177,12 @@ def _run_command(command: list[str], code: str, verbose: bool, stage: str) -> No
         raise RuntimeError(f"Ascend {stage} failed.\nCommand: {shlex.join(command)}\nCompiler output:\n{output}\nSource:\n{code}")
 
 
+def _device_elf_type(data: bytes | bytearray) -> int | None:
+    if len(data) < 18 or data[:4] != b"\x7fELF" or data[5] not in (1, 2):
+        return None
+    return int.from_bytes(data[16:18], "little" if data[5] == 1 else "big")
+
+
 def compile_ascend(
     code,
     npu_arch=None,
@@ -179,7 +190,7 @@ def compile_ascend(
     path_target=None,
     verbose=False,
 ):
-    """Compile Ascend source code with the bisheng compiler.
+    """Compile Ascend source code into a linked executable ELF (aibin).
 
     Parameters
     ----------
@@ -218,20 +229,38 @@ def compile_ascend(
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
+    compiler = find_bisheng_path()
     compile_options = get_bisheng_compile_options(npu_arch, options)
-    compile_command = [
-        find_bisheng_path(),
-        *compile_options,
-        "--cce-aicore-only",
-        "--cce-disable-device-cvlink-mmap",  # Avoid ld.lld mmap write amplification on distributed FS
-        temp_code,
-        "-o",
-        file_target,
-    ]
+    device_output = temp.relpath("tl_kernel.device.aibin")
+    compile_command = [compiler, *compile_options, "--cce-aicore-only"]
+    # CANN 9.1 Bisheng does not recognize the optional cvlink mmap flag.
+    if not get_cann_version(get_cann_home()).startswith("9.1."):
+        compile_command.append("--cce-disable-device-cvlink-mmap")
+    compile_command.extend([temp_code, "-o", device_output])
     _run_command(compile_command, code, verbose, "device compilation")
 
-    with open(file_target, "rb") as f:
-        data = bytearray(f.read())
-        if not data:
-            raise RuntimeError("Compilation error: empty result is generated")
+    data = bytearray(Path(device_output).read_bytes())
+    elf_type = _device_elf_type(data)
+    if elf_type == 2:  # ET_EXEC: the driver did the link.
+        Path(file_target).write_bytes(data)
         return data
+    if elf_type != 1:  # ET_REL: a device object still needs linking.
+        raise RuntimeError("Ascend device compilation did not produce a CCE ELF executable or relocatable object")
+
+    # Reuse the pre-#3326 link recipe with the linker shipped beside Bisheng.
+    linker = Path(compiler).resolve().with_name("ld.lld")
+    if not linker.is_file():
+        fallback = shutil.which("ld.lld")
+        if not fallback:
+            raise RuntimeError(f"Cannot find the CCE linker beside Bisheng: {linker} or on PATH")
+        linker = Path(fallback)
+    _run_command(
+        [str(linker), *get_aibin_linker_options(), device_output, "-o", file_target],
+        code,
+        verbose,
+        "device link",
+    )
+    data = bytearray(Path(file_target).read_bytes())
+    if _device_elf_type(data) != 2:
+        raise RuntimeError("Ascend device link did not produce an executable CCE ELF")
+    return data

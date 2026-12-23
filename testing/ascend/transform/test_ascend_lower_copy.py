@@ -756,3 +756,19 @@ def test_sf_tail_source_fits_its_fractal_allocation(normalize):
     )
     (load,) = calls(after, "tl.ascend_load_ca_sf")
     _equal(load.args[4:8], [2, 2, 2, 2])
+
+
+@pytest.mark.parametrize("row,pitch,error", [(32, 4, None), (8, 4, "16-row alignment"), (32, 3, "l0_pitch must cover")])
+def test_fix_nonzero_row_uses_full_source_pitch(row, pitch, error):
+    src = tirx.decl_buffer((64, 64), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "bfloat16", name="dst", scope="shared")
+
+    def lower():
+        return _lower(src, dst, _region(src, [32, 64], [row, 0]), layouts={src: make_ascend_l0c_layout(src)}, l0_pitch=pitch, sub_blockid=1)
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            lower()
+    else:
+        (drain,) = calls(lower(), "tl.ascend_copy_matrix_cc_to_ub")
+        _equal([drain.args[1].args[2], drain.args[6]], [row * 16, pitch * 16])

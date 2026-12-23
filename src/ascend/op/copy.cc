@@ -704,8 +704,23 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
     // has a destination pitch different from the L0C source width.
     PrimExpr dst_row_stride = cast(DataType::Int(32), dst_row.stride);
 
-    CheckCompactL0Region(op.src, src_range, analyzer,
-                         "Ascend L0C->UB compact source");
+    // The layout maps a whole row stripe starting at r to r * 16 in L0C.
+    // A nonzero column would also require the dynamic pitch in the pointer.
+    const Range &row = src_range[src_range.size() - 2];
+    bool stripe = !analyzer->CanProveEqual(row->min, I(0));
+    if (!stripe) {
+      CheckCompactL0Region(op.src, src_range, analyzer,
+                           "Ascend L0C->UB compact source");
+    } else {
+      TVM_FFI_CHECK(
+          op.l0_pitch.defined() && !nz_output && op.dual_dst_ctl == 0 &&
+              analyzer->CanProveEqual(src_range.back()->min, I(0)) &&
+              analyzer->CanProve(row->min >= 0) &&
+              analyzer->CanProveEqual(floormod(row->min, I(16)), I(0)),
+          ValueError)
+          << "L0C->UB stripes require explicit l0_pitch, 16-row alignment "
+             "and zero column origin for a single ND destination";
+    }
     Optional<Layout> compact_src_layout =
         FindLayoutForBuffer(T.layout_map, op.src);
     ICHECK(compact_src_layout.defined() &&
@@ -722,7 +737,8 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       PrimExpr compact_pitch = op.l0_pitch.value();
       With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
       TVM_FFI_CHECK(
-          analyzer->CanProve(compact_src_region.outer1->extent <=
+          analyzer->CanProve(compact_src_region.outer1->min +
+                                 compact_src_region.outer1->extent <=
                              compact_pitch) &&
               analyzer->CanProve(compact_pitch <= info.outer1,
                                  arith::ProofStrength::kSymbolicBound),

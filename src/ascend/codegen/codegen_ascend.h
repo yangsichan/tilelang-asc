@@ -57,6 +57,8 @@ public:
   void PreFunctionBody(const PrimFunc &f) final;
 
 protected:
+  void EmitPreamble_(std::ostream &os) const final;
+
   // Scalarize vector math calls (like CUDA)
   void PrintCallExtern(Type ret_type, ffi::String global_symbol,
                        const ffi::Array<PrimExpr> &args, bool skip_first_arg,
@@ -110,6 +112,11 @@ private:
   int simdvf_helper_counter_{0};
   VFMode vf_mode_{VFMode::kNone};
 
+  bool has_distributed_{false};
+  bool inside_distributed_vector_{false};
+  bool EmitDistributed_(const CallNode *op, std::ostream &os);
+  std::unordered_map<const VarNode *, size_t> distributed_param_index_;
+
   bool has_gemm_l0_{false};
   bool has_gemm_l1_{false};
   bool has_gemm_l1_included_{false};
@@ -119,6 +126,7 @@ private:
   bool has_simd_inst_included_{false};
   bool has_gm_bypass_dcache_{false};
   bool has_gm_bypass_dcache_included_{false};
+  bool has_simt_math_included_{false};
   bool has_ascend_std_math_included_{false};
   bool has_philox_rng_{false};
   bool has_philox_rng_included_{false};

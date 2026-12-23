@@ -309,6 +309,37 @@ def copy(  # noqa: A001
     Returns:
         tirx.PrimExpr | tirx.Stmt: A handle to the copy operation.
     """
+    from . import _communication as comm
+    from .comm_rw import MappedRegion, mapped_copy
+
+    src_ref, dst_ref = comm._unwrap(src), comm._unwrap(dst)
+    if isinstance(src_ref, MappedRegion) or isinstance(dst_ref, MappedRegion):
+        if (
+            any(x is not None for x in (coalesced_width, l0_pitch, unit_flag_ctrl, sub_blockid, pad_value, annotations, loop_layout))
+            or transpose
+            or data_select
+        ):
+            raise ValueError("Mapped UB_MEM copies only accept l2_cache_ctrl")
+        if isinstance(src_ref, MappedRegion) and isinstance(dst_ref, MappedRegion):
+            raise ValueError("Mapped UB_MEM requires a local UB endpoint")
+        if isinstance(src_ref, MappedRegion):
+            return mapped_copy(src_ref, dst, read=True, l2_cache_ctrl=l2_cache_ctrl)
+        return mapped_copy(dst_ref, src, read=False, l2_cache_ctrl=l2_cache_ctrl)
+    if isinstance(src_ref, comm._Remote):
+        from .comm_rw import remote_copy
+
+        if (
+            any(
+                x is not None
+                for x in (coalesced_width, l0_pitch, l2_cache_ctrl, unit_flag_ctrl, sub_blockid, pad_value, annotations, loop_layout)
+            )
+            or transpose
+            or data_select
+        ):
+            raise ValueError("Remote MTE2 copy does not support copy hints")
+        return remote_copy(src, dst)
+    if isinstance(dst_ref, comm._Remote):
+        raise NotImplementedError("Remote MTE3 stores are not enabled")
     if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
         src_elems = prod(src.shape)
         dst_elems = prod(dst.shape)

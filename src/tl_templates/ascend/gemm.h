@@ -35,9 +35,11 @@
  *                     for NN matmul use dn2nz to transpose B during GM→L1)
  * \tparam InT         Input element type (bfloat16_t, half_t, etc.)
  * \tparam AccumT      Accumulator element type (deduced from cc_ptr)
+ * \tparam USE_PIPE_MUTEX  Use the default L0 mutex protocol; false uses full
+ *                        per-pipe barriers without the caller setup/drain.
  */
 template <int M, int K, int N, int TILE_K_SUB, bool TRANS_B, typename InT,
-          typename AccumT>
+          typename AccumT, bool USE_PIPE_MUTEX = true>
 __aicore__ inline void
 ascend_gemm_l1(__cc__ AccumT *cc_ptr, __cbuf__ InT *cbuf_a_ptr,
                __cbuf__ InT *cbuf_b_ptr, int clear_accum, int buf_offset = 0,
@@ -64,7 +66,8 @@ ascend_gemm_l1(__cc__ AccumT *cc_ptr, __cbuf__ InT *cbuf_a_ptr,
 
   for (int sk = 0; sk < SUB_K; ++sk) {
     // ASC_LOCK_BLOCK is the default lock mode; keep it explicit at call sites.
-    asc_lock(PIPE_MTE1, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
+    if constexpr (USE_PIPE_MUTEX)
+      asc_lock(PIPE_MTE1, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
     asc_copy_l12l0a((__ca__ InT *)(l0a + ((sk & 1) * L0A_STAGE)), cbuf_a_ptr, 0,
                     (sk * kStep), mStepA, kStep, mStepA, mStepA);
     if constexpr (TRANS_B) {
@@ -89,8 +92,12 @@ ascend_gemm_l1(__cc__ AccumT *cc_ptr, __cbuf__ InT *cbuf_a_ptr,
           kStep         // dstStride: mStep
       );
     }
-    asc_unlock(PIPE_MTE1, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
-    asc_lock(PIPE_M, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
+    if constexpr (USE_PIPE_MUTEX)
+      asc_unlock(PIPE_MTE1, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
+    else
+      asc_sync();
+    if constexpr (USE_PIPE_MUTEX)
+      asc_lock(PIPE_M, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
 
     bool is_first = (sk == 0);
     bool is_last = (sk == SUB_K - 1);
@@ -102,7 +109,10 @@ ascend_gemm_l1(__cc__ AccumT *cc_ptr, __cbuf__ InT *cbuf_a_ptr,
     asc_mmad(cc_ptr, (__ca__ InT *)(l0a + ((sk & 1) * L0A_STAGE)),
              (__cb__ InT *)(l0b + ((sk & 1) * L0B_STAGE)), M, TILE_K_SUB, N,
              uf_ctrl, true, false, clear_accum && is_first);
-    asc_unlock(PIPE_M, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
+    if constexpr (USE_PIPE_MUTEX)
+      asc_unlock(PIPE_M, buf_offset + (sk & 1), ASC_LOCK_BLOCK);
+    else
+      asc_sync();
   }
 }
 

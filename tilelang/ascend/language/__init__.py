@@ -67,6 +67,10 @@ from .tile_schedule import (  # noqa: F401
 )
 from .frame import Cube, CubeFrame, SimdVF, SimdVFFrame, SimtVF, SimtVFFrame, Vector, VectorFrame  # noqa: F401
 
+from .communication import *  # noqa: F401,F403
+from .communication import __all__ as _COMMUNICATION_ALL
+from .mc2 import *  # noqa: F401,F403
+from .mc2 import __all__ as _MC2_ALL
 from . import simd as simd  # noqa: F401 (exposed as T.simd.*)
 from . import vmi as vmi  # noqa: F401 (exposed as T.vmi.*)
 
@@ -135,6 +139,6 @@ _ASCEND_API_ALL = (
 )
 
 __tilelang_dialect__ = "ascend"
-__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_ASCEND_API_ALL, *_DMA_ALL, *_MODE_ALL, *_SYNC_ALL)))
+__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_ASCEND_API_ALL, *_DMA_ALL, *_MODE_ALL, *_SYNC_ALL, *_COMMUNICATION_ALL, *_MC2_ALL)))
 
-del _ASCEND_API_ALL, _COMMON_ALL, _DMA_ALL, _MODE_ALL, _SYNC_ALL
+del _ASCEND_API_ALL, _COMMON_ALL, _DMA_ALL, _MODE_ALL, _SYNC_ALL, _COMMUNICATION_ALL, _MC2_ALL

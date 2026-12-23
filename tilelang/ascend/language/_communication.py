@@ -1,0 +1,156 @@
+"""Shared mesh geometry, peer descriptors and region checks for AIV and MC2."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from math import prod
+
+from tvm import arith, ir, tirx
+from tvm.script import tirx as _T
+
+from tilelang.utils.language import to_buffer_region, to_tile_region
+
+_DATA_DTYPES = {"int32", "float32", "float16", "bfloat16"}
+
+
+@dataclass(frozen=True)
+class _Remote:
+    region: tirx.BufferRegion
+    peer: tirx.PrimExpr
+    is_signal: bool
+
+
+def _unwrap(value):
+    return value.value if isinstance(value, _T.meta_var) else value
+
+
+def _call(name, dtype, *args):
+    return tirx.Call(dtype, ir.Op.get("tl.distributed." + name), list(args))
+
+
+def rank():
+    """Logical rank in the active world."""
+    return _call("rank", "int32")
+
+
+def world_size():
+    """Number of ranks in the active world."""
+    return _call("world_size", "int32")
+
+
+@contextmanager
+def _mesh_kernel(mesh, blocks, launch, **kwargs):
+    """Prefix the unmodified local launch bindings with row-major rank coordinates."""
+    if not isinstance(mesh, tuple) or not 1 <= len(mesh) <= 2 or any(type(n) is not int or n <= 0 for n in mesh):
+        raise ValueError("mesh must be a tuple of one or two positive static extents")
+    if prod(mesh) > 2**31 - 1:
+        raise ValueError("mesh size exceeds int32 rank range")
+    if len(blocks) != 1 or type(blocks[0]) is not int or blocks[0] <= 0:
+        raise ValueError("A mesh launch requires one positive static grid extent")
+    _T.func_attr({"tl.distributed.mesh_shape": list(mesh)})
+    # Reuse the original launch with no mesh, including its block and sid bindings.
+    with launch(*blocks, **kwargs) as bindings:
+        r = rank()
+        coords = (r,) if len(mesh) == 1 else (r // mesh[1], r % mesh[1])
+        yield (*coords, *bindings)
+
+
+def _integer(value, dtype, name, lo, hi):
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a scalar integer")
+    if isinstance(value, int):
+        if not lo <= value <= hi:
+            raise ValueError(f"{name} is outside [{lo}, {hi}]")
+        if dtype == "uint64" and value >= 2**63:
+            return tirx.Cast("uint64", tirx.const(value - 2**64, "int64"))
+        return tirx.const(value, dtype)
+    if not isinstance(value, tirx.PrimExpr) or not str(value.dtype).startswith(("int", "uint")) or "x" in str(value.dtype):
+        raise TypeError(f"{name} must be a scalar integer")
+    value = arith.Analyzer().simplify(value)
+    if isinstance(value, tirx.IntImm) and not lo <= value.value <= hi:
+        raise ValueError(f"{name} is outside [{lo}, {hi}]")
+    if dtype == "int32" and value.dtype != "int32":
+        raise TypeError(f"{name} must be int32")
+    if dtype == "uint64" and str(value.dtype).startswith("int") and not isinstance(value, tirx.IntImm):
+        return tirx.call_intrin("uint64", tirx.op.Op.get("tl.ascend_checked_uint64"), value)
+    return value if value.dtype == dtype else tirx.Cast(dtype, value)
+
+
+def _region(value, *, signal, table=False):
+    r = to_buffer_region(value)
+    if r.buffer.scope() != "global":
+        raise ValueError("Communication requires a GM buffer")
+    dtype = str(r.buffer.dtype)
+    if (signal or table) and dtype != "uint64":
+        raise TypeError("A signal slot must be uint64" if signal else "An MC2 table must be uint64")
+    if not (signal or table) and dtype not in _DATA_DTYPES:
+        raise TypeError("Unsupported communication data type")
+    analyzer = arith.Analyzer()
+    for bound, dim in zip(r.region, r.buffer.shape):
+        if any(analyzer.can_prove(c) for c in (bound.min < 0, bound.extent < 0, bound.min + bound.extent > dim)):
+            raise ValueError("Communication slice is out of bounds")
+    stride = 1
+    for dim, actual in reversed(list(zip(r.buffer.shape, r.buffer.strides))):
+        if not analyzer.can_prove(actual == stride):
+            raise ValueError("Communication requires compact row-major GM storage")
+        stride *= dim
+    if signal:
+        if not all(analyzer.can_prove(b.extent == 1) for b in r.region):
+            raise ValueError("Expected exactly one uint64 signal slot")
+    else:
+        nonempty = not any(analyzer.can_prove(b.extent == 0) for b in r.region)
+        if nonempty:
+            outer_multi = False
+            for b, dim in zip(r.region, r.buffer.shape):
+                if outer_multi and not (analyzer.can_prove(b.min == 0) and analyzer.can_prove(b.extent == dim)):
+                    raise ValueError("Communication requires a contiguous GM tile")
+                outer_multi |= not analyzer.can_prove(b.extent <= 1)
+    return r
+
+
+def remote(region, *, peer, peer_offsets=None):
+    """Describe a peer region.
+
+    With peer_offsets, borrow an existing UB_MEM mapping (e.g. DeepGEMM).
+    The caller supplies a 1-D UB table of signed byte deltas from local GM
+    to each peer's corresponding GM base. The self entry must be zero.
+    The table and mapping must remain valid until all copies complete. The
+    caller owns the dynamic index bounds, 32-byte alignment, inter-rank
+    ordering and visibility. No mesh registration or signals are emitted.
+    Use compact 1-D uint8 slices for T.copy between GM and UB. T.atomic_store
+    accepts an aligned 8-byte control slot in the same mapping. Both
+    operations require a manually synchronized AIV schedule.
+    """
+    if peer_offsets is not None:
+        from .comm_rw import mapped_region
+
+        return mapped_region(region, peer, peer_offsets)
+    p = _integer(peer, "int32", "peer", 0, 2**31 - 1)
+    is_signal = str(to_buffer_region(region).buffer.dtype) == "uint64"
+    return _T.meta_var(_Remote(_region(region, signal=is_signal), p, is_signal))
+
+
+def _remote(value, *, signal):
+    value = _unwrap(value)
+    if not isinstance(value, _Remote) or value.is_signal != signal:
+        kind = "signal slot" if signal else "data region"
+        raise TypeError(f"Expected T.remote(...) describing a {kind}")
+    return value
+
+
+def _operand(ref, access):
+    return _call("remote", "handle", to_tile_region(ref.region, access), ref.peer)
+
+
+def _match(a, b):
+    if a.buffer.dtype != b.buffer.dtype:
+        raise TypeError("Transfer source and destination must have matching dtypes")
+    analyzer = arith.Analyzer()
+
+    def shape(r):
+        return [x.extent for x in r.region if not analyzer.can_prove(x.extent == 1)]
+
+    lhs, rhs = shape(a), shape(b)
+    if len(lhs) != len(rhs) or any(not analyzer.can_prove(x == y) for x, y in zip(lhs, rhs)):
+        raise ValueError("Transfer source and destination must have matching tile shapes")

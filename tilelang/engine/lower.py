@@ -187,6 +187,22 @@ def _lower_with_context_impl(
 ) -> CompiledArtifact:
     """Implementation executed inside the caller's analyzer context."""
 
+    if (
+        context.module.name == "ascend"
+        and isinstance(func_or_mod, tirx.PrimFunc)
+        and func_or_mod.attrs
+        and "tl.distributed.mesh_shape" in func_or_mod.attrs
+    ):
+        from tilelang.ascend.distributed.codegen import lower_distributed
+
+        return lower_distributed(
+            func_or_mod,
+            context,
+            runtime_only=runtime_only,
+            enable_host_codegen=enable_host_codegen,
+            enable_device_compile=enable_device_compile,
+        )
+
     host_mod, device_mod, params, target, target_host = lower_to_host_device_ir(
         func_or_mod,
         context,

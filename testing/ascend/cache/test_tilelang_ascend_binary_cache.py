@@ -78,6 +78,36 @@ def test_ascend_binary_cache_hit_skips_bisheng_compile(monkeypatch, tmp_path):
         assert (cache_file.parent / "metadata.json").is_file()
 
 
+def test_distributed_aibin_cache_hit_skips_bisheng_compile(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from examples.ascend.distributed.peer_add import pull_add
+    from tilelang.ascend import backend
+    from tilelang.ascend.kernel_cache import AscendTVMFFIKernelCache
+
+    _set_cache_dirs(monkeypatch, tmp_path)
+    cache = AscendTVMFFIKernelCache()
+    monkeypatch.setattr(cache, "_memory_cache", {})
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+    monkeypatch.setattr(backend.bisheng, "find_bisheng_path", lambda: str(tmp_path / "bin/bisheng"))
+    monkeypatch.setattr(backend.bisheng, "get_bisheng_version", lambda: "test compiler")
+    monkeypatch.setattr(backend.bisheng, "get_cann_version", lambda _: "9.2.1")
+    image = b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(46)
+    compile_device = Mock(return_value=bytearray(image))
+    monkeypatch.setattr(backend.bisheng, "compile_ascend", compile_device)
+
+    def build():
+        return tilelang.compile(pull_add, target="ascend", execution_backend="tvm_ffi")
+
+    # Force two host builds so the second one must hit the AIBIN cache.
+    monkeypatch.setattr(cache, "supports_disk_cache", False)
+    first = build()
+    cache._memory_cache.clear()
+    restored = build()
+    assert restored is not first and restored.artifact.communication == first.artifact.communication
+    compile_device.assert_called_once()
+
+
 def test_ascend_binary_cache_separates_bisheng_builds(monkeypatch, tmp_path):
     _set_cache_dirs(monkeypatch, tmp_path)
     from tilelang.ascend import backend as ascend_backend

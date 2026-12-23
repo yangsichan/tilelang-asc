@@ -108,6 +108,9 @@ class PassConfigKey(str, Enum):
     a host C/C++ compiler, including on Windows.
     """
 
+    TL_ASCEND_MC2_ENGINE = "tl.ascend.mc2_engine"
+    """Select the static MC2 code generator for distributed Ascend kernels (ccu or aicpu_ts)."""
+
     TL_DEVICE_COMPILE_FLAGS = "tl.device_compile_flags"
     """Additional device compiler flags passed to nvcc/NVRTC.
 

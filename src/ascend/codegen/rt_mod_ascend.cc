@@ -41,6 +41,10 @@ std::string AscendCodeGen(IRModule mod) {
         << "CodeGenTileLangAscend: Function must have "
            "calling_conv=kDeviceKernelLaunch "
         << "or be marked as a global function (tir.is_global_func=True)";
+    if (f->GetAttr<Integer>("tl.distributed.world_size")) {
+      ICHECK_EQ(mod->functions.size(), 1U)
+          << "Distributed JIT expects exactly one device kernel";
+    }
     cg.AddFunction(f);
   }
 

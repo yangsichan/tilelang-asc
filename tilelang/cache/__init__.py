@@ -13,7 +13,12 @@ from tilelang.jit.adapter.cython.kernel_cache import CythonKernelCache
 from tilelang.jit.adapter.nvrtc.kernel_cache import NVRTCKernelCache
 from tilelang.jit.adapter.torch.kernel_cache import TorchKernelCache
 from tilelang.jit.adapter.kernel_cache import TVMFFIKernelCache
-from tilelang.ascend.kernel_cache import AscendCythonKernelCache, AscendTVMFFIKernelCache, PTOTVMFFIKernelCache
+from tilelang.ascend.kernel_cache import (
+    AscendCythonKernelCache,
+    AscendMc2KernelCache,
+    AscendTVMFFIKernelCache,
+    PTOTVMFFIKernelCache,
+)
 
 if TYPE_CHECKING:
     from .kernel_cache import KernelCache
@@ -47,6 +52,7 @@ def _resolve_cache_dispatch(
     target_host: TargetLike | None,
     execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
     verbose: bool | None,
+    pass_configs=None,
 ):
     if target is None:
         target = env.get_default_target()
@@ -74,6 +80,8 @@ def _resolve_cache_dispatch(
             )
     # Dispatch on the resolved backend module rather than on the target kind.
     if context.module.name == "ascend":
+        if pass_configs and pass_configs.get("tl.ascend.mc2_engine") is not None:
+            return AscendMc2KernelCache(), context, verbose
         dispatch_map = _ascend_dispatch_map
     elif context.module.name == "pto":
         dispatch_map = _pto_dispatch_map
@@ -98,7 +106,7 @@ def cached(
     """
     Caches and reuses compiled kernels (using KernelCache class).
     """
-    cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
+    cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose, pass_configs)
     return cache.cached(
         func,
         out_idx,

@@ -16,6 +16,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 from . import transform as ascend_transform
 from .target import target_is_pto
+from .transform.distributed import add_launch_record, has_distributed_calls, prepare_distributed, preserves_order
 
 _MERGE_UB_ALIGNMENT = 32
 
@@ -58,6 +59,12 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
         mod = tilelang.transform.LetInline()(mod)
     mod = tilelang.transform.AddWrapperForSingleBufStore()(mod)
     mod = tilelang.transform.LegalizeNegativeIndex()(mod)
+    mod = prepare_distributed(mod)
+    # Preserve CommRW ordering and MC2 task dependencies. Unrelated local
+    # PrimFuncs in the same module can still use automatic scheduling.
+    has_ordered = any(preserves_order(func) for func in mod.functions.values() if isinstance(func, tirx.PrimFunc))
+    if has_ordered and target_is_pto(target):
+        raise ValueError("Ascend distributed kernels only support the AscendC pass pipeline")
     if should_enable_race_check(pass_ctx=pass_ctx):
         mod = tilelang.transform.VerifyParallelLoop()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)
@@ -111,19 +118,25 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = ascend_transform.AscendInsertOOBPadding()(mod)
 
     if auto_schedule_enabled:
-        mod = ascend_transform.NormalizeControlFlowForSchedule()(mod)
-        mod = ascend_transform.NormalizeConflictHints()(mod)
-        mod = ascend_transform.MaterializeScheduleUnits()(mod)
-        mod = ascend_transform.AssignCore()(mod)
-        mod = ascend_transform.AnnotateMultiBufferEligible()(mod)
-        mod = ascend_transform.EstimateLatency()(mod)
-        mod = ascend_transform.AutoSchedule()(mod)
-        mod = ascend_transform.PrepareMultiBuffer()(mod)
-        mod = ascend_transform.ResolveCore()(mod)
-        mod = ascend_transform.InsertSync()(mod)
-        mod = ascend_transform.MaterializeMultiBuffer()(mod)
-        mod = ascend_transform.LowerScheduledTIR()(mod)
-        mod = ascend_transform.RestoreWhileLoops()(mod)
+        sched = tirx.transform.Filter(lambda f: not preserves_order(f))(mod) if has_ordered else mod
+        sched = ascend_transform.NormalizeControlFlowForSchedule()(sched)
+        sched = ascend_transform.NormalizeConflictHints()(sched)
+        sched = ascend_transform.MaterializeScheduleUnits()(sched)
+        sched = ascend_transform.AssignCore()(sched)
+        sched = ascend_transform.AnnotateMultiBufferEligible()(sched)
+        sched = ascend_transform.EstimateLatency()(sched)
+        sched = ascend_transform.AutoSchedule()(sched)
+        sched = ascend_transform.PrepareMultiBuffer()(sched)
+        sched = ascend_transform.ResolveCore()(sched)
+        sched = ascend_transform.InsertSync()(sched)
+        sched = ascend_transform.MaterializeMultiBuffer()(sched)
+        sched = ascend_transform.LowerScheduledTIR()(sched)
+        sched = ascend_transform.RestoreWhileLoops()(sched)
+
+        if has_ordered:
+            mod.update(sched)
+        else:
+            mod = sched
 
     mod = tilelang.transform.Simplify()(mod)
 
@@ -192,6 +205,9 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     if not auto_schedule_enabled:
         mod = ascend_transform.InferBufferAliases()(mod)
+    elif has_ordered:
+        manual = tirx.transform.Filter(has_distributed_calls)(mod)
+        mod.update(ascend_transform.InferBufferAliases()(manual))
     mod = ascend_transform.MergeUBAllocations(
         align_bytes=_MERGE_UB_ALIGNMENT,
         disable_reuse=disable_reuse,
@@ -205,6 +221,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = ascend_transform.AscendThreadSync("shared")(mod)
     mod = ascend_transform.AscendThreadSync("shared.dyn")(mod)
     mod = tilelang.transform.MergeIfStmt()(mod)
+    if has_ordered:
+        mod = add_launch_record(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)
