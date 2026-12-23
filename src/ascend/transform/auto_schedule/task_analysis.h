@@ -270,6 +270,9 @@ private:
       ICHECK_EQ(op->args.size(), 3)
           << "ascend_cross_core_set_flag/wait_flag expects 3 arguments";
       Add(SpecialRegisterForCrossCorePipe(op->args[1]));
+      // A set and its wait can name different pipes. The shared write creates
+      // a WAW edge on overlapping cores even when flag IDs are dynamic.
+      Add(SpecialRegister::kCrossCoreSync);
     }
     StmtExprVisitor::VisitExpr_(op);
   }
