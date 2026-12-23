@@ -78,9 +78,8 @@ public:
         }
       }
     } else if (op->op.same_as(distributed_region)) {
-      // The Ascend P0 carrier retains the backing GM parameter and the access
-      // mask until device CodeGen. For signal wait, the mask also covers
-      // external writes by the peer, not a write issued by the waiting core.
+      // Ascend region descriptors retain the GM parameter and access mask
+      // until device CodeGen. For signal waits the mask includes peer writes.
       ICHECK_EQ(op->args.size(), 4U);
       const auto *buf = op->args[0].as<VarNode>();
       const auto *mask = op->args[3].as<IntImmNode>();

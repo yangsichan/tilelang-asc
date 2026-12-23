@@ -304,6 +304,9 @@ TVM_DLL const Op &ascend_copy_ubuf_to_gm();
 /*!
  * \brief Ascend DMA copy from GM to CBuf (L1).
  *
+ * ascend_copy_gm_to_cbuf(dst, src, tile_bytes, l2_cache_ctrl) copies one
+ * contiguous, pre-packed NZ panel without reformatting (Ascend backend).
+ *
  * ascend_copy_gm_to_cbuf(dst, src, sid, loop1_src_stride, l2_cache_ctrl,
  * n_value, d_value, loop4_src_stride, smallc0_en, transpose, dst_n_value,
  * physical_dtype)
@@ -456,6 +459,13 @@ TVM_DLL const Op &ascend_blockscaled_gemm_l1();
  * elsewhere.  The codegen emits tl::read_gm_bypass_dcache(ptr).
  */
 TVM_DLL const Op &ascend_read_gm_bypass_dcache();
+
+// Mutable control words must never be hoisted or commoned.
+TVM_DLL const Op &ascend_control_load();
+TVM_DLL const Op &ascend_control_store();
+TVM_DLL const Op &ascend_checked_uint64();
+TVM_DLL const Op &ascend_wait_control();
+TVM_DLL const Op &ascend_data_barrier();
 
 /*!
  * \brief Ascend scalar GM write bypassing dcache.

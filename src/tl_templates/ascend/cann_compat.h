@@ -103,6 +103,16 @@ copy_l0c2ub_9_1(__ubuf__ D *dst, __cc__ S *src, uint16_t n, uint16_t m,
 #endif
 
 template <typename... Args>
+__aicore__ inline void set_gm2l1_loop_size(Args... args) {
+  asc_set_gm2l1_loop_size(args...);
+}
+
+template <typename... Args>
+__aicore__ inline void copy_gm2l1_align(Args... args) {
+  asc_copy_gm2l1_align(args...);
+}
+
+template <typename... Args>
 __aicore__ inline void set_gm2l1_nz_para(Args... args) {
   if constexpr (TL_CANN_9_1 && !requires { asc_set_gm2l1_nz_para(args...); }) {
     asc_set_gm2l1_nz_para(pack_gm2l1_nz_para(args...));

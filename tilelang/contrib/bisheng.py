@@ -163,6 +163,11 @@ def get_bisheng_compile_options(
     return result
 
 
+def get_aibin_linker_options() -> list[str]:
+    """Return options used to turn relocatable code into executable ELF."""
+    return ["-static", "-m", "aicorelinux", "-Ttext", "0", "--no-mmap-output-file"]
+
+
 def _run_command(command: list[str], code: str, verbose: bool, stage: str) -> None:
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     output = py_str(proc.stdout)
@@ -185,7 +190,7 @@ def compile_ascend(
     path_target=None,
     verbose=False,
 ):
-    """Compile Ascend source code with the bisheng compiler.
+    """Compile Ascend source code into a linked executable ELF (aibin).
 
     Parameters
     ----------
@@ -245,9 +250,12 @@ def compile_ascend(
     # Reuse the pre-#3326 link recipe with the linker shipped beside Bisheng.
     linker = Path(compiler).resolve().with_name("ld.lld")
     if not linker.is_file():
-        raise RuntimeError(f"Cannot find the CCE linker beside Bisheng: {linker}")
+        fallback = shutil.which("ld.lld")
+        if not fallback:
+            raise RuntimeError(f"Cannot find the CCE linker beside Bisheng: {linker} or on PATH")
+        linker = Path(fallback)
     _run_command(
-        [str(linker), "-m", "aicorelinux", "-Ttext", "0", "--no-mmap-output-file", device_output, "-o", file_target],
+        [str(linker), *get_aibin_linker_options(), device_output, "-o", file_target],
         code,
         verbose,
         "device link",

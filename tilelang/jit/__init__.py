@@ -58,45 +58,29 @@ class _CallFormCache:
     """Memoize lazy no-tensor kernel factories by raw Python call form."""
 
     entries: dict[_CallFormKey, Kernel] = field(default_factory=dict)
-    last_args: tuple[Any, ...] | None = None
-    last_kwargs: dict[str, Any] | None = None
-    last_kernel: Kernel | object = _CALL_FORM_CACHE_MISS
 
     def clear(self) -> None:
         self.entries.clear()
-        self.last_args = None
-        self.last_kwargs = None
-        self.last_kernel = _CALL_FORM_CACHE_MISS
 
     def __len__(self) -> int:
         return len(self.entries)
 
-    def _matches_last(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
-        if self.last_args is None or self.last_kwargs is None:
-            return False
-        return args == self.last_args and kwargs == self.last_kwargs
-
-    def _remember(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
-        args, kwargs_items = call_form_key
-        self.last_args = args
-        self.last_kwargs = dict(kwargs_items)
-        self.last_kernel = kernel
-
     def lookup(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Kernel | object, _CallFormKey | None]:
-        # Validate even on a last-call hit: an unhashable value can compare equal
-        # to a previously cached hashable argument.
-        call_form_key = _make_jit_key((args, tuple(kwargs.items())))
-        if self._matches_last(args, kwargs):
-            return self.last_kernel, None
-
-        kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
+        # Let dict.get() hash the call-form key once; on TypeError, validate
+        # hashability so unhashable arguments report the standard error while
+        # preserving TypeErrors raised by a hashable key's __eq__.
+        call_form_key = (args, tuple(kwargs.items())) if kwargs else (args, ())
+        try:
+            kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
+        except TypeError:
+            _make_jit_key(call_form_key)
+            raise
         if kernel is not _CALL_FORM_CACHE_MISS:
-            self._remember(call_form_key, kernel)
-        return kernel, call_form_key
+            return kernel, None
+        return _CALL_FORM_CACHE_MISS, call_form_key
 
     def store(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
         self.entries[call_form_key] = kernel
-        self._remember(call_form_key, kernel)
 
 
 def _merge_func_compile_args(
@@ -133,7 +117,7 @@ def _merge_func_compile_args(
 def compile(
     func: PrimFunc[_KP, _T] = None,
     out_idx: list[int] | int | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None = None,
+    execution_backend: ExecutionBackend | None = None,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
     verbose: bool | None = None,
@@ -149,7 +133,7 @@ def compile(
         The TileLang TIR function to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -219,6 +203,7 @@ def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask
             config.target_host,
             config.execution_backend,
             config.verbose,
+            task.pass_configs,
         )
         return cache.compile_to_disk(
             task.func,
@@ -237,7 +222,7 @@ def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask
 def _par_compile_process(
     funcs: list[PrimFunc[_KP, _T]],
     out_idx: list[int] | int | None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None,
+    execution_backend: ExecutionBackend | None,
     target: TargetLike | None,
     target_host: TargetLike | None,
     verbose: bool | None,
@@ -258,8 +243,8 @@ def _par_compile_process(
         return []
 
     cache_dir = os.pathsep.join(env.get_cache_read_dirs())
-    cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
-    if cache is None or not cache.supports_disk_cache:
+    cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose, pass_configs)
+    if not cache.supports_disk_cache:
         raise ValueError(
             f'executor="process" does not support execution_backend="{backend_context.execution_backend.name}" '
             "because it does not persist kernels to the disk cache"
@@ -273,6 +258,8 @@ def _par_compile_process(
         try:
             fn_out_idx, fn_pass_configs, fn_compile_flags = _merge_func_compile_args(func, out_idx, pass_configs, compile_flags)
             normalized_pc = normalize_pass_configs(fn_pass_configs)
+            if normalized_pc.get("tl.ascend.mc2_engine") is not None:
+                raise ValueError('executor="process" requires persistent host executables, unavailable for MC2')
             key, cached_kernel = cache.lookup(
                 func=func,
                 out_idx=fn_out_idx,
@@ -356,7 +343,7 @@ def _par_compile_process(
 def par_compile(
     funcs: Iterable[PrimFunc[_KP, _T]],
     out_idx: list[int] | int | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None = None,
+    execution_backend: ExecutionBackend | None = None,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
     verbose: bool | None = None,
@@ -375,7 +362,7 @@ def par_compile(
         The TileLang TIR functions to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -550,7 +537,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
     """
 
     out_idx: list[int] | int | None
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None
+    execution_backend: ExecutionBackend | None
     target: TargetLike | None
     target_host: TargetLike | None
     verbose: bool | None
@@ -598,6 +585,8 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             else:
                 raise ValueError(f"Invalid function type: {type(self.func)}")
         assert isinstance(tir, PrimFunc), f"target function must be a PrimFunc but got {type(tir)}"
+        if self.mode == "eager" and tir.attrs and "tl.distributed.mesh_shape" in tir.attrs:
+            raise ValueError("Distributed JIT requires a lazy function returning a PrimFunc")
         return tir
 
     def _infer_jit_mode(self, *args: _P.args, **kwargs: _P.kwargs) -> Literal["lazy", "eager"]:
@@ -616,16 +605,11 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         return "lazy" if is_lazy_style else "eager"
 
     def initialize_jit_mode(self, *args: _P.args, **kwargs: _P.kwargs) -> Literal["lazy", "eager"]:
-        mode = self._infer_jit_mode(*args, **kwargs) if self.mode == "auto" else self.mode
-        if mode == "eager":
-            from tilelang import env
-
-            if (self.execution_backend or env.get_default_execution_backend()).lower() == "jetty":
-                raise ValueError("Jetty JIT requires a lazy factory returning a PrimFunc. Submit the result with dist.launch().")
-            if self.out_idx is not None:
-                raise ValueError("out_idx is only supported in lazy mode. In eager mode, use T.empty() to declare output tensors instead.")
-        self.mode = mode
-        self.func.set_mode(mode)
+        if self.mode == "auto":
+            self.mode = self._infer_jit_mode(*args, **kwargs)
+        self.func.set_mode(self.mode)
+        if self.mode == "eager" and self.out_idx is not None:
+            raise ValueError("out_idx is only supported in lazy mode. In eager mode, use T.empty() to declare output tensors instead.")
         return self.mode
 
     def par_compile(
@@ -766,7 +750,8 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
 
         # infer mode early, before argument resolution needs it
         if self.mode == "auto":
-            self.initialize_jit_mode(*args, **kwargs)
+            self.mode = self._infer_jit_mode(*args, **kwargs)
+            self.func.set_mode(self.mode)
 
         call_form_key = None
         if self.is_lazy_mode() and self._can_use_call_form_cache(has_tune_params):
@@ -796,7 +781,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             return kernel
 
 
-ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"]
+ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"]
 
 
 @overload
@@ -850,9 +835,6 @@ def jit(
         Host target for cross-compilation.
     execution_backend : ExecutionBackend | None
         Backend for kernel execution.
-        With `target="ascend"`, select `"jetty"` for a distributed kernel built
-        from a lazy PrimFunc factory. Submit its registered windows with
-        `tilelang.ascend.distributed.launch(kernel, *windows, ctx=ctx)`.
     verbose : bool | None
         Enable verbose compilation output.
     pass_configs : dict[str, Any] | None

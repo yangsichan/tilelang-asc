@@ -1,98 +1,78 @@
-"""Standalone, single-process CANN Host runtime for AOT Pull kernels."""
+"""Standalone, single-process CANN Host runtime for distributed JIT kernels."""
 
 from __future__ import annotations
 
 import ctypes as C
-import hashlib
-import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import prod
 from pathlib import Path
 from threading import RLock
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import numpy as np
 
-from ._host_library import host_library_path
-
-_P, _I, _U, _Q, _S = C.c_void_p, C.c_int32, C.c_uint32, C.c_uint64, C.c_size_t
-_OUT = C.POINTER(_P)
-_MAX = 16
-_ALIGN = 32
-_DTYPES = {"float32", "int32"}
-# Checked against the CANN 9.1 acl_rt.h ABI.
-_CUBE_CORES, _VECTOR_CORES = 102, 201
-_NORMAL_ONLY, _HOST_TO_DEVICE, _DEVICE_TO_HOST = 2, 1, 2
-
-
-def _bind(lib, name, *types):
-    fn = getattr(lib, name)
-    fn.argtypes = types
-    fn.restype = _I
-
-    def call(*args):
-        status = fn(*args)
-        if status:
-            raise RuntimeError(f"{name} failed (status {status})")
-
-    return call
+from ._aiv_runtime import _check_lanes, _ctp_bytes, _validate_channels, _write_ctp, _write_rank_record
+from ._kernel import _DTYPES, AivCommKernel, Mc2Kernel
+from ._mc2_agreement import check_agreement
+from ._mc2_runtime import _MC2_PREFIX, _mc2_extra, _scalar, _submit_rank, _write_mc2_record
+from ._mc2_service import ENGINES, Mc2Service
+from ._runtime import (
+    _ALIGN,
+    _CUBE_CORES,
+    _DEVICE_TO_HOST,
+    _HOST_TO_DEVICE,
+    _I,
+    _NORMAL_ONLY,
+    _P,
+    _U,
+    _VECTOR_CORES,
+    _Native,
+    _check_blocks,
+    _geometry,
+)
 
 
-class _Native:
-    def __init__(self, library):
-        shim = C.CDLL(host_library_path(library))
-        acl, hccl = C.CDLL("libascendcl.so"), C.CDLL("libhccl.so")
-        for short, name, types in (
-            ("init", "aclInit", (_P,)),
-            ("finalize", "aclFinalize", ()),
-            ("device", "aclrtSetDevice", (_I,)),
-            ("physical", "aclrtGetPhyDevIdByUserDevId", (_I, C.POINTER(_I))),
-            ("capacity", "aclrtGetDeviceInfo", (_I, _I, C.POINTER(C.c_int64))),
-            ("stream", "aclrtCreateStream", (_OUT,)),
-            ("destroy_stream", "aclrtDestroyStream", (_P,)),
-            ("sync", "aclrtSynchronizeStreamWithTimeout", (_P, _I)),
-            ("alloc", "aclrtMalloc", (_OUT, _S, _I)),
-            ("free", "aclrtFree", (_P,)),
-            ("copy", "aclrtMemcpy", (_P, _S, _P, _S, _I)),
-            ("load", "aclrtBinaryLoadFromData", (_P, _S, _P, _OUT)),
-            ("unload", "aclrtBinaryUnLoad", (_P,)),
-            ("function", "aclrtBinaryGetFunction", (_P, C.c_char_p, _OUT)),
-            ("submit", "aclrtLaunchKernelWithHostArgs", (_P, _U, _P, _P, _P, _S, _P, _S)),
-        ):
-            setattr(self, short, _bind(acl, name, *types))
-        self.comm_init = _bind(hccl, "HcclCommInitAll", _U, C.POINTER(_I), _OUT)
-        self.comm_destroy = _bind(hccl, "HcclCommDestroy", _P)
-        self.rank = _bind(hccl, "HcclGetRankId", _P, C.POINTER(_U))
-        self.size = _bind(hccl, "HcclGetRankSize", _P, C.POINTER(_U))
-        self._windows = shim.tl_mesh_windows
-        self._windows.argtypes = (_P, _I, _I, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q), _P, _S)
-        self._windows.restype = _I
-        self.write_record = _bind(shim, "tl_mesh_write_record", _P, _I, _I, _S, C.POINTER(_Q), C.POINTER(_Q), C.POINTER(_Q))
-        shim.tl_mesh_record_size.argtypes = ()
-        shim.tl_mesh_record_size.restype = _S
-        self.record_size = shim.tl_mesh_record_size()
+@dataclass(frozen=True, kw_only=True)
+class InitConfig:
+    """Protocols and resources allocated by a standalone mesh."""
 
-    def windows(self, comm, rank, size):
-        local, capacity, peers = _Q(), _Q(), (_Q * size)()
-        error = C.create_string_buffer(512)
-        if self._windows(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error)):
-            raise RuntimeError(f"rank {rank}: {error.value.decode(errors='replace')}")
-        return local.value, capacity.value, tuple(peers)
+    protocols: tuple[str, ...]
+    lanes: int = 1
+    comm_ub_bytes: int = 512
+    arena_bytes: int | None = None
+    timeout_ms: int = 15000
+    library: str | Path | None = None
+    mc2_engine: str | None = None
+
+    def validate_mesh(self):
+        if self.mc2_engine is not None and self.mc2_engine not in ENGINES:
+            raise ValueError("Expected mc2_engine='ccu' or 'aicpu_ts'")
+        if self.protocols not in (("ub_mem",), ("ub_ctp",), ("ub_mem", "ub_ctp")):
+            raise ValueError("Expected protocols containing ub_mem, ub_ctp or both")
+        if type(self.lanes) is not int or not 1 <= self.lanes <= 32 or (self.lanes > 1 and "ub_ctp" not in self.protocols):
+            raise ValueError("Expected 1..32 lanes per UB_CTP peer, or 1 for UB_MEM alone")
+        if self.comm_ub_bytes != 512:
+            raise NotImplementedError("CommRW requires a 512-byte workspace per issuer")
+        if self.arena_bytes is not None and (type(self.arena_bytes) is not int or self.arena_bytes <= 0 or self.arena_bytes % 64):
+            raise ValueError("arena_bytes must be a positive multiple of 64")
+        if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:
+            raise ValueError("Invalid stream timeout")
 
 
 @dataclass(frozen=True, eq=False)
 class MeshBuffer:
     """Rank-ordered device allocations. No borrowed tensor outlives the mesh."""
 
-    _mesh: Mesh
+    _mesh: MeshContext
     shape: tuple[int, ...]
     dtype: str
     _pointers: tuple[int, ...]
     _offset: int | None
+    _signal: bool = False
 
     @property
     def nbytes(self):
-        return prod(self.shape) * 4
+        return prod(self.shape) * np.dtype(self.dtype).itemsize
 
     def copy_from(self, rank, array):
         """Synchronously publish one rank's contiguous CPU NumPy array."""
@@ -105,39 +85,14 @@ class MeshBuffer:
         return array
 
 
-@dataclass(frozen=True, eq=False)
-class MeshKernel:
-    symbol: str
-    mesh_shape: tuple[int, ...]
-    blocks: int
-    device_params: tuple[str, ...]
-    region_params: tuple[int, ...]
-    _binary: bytes = field(repr=False)
-    # (name, shape, dtype) triples in original DSL parameter order.
-    _parameters: tuple
-    _remote: frozenset[str]
-    _mixed: bool
-
-
 @dataclass(eq=False)
 class MeshWork:
-    _mesh: Mesh
+    _mesh: MeshContext
     _done: bool = False
     _error: Exception | None = None
 
 
-def _geometry(devices, mesh_shape):
-    devices, shape = tuple(devices), tuple(mesh_shape)
-    if not 2 <= len(devices) <= _MAX or any(type(d) is not int or not 0 <= d < 2**31 for d in devices):
-        raise ValueError("Expected 2 to 16 nonnegative device IDs")
-    if len(set(devices)) != len(devices):
-        raise ValueError("Duplicate device ID")
-    if not 1 <= len(shape) <= 2 or any(type(d) is not int or d < 1 for d in shape) or prod(shape) != len(devices):
-        raise ValueError("Mesh shape must match the device list")
-    return devices, shape
-
-
-class Mesh:
+class MeshContext:
     """One standalone ACL process, ordered devices and one private stream per rank."""
 
     def __init__(self, devices, mesh_shape, native):
@@ -150,8 +105,50 @@ class Mesh:
         self._kernels = {}
         self._loaded = []
         self._streams, self._comms = [], []
+        self._workers = ()
+        self._mc2_comms = []
+        self._services = {}
         self._initialized = self._closed = self._poisoned = False
         self._work = None
+
+    def _per_rank(self, fn):
+        # CANN caches the current HCCL device per thread. Reusing a worker
+        # across devices can select another rank's registered CCU program.
+        if not self._workers:
+            self._workers = tuple(ThreadPoolExecutor(1, initializer=self._n.device, initargs=(dev,)) for dev in self.devices)
+        futures = [worker.submit(fn, rank) for rank, worker in enumerate(self._workers)]
+        wait(futures)  # Account for every partially initialized rank on error.
+        return tuple(f.result() for f in futures)
+
+    def _init_group(self, handles, engine):
+        n, size = self._n, len(self.devices)
+        n.device(self.devices[0])
+        comms = (_P * size)()
+        try:
+            if engine is None:
+                n.comm_init(size, (_I * size)(*self.devices), comms)
+            else:
+                init = n.configured_group(ENGINES[engine])
+
+                def init_rank(rank):
+                    out = _P()
+                    try:
+                        init(size, rank, C.byref(out))
+                    finally:
+                        comms[rank] = out.value
+
+                self._per_rank(init_rank)
+        finally:
+            handles.extend((d, c) for d, c in zip(self.devices, comms) if c)
+        if len(handles) != size:
+            raise RuntimeError("HCCL did not return a communicator for every device")
+        for rank, (dev, comm) in enumerate(handles):
+            n.device(dev)
+            got_rank, got_size = _U(), _U()
+            n.rank(comm, C.byref(got_rank))
+            n.size(comm, C.byref(got_size))
+            if (got_rank.value, got_size.value) != (rank, size):
+                raise RuntimeError("HCCL rank order does not match mesh order")
 
     def _start(self):
         n, size = self._n, len(self.devices)
@@ -164,22 +161,12 @@ class Mesh:
             if out.value in physical:
                 raise ValueError("Duplicate physical device")
             physical.add(out.value)
-        n.device(self.devices[0])
-        comms = (_P * size)()
-        try:
-            n.comm_init(size, (_I * size)(*self.devices), comms)
-        finally:
-            self._comms = [(d, c) for d, c in zip(self.devices, comms) if c]
-        if len(self._comms) != size:
-            raise RuntimeError("HCCL did not return a communicator for every device")
+        # AllToAllVWrite addresses this group's registered window directly.
+        self._ccu_window = self.mc2_engine == "ccu"
+        self._init_group(self._comms, "ccu" if self._ccu_window else None)
         limits = []
-        for rank, (dev, comm) in enumerate(self._comms):
+        for dev in self.devices:
             n.device(dev)
-            got_rank, got_size = _U(), _U()
-            n.rank(comm, C.byref(got_rank))
-            n.size(comm, C.byref(got_size))
-            if (got_rank.value, got_size.value) != (rank, size):
-                raise RuntimeError("HCCL rank order does not match mesh order")
             cube, vec, stream = C.c_int64(), C.c_int64(), _P()
             n.capacity(dev, _CUBE_CORES, C.byref(cube))
             n.capacity(dev, _VECTOR_CORES, C.byref(vec))
@@ -191,14 +178,72 @@ class Mesh:
         def connect(rank):
             dev, comm = self._comms[rank]
             n.device(dev)
-            return n.windows(comm, rank, size)
+            if "ub_mem" in self.protocols:
+                mem = n.windows(comm, rank, size)
+            if "ub_ctp" not in self.protocols:
+                return mem
+            ctp = n.ctp_windows(comm, rank, size, self.lanes)
+            _validate_channels(n, ctp[3], rank, size, self.lanes)
+            if "ub_mem" not in self.protocols:
+                return ctp
+            if mem[0] != ctp[0]:
+                raise RuntimeError("CTP and MEM did not map the same local HCCL buffer")
+            return mem[0], min(mem[1], ctp[1]), mem[2], ctp[3], ctp[2]
 
-        with ThreadPoolExecutor(max_workers=size) as pool:
-            self._windows = tuple(pool.map(connect, range(size)))
-        for rank, (local, cap, peers) in enumerate(self._windows):
+        if self._workers:
+            self._windows = self._per_rank(connect)
+        else:
+            with ThreadPoolExecutor(max_workers=size) as pool:
+                self._windows = tuple(pool.map(connect, range(size)))
+        for rank, (local, cap, peers, *_) in enumerate(self._windows):
+            if "ub_ctp" in self.protocols:
+                handles = self._windows[rank][3]
+                bases = self._windows[rank][-1] if len(self._windows[rank]) == 5 else peers
+                if any(not handles[i] or not bases[i] or bases[i] % _ALIGN for i in range(size) if i != rank):
+                    raise RuntimeError(f"rank {rank}: invalid CTP handle or address")
             if cap < _ALIGN or not local or local % _ALIGN or any(p == 0 or p % _ALIGN for i, p in enumerate(peers) if i != rank):
-                raise RuntimeError(f"rank {rank}: invalid UB_MEM window address or capacity")
-        self._records = tuple(self._allocate(dev, n.record_size) for dev in self.devices)
+                raise RuntimeError(f"rank {rank}: invalid mesh window address or capacity")
+        capacity = min(w[1] for w in self._windows)
+        if self._arena_bytes is None:
+            self._arena_bytes = capacity
+        elif self._arena_bytes > capacity:
+            raise MemoryError("Requested arena exceeds HCCL window capacity")
+        suffix = _ctp_bytes(size, self.lanes) if "ub_ctp" in self.protocols else 0
+        self._record_bytes = n.record_size(size) + suffix
+        self._records = self._allocate_records(mc2=self.mc2_engine is not None)
+
+    def _allocate_records(self, *, mc2):
+        # A mesh has one outstanding launch. The same mesh table can serve
+        # both ABIs with an optional MC2 header and per-block counters.
+        extra = _mc2_extra(32, len(self.devices), 8 if self._ccu_window else 0) if mc2 else 0
+        records = tuple(self._allocate(dev, self._record_bytes + extra) for dev in self.devices)
+        if mc2:
+            records = tuple(p + _MC2_PREFIX for p in records)
+        if "ub_ctp" in self.protocols:
+            for dev, ptr, window in zip(self.devices, records, self._windows):
+                self._n.device(dev)
+                _write_ctp(self._n, ptr, window[3], window[-1] if len(window) == 5 else window[2], window[0])
+        return records
+
+    def _collective(self, kernel):
+        if self.mc2_engine is None:
+            self.mc2_engine = kernel.source.backend.removeprefix("mc2_")
+            self._records = self._allocate_records(mc2=True)
+        window = bool(kernel.write_tasks)
+        if not window and not self._mc2_comms:
+            # Both CCU and AICPU_TS can use HCCL's registered buffer for
+            # scratch. Ordinary collectives must preserve all live AIV windows.
+            self._init_group(self._mc2_comms, self.mc2_engine)
+
+        def prepare(rank):
+            key = (rank, window)
+            if key not in self._services:
+                _, comm = (self._comms if window else self._mc2_comms)[rank]
+                self._services[key] = Mc2Service(self._n, comm, self.mc2_engine, self._streams[rank][1])
+            return self._services[key].prepare(kernel.source)
+
+        # HcclAllocComResourceByTiling can rendezvous with the other ranks.
+        return self._per_rank(prepare)
 
     def _require(self, *, idle=False):
         if self._closed or self._poisoned:
@@ -213,30 +258,38 @@ class Mesh:
         self._allocations.append((dev, out.value))
         return out.value
 
-    def _buffer(self, shape, dtype, *, shared):
+    def _buffer(self, shape, dtype, *, shared, signal=False):
         with self._lock:
             self._require(idle=True)
             shape = tuple(shape)
             if not shape or any(type(i) is not int or i < 1 for i in shape):
                 raise ValueError("Expected a positive static buffer shape")
+            if str(dtype) == "bfloat16":
+                try:
+                    import ml_dtypes
+                except ImportError as exc:
+                    raise RuntimeError("Mesh bfloat16 buffers require ml_dtypes") from exc
+                dtype = ml_dtypes.bfloat16
             dtype = np.dtype(dtype).name
             if dtype not in _DTYPES:
-                raise TypeError("Mesh P0 supports float32 and int32 buffers")
-            nbytes = prod(shape) * 4
+                raise TypeError("Unsupported mesh dtype")
+            nbytes = prod(shape) * np.dtype(dtype).itemsize
             if nbytes > 2**63 - 1:
                 raise OverflowError("Mesh buffer too large")
             if shared:
-                aligned = (nbytes + _ALIGN - 1) // _ALIGN * _ALIGN
+                # Do not let a small signal share a cache line with a payload.
+                align = 64 if "ub_ctp" in self.protocols else _ALIGN
+                aligned = (nbytes + align - 1) // align * align
                 # Deterministic first-fit arena; same offset in every rank's window.
                 cursor = 0
                 for off, occupied in sorted(self._arena.values()):
                     if cursor + aligned <= off:
                         break
                     cursor = off + occupied
-                if cursor + aligned > min(w[1] for w in self._windows):
+                if cursor + aligned > self._arena_bytes:
                     raise MemoryError("Insufficient HCCL buffer capacity for this mesh window")
                 pointers = tuple(w[0] + cursor for w in self._windows)
-                buf = MeshBuffer(self, shape, dtype, pointers, cursor)
+                buf = MeshBuffer(self, shape, dtype, pointers, cursor, signal)
                 self._arena[buf] = (cursor, aligned)
             else:
                 start = len(self._allocations)
@@ -275,15 +328,19 @@ class Mesh:
     def _prepare(self, kernel):
         if kernel in self._kernels:
             return self._kernels[kernel]
+        if not isinstance(kernel, Mc2Kernel):
+            # Keep the generated host callable alive while its work is in flight.
+            self._kernels[kernel] = None
+            return None
         handles = []
-        blob = C.create_string_buffer(kernel._binary)
+        blob = C.create_string_buffer(kernel.binary)
         for dev in self.devices:
             self._n.device(dev)
             bin_handle, fn = _P(), _P()
-            self._n.load(blob, len(kernel._binary), None, C.byref(bin_handle))
+            self._n.load(blob, len(kernel.binary), None, C.byref(bin_handle))
             # Keep partial loads visible to finalize if function lookup fails.
             self._loaded.append((dev, bin_handle.value))
-            self._n.function(bin_handle, kernel.symbol.encode(), C.byref(fn))
+            self._n.function(bin_handle, kernel.source.symbol.encode(), C.byref(fn))
             handles.append(fn.value)
         self._kernels[kernel] = tuple(handles)
         return self._kernels[kernel]
@@ -291,17 +348,24 @@ class Mesh:
     def _launch(self, kernel, args):
         with self._lock:
             self._require(idle=True)
-            if not isinstance(kernel, MeshKernel):
-                raise TypeError("Expected a kernel from dist.compile_mesh")
-            spec = kernel
-            if spec.mesh_shape != self.shape:
+            if not isinstance(kernel, AivCommKernel):
+                raise TypeError("Expected an AivCommKernel")
+            mc2 = isinstance(kernel, Mc2Kernel)
+            if mc2 and self.mc2_engine is not None and kernel.source.backend != "mc2_" + self.mc2_engine:
+                raise ValueError("MC2 kernel and mesh require the same engine")
+            if not set(kernel.protocols).issubset(self.protocols):
+                raise ValueError("Mesh missing required protocols")
+            if kernel.mesh_shape != self.shape:
                 raise ValueError("Compiled mesh shape does not match runtime mesh")
-            if any(spec.blocks > (min(cube, vec // 2) if kernel._mixed else vec) for cube, vec in self._limits):
-                raise ValueError("Compiled local block count exceeds mesh device capacity")
+            _check_lanes(kernel, self)
+            _check_blocks(kernel.blocks, kernel._mixed, self._limits)
             if len(args) != len(kernel._parameters):
                 raise ValueError("Wrong number of kernel arguments")
             bindings = {}
             for (name, shape, dtype), buf in zip(kernel._parameters, args):
+                if not shape:
+                    bindings[name] = _scalar(buf, dtype)
+                    continue
                 if not isinstance(buf, MeshBuffer) or buf not in self._resources:
                     raise ValueError(f"{name}: expected a live allocation from this mesh")
                 if buf.shape != shape or buf.dtype != dtype:
@@ -309,30 +373,55 @@ class Mesh:
                 if name in kernel._remote and buf._offset is None:
                     raise ValueError(f"{name}: remote input requires dist.alloc_window")
                 bindings[name] = buf
-            if len(set(args)) != len(args):
-                raise ValueError("Aliased arguments are not supported by this P0 launcher")
+            buffers = [b for b in args if isinstance(b, MeshBuffer)]
+            if len(set(buffers)) != len(buffers):
+                raise ValueError("Aliased arguments are not supported by the mesh launcher")
             size = len(self.devices)
-            order = tuple(bindings[name] for name in spec.device_params)
-            count = len(order)
+            order = tuple(bindings[name] for name in kernel.device_params)
+            if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in kernel.window_params):
+                raise ValueError("CTP communication regions require registered windows")
+            if any(not order[i]._signal for i in kernel._signals):
+                raise ValueError("Window waits, samples and notifications require dist.alloc_window(..., signal=True)")
+            if any(order[i]._signal for i in kernel._zeros):
+                raise ValueError("Signal epochs must be nonzero. Use signal=False for ordinary control values")
+            if mc2:
+                if kernel.write_tasks and not self._ccu_window:
+                    raise ValueError("Configure InitConfig(mc2_engine='ccu') before allocating the MC2 receive window")
+                if kernel.write_tasks and kernel.write_tasks != len(kernel.source.plan):
+                    raise ValueError("Launch MC2 window writes separately from collectives that use the receive window for scratch")
+                check_agreement(self, kernel.source, order)
             work = MeshWork(self)
             try:
                 fns = self._prepare(kernel)
+                plans = self._collective(kernel) if mc2 else None
+                # The AIV host wrapper reorders DSL arguments. MC2 submits the device ABI directly.
+                launch_args = order if mc2 else args
+                arguments = []
                 for rank, (dev, _) in enumerate(self._streams):
                     self._n.device(dev)
-                    locals_, bytes_, peers = (_Q * count)(), (_Q * count)(), (_Q * (count * size))()
-                    for i in spec.region_params:
+                    regions = []
+                    for i in kernel.window_params:
                         buf = order[i]
-                        locals_[i], bytes_[i] = buf._pointers[rank], buf.nbytes
-                        if spec.device_params[i] in kernel._remote:
-                            for peer, base in enumerate(self._windows[rank][2]):
-                                if peer != rank:
-                                    peers[i * size + peer] = base + buf._offset
-                    self._n.write_record(self._records[rank], rank, size, count, locals_, bytes_, peers)
+                        mapped = ()
+                        if kernel.device_params[i] in kernel._remote:
+                            mapped = tuple(base + buf._offset for base in self._windows[rank][2])
+                        regions.append((i, buf._pointers[rank], buf.nbytes, mapped, buf._signal))
+                    _write_rank_record(self._n, self._records[rank], kernel, rank, size, regions)
+                    pointers = tuple(b._pointers[rank] if isinstance(b, MeshBuffer) else b for b in launch_args)
+                    record = self._records[rank]
+                    if mc2:
+                        record -= _MC2_PREFIX
+                        _write_mc2_record(self._n, record, self._record_bytes, kernel, pointers, *plans[rank])
+                    arguments.append((pointers, record))
                 self._work = work
                 for rank, (dev, stream) in enumerate(self._streams):
                     self._n.device(dev)
-                    values = (_P * (count + 1))(*(b._pointers[rank] for b in order), self._records[rank])
-                    self._n.submit(fns[rank], spec.blocks, stream, None, values, C.sizeof(values), None, 0)
+                    if mc2:
+                        service = self._services[rank, bool(kernel.write_tasks)]
+                        self._workers[rank].submit(service.start, plans[rank][0]).result()
+                        _submit_rank(self._n, fns[rank], kernel.blocks, stream, *arguments[rank], kernel.scalar_types)
+                    else:
+                        kernel.invoke(dev, stream, *arguments[rank])
             except Exception as exc:
                 self._poisoned = True
                 work._error = exc
@@ -341,10 +430,14 @@ class Mesh:
 
     def _sync(self):
         failures = []
-        for dev, stream in self._streams:
+        for rank, (dev, stream) in enumerate(self._streams):
             try:
                 self._n.device(dev)
-                self._n.sync(stream, 10000)
+                self._n.sync(stream, self._timeout_ms)
+                for window in (False, True):
+                    service = self._services.get((rank, window))
+                    if service is not None:
+                        service.sync(self._timeout_ms)
             except Exception as exc:
                 failures.append(exc)
         if failures:
@@ -401,10 +494,22 @@ class Mesh:
             if self._work is not None:
                 self._work._done = True
                 self._work = None
+            for (rank, _), service in self._services.items():
+                self._n.device(self.devices[rank])
+                service.close()
+            self._services.clear()
+            for worker in self._workers:
+                worker.shutdown()
+            self._workers = ()
+            while self._loaded:
+                dev, handle = self._loaded[-1]
+                self._n.device(dev)
+                self._n.unload(handle)
+                self._loaded.pop()
             for bucket, release in (
-                (self._loaded, self._n.unload),
                 (self._allocations, self._n.free),
                 (self._streams, self._n.destroy_stream),
+                (self._mc2_comms, self._n.comm_destroy),
                 (self._comms, self._n.comm_destroy),
             ):
                 while bucket:
@@ -428,153 +533,45 @@ _owner_lock = RLock()
 def require_no_standalone_mesh():
     with _owner_lock:
         if _owner is not None:
-            raise RuntimeError("Finalize the standalone mesh before initializing a legacy world")
+            raise RuntimeError("Finalize the standalone mesh before initializing a HCCL world")
 
 
-def init_mesh(devices, mesh_shape, *, library=None):
+def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), lanes=1, arena_bytes=None, timeout_ms=10000, mc2_engine=None):
     """Start one experimental standalone mesh. Do not mix with another ACL owner."""
     global _owner
     with _owner_lock:
         if _owner is not None:
             raise RuntimeError("A standalone mesh is already active in this process")
         devices, shape = _geometry(devices, mesh_shape)
-        mesh = Mesh(devices, shape, _Native(library))
-        _owner = mesh
+        protocols = tuple(protocols)
+        if not protocols or not set(protocols) <= {"ub_mem", "ub_ctp"}:
+            raise ValueError("Expected ub_mem and/or ub_ctp")
+        ctx = MeshContext(devices, shape, _Native(library))
+        ctx.protocols = protocols
+        ctx.mc2_engine = mc2_engine
+        ctx.lanes = lanes
+        ctx._arena_bytes = arena_bytes
+        ctx._timeout_ms = timeout_ms
+        _owner = ctx
         try:
-            mesh._start()
+            ctx._start()
         except Exception:
             try:
-                mesh._finalize()
+                ctx._finalize()
             except Exception as cleanup:
                 raise RuntimeError("Mesh initialization and cleanup failed; restart this process") from cleanup
             _owner = None
             raise
-        return mesh
+        return ctx
 
 
-def finalize_mesh(mesh):
+def finalize_mesh(ctx):
     global _owner
     with _owner_lock:
-        if not isinstance(mesh, Mesh):
-            raise TypeError("Expected a mesh from dist.init_mesh")
-        if mesh is not _owner and not mesh._closed:
+        if not isinstance(ctx, MeshContext):
+            raise TypeError("Expected a MeshContext from dist.init_mesh")
+        if ctx is not _owner and not ctx._closed:
             raise ValueError("Mesh is not owned by this runtime")
-        mesh._finalize()
-        if mesh is _owner:
+        ctx._finalize()
+        if ctx is _owner:
             _owner = None
-
-
-def compile_mesh(func, *, output=None):
-    """Compile a static Pull kernel and retain its original Python argument ABI."""
-    from .codegen import compile_device, export_source
-
-    artifact = export_source(func, backend="aiv_ub_mem_mesh")
-    specs = []
-    for p in func.params:
-        if p not in func.buffer_map:
-            raise ValueError("Only static buffer parameters are supported by mesh P0")
-        buf = func.buffer_map[p]
-        name, dtype = buf.name, str(buf.dtype)
-        try:
-            shape = tuple(int(d) for d in buf.shape)
-            strides = tuple(int(d) for d in buf.strides)
-            offset = int(buf.elem_offset)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Mesh P0 requires static shapes and strides") from exc
-        if offset or (strides and strides != tuple(prod(shape[i + 1 :]) for i in range(len(shape)))):
-            raise ValueError("Mesh P0 requires zero-offset compact row-major buffers")
-        if not shape or min(shape) < 1 or dtype not in _DTYPES:
-            raise ValueError("Only static nonempty float32/int32 buffers are supported")
-        specs.append((name, shape, dtype))
-    if len(specs) > _MAX or len(set(artifact.device_params)) != len(specs) or set(artifact.device_params) != {p[0] for p in specs}:
-        raise ValueError("Mesh P0 cannot map the original buffers to the device ABI")
-    remote = frozenset(artifact.device_params[i] for i in artifact.remote_params)
-    if not remote:
-        raise ValueError("Expected at least one compiler-identified remote buffer")
-    binary = bytes(compile_device(artifact))
-    kernel = _validate_kernel(
-        artifact.symbol,
-        artifact.mesh_shape,
-        artifact.blocks,
-        artifact.device_params,
-        artifact.window_params,
-        binary,
-        tuple(specs),
-        remote,
-        artifact.mixed,
-    )
-    if output is not None:
-        path = Path(output)
-        path.write_bytes(binary)
-        path.with_suffix(path.suffix + ".json").write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "backend": "aiv_ub_mem_mesh",
-                    "binary_sha256": hashlib.sha256(binary).hexdigest(),
-                    "symbol": kernel.symbol,
-                    "mesh_shape": kernel.mesh_shape,
-                    "blocks": kernel.blocks,
-                    "device_params": kernel.device_params,
-                    "region_params": kernel.region_params,
-                    "parameters": kernel._parameters,
-                    "remote": sorted(kernel._remote),
-                    "mixed": kernel._mixed,
-                },
-                indent=2,
-            )
-            + "\n"
-        )
-    return kernel
-
-
-def _validate_kernel(symbol, shape, blocks, order, regions, binary, params, remote, mixed):
-    if not isinstance(symbol, str) or not symbol.isidentifier():
-        raise ValueError("Invalid mesh kernel symbol")
-    size = prod(shape)
-    if type(size) is not int or not 2 <= size <= _MAX:
-        raise ValueError("Invalid mesh world size")
-    _geometry(range(size), shape)
-    if type(blocks) is not int or not 1 <= blocks <= 32 or type(mixed) is not bool:
-        raise ValueError("Invalid mesh launch geometry")
-    if not 1 <= len(params) <= _MAX:
-        raise ValueError("Invalid mesh parameter count")
-    names = set()
-    for name, dims, dtype in params:
-        if not isinstance(name, str) or name in names or dtype not in _DTYPES or not dims or any(type(d) is not int or d < 1 for d in dims):
-            raise ValueError("Invalid mesh parameter specification")
-        names.add(name)
-    if len(order) != len(params) or set(order) != names:
-        raise ValueError("Invalid mesh device parameter order")
-    if len(set(regions)) != len(regions) or any(type(i) is not int or not 0 <= i < len(order) for i in regions):
-        raise ValueError("Invalid mesh region index")
-    if not remote or not remote.issubset({order[i] for i in regions}):
-        raise ValueError("Invalid mesh remote parameter set")
-    if len(binary) < 64 or binary[:6] != b"\x7fELF\x02\x01" or binary[16:18] != b"\x02\x00":
-        raise ValueError("Expected an executable little-endian AIBIN")
-    return MeshKernel(symbol, shape, blocks, order, regions, binary, params, remote, mixed)
-
-
-def load_mesh(path):
-    """Load trusted output of compile_mesh; the digest checks pair consistency, not provenance."""
-    path = Path(path)
-    binary = path.read_bytes()
-    manifest = json.loads(path.with_suffix(path.suffix + ".json").read_text())
-    if not isinstance(manifest, dict) or manifest.get("version") != 1 or manifest.get("backend") != "aiv_ub_mem_mesh":
-        raise ValueError("Unsupported mesh artifact version or backend")
-    if hashlib.sha256(binary).hexdigest() != manifest.get("binary_sha256"):
-        raise ValueError("AIBIN and mesh manifest digest mismatch")
-    try:
-        return _validate_kernel(
-            manifest["symbol"],
-            tuple(manifest["mesh_shape"]),
-            manifest["blocks"],
-            tuple(manifest["device_params"]),
-            tuple(manifest["region_params"]),
-            binary,
-            tuple((name, tuple(dims), dtype) for name, dims, dtype in manifest["parameters"]),
-            frozenset(manifest["remote"]),
-            manifest["mixed"],
-        )
-    except (KeyError, TypeError, OverflowError) as exc:
-        raise ValueError("Malformed mesh manifest") from exc

@@ -9,6 +9,13 @@
 
 namespace tl {
 
+// Preserve the signed input until the range check has completed.
+__aicore__ inline uint64_t checked_control_value(int64_t value) {
+  if (value < 0)
+    trap();
+  return static_cast<uint64_t>(value);
+}
+
 // Scalar GM access that bypasses the per-core DCache. AscendC::{Read,Write}
 // GmByPassDCache only accept unsigned integer pointers, so we bit-cast through
 // the matching-width uintN_t and reinterpret on the way out. This is the

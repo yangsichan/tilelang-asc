@@ -21,7 +21,7 @@ function(tilelang_add_ascend_distributed_host)
   if(NOT sdk)
     list(APPEND missing "CANN SDK (source set_env.sh or set TILELANG_ASCEND_DISTRIBUTED_SDK)")
   else()
-    foreach(header IN ITEMS acl/acl.h hccl/hccl_comm.h hccl/hccl_channel.h hccl/hccl_rank_graph.h hccl/hccl_res.h)
+    foreach(header IN ITEMS acl/acl.h hccl/hccl.h hccl/hccl_comm.h hccl/hccl_rank_graph.h hccl/hccl_res.h)
       if(NOT EXISTS "${sdk}/include/${header}")
         list(APPEND missing "${header}")
       endif()
@@ -54,23 +54,38 @@ function(tilelang_add_ascend_distributed_host)
   set_target_properties(tilelang_ascend_distributed_host PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     SKIP_BUILD_RPATH TRUE)
-  # Jetty uses a different CANN Host ABI. Build its adapter once when the
-  # SDK provides the separate resource library and channel header.
-  find_library(sdk_hccl_v2 NAMES hccl_v2 PATHS "${sdk}/lib64" "${sdk}/lib"
-    NO_DEFAULT_PATH NO_CACHE)
-  if(sdk_hccl_v2)
-    add_library(tilelang_ascend_jetty_host SHARED "${runtime}/_jetty_native.cpp")
-    target_include_directories(tilelang_ascend_jetty_host PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src" "${sdk}/include")
-    target_compile_features(tilelang_ascend_jetty_host PRIVATE cxx_std_17)
-    target_link_libraries(tilelang_ascend_jetty_host PRIVATE
-      "${sdk_hcomm}" "${sdk_hccl_v2}" "${sdk_ascendcl}" "${sdk_c_sec}")
-    target_link_options(tilelang_ascend_jetty_host PRIVATE "LINKER:-z,defs")
-    set_target_properties(tilelang_ascend_jetty_host PROPERTIES
-      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" SKIP_BUILD_RPATH TRUE)
-    install(TARGETS tilelang_ascend_jetty_host LIBRARY DESTINATION tilelang/lib)
-  else()
-    message(STATUS "Skipping Ascend Jetty Host adapter: libhccl_v2 unavailable")
+  if(EXISTS "${sdk}/asc/include/comm_api/aicore/hcomm/hcomm.h")
+    target_compile_definitions(tilelang_ascend_distributed_host PRIVATE TL_ASCEND_COMM_RW=1)
+    if(EXISTS "${sdk}/pkg_inc/hcomm/hcomm_res_entity_defs.h")
+      target_include_directories(tilelang_ascend_distributed_host PRIVATE "${sdk}/pkg_inc" "${sdk}/include/hcomm")
+      target_compile_definitions(tilelang_ascend_distributed_host PRIVATE TL_ASCEND_CTP_ENTITIES=1)
+    endif()
+  endif()
+  # Probe CCU and the optional AICPU KFC fallback independently. An SDK
+  # without either launcher can still build the mesh adapter.
+  find_library(sdk_runtime NAMES runtime
+    PATHS "${sdk}/lib64" "${sdk}/lib" NO_DEFAULT_PATH NO_CACHE)
+  if(sdk_runtime)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_INCLUDES "${sdk}/include" "${sdk}/pkg_inc" "${sdk}/asc")
+    set(CMAKE_REQUIRED_LIBRARIES "${sdk_runtime}" "${sdk_ascendcl}")
+    foreach(launcher IN ITEMS CCU KFC)
+      set(feature "TL_HAS_MC2_${launcher}_LAUNCH")
+      unset(${feature} CACHE)
+      check_cxx_source_compiles("
+        #define ${feature}
+        #include \"${runtime}/_mc2_native.cpp\"
+        int main() { return 0; }
+      " ${feature})
+      if(${feature})
+        target_compile_definitions(tilelang_ascend_distributed_host PRIVATE ${feature})
+      endif()
+    endforeach()
+    if(TL_HAS_MC2_CCU_LAUNCH OR TL_HAS_MC2_KFC_LAUNCH)
+      target_sources(tilelang_ascend_distributed_host PRIVATE "${runtime}/_mc2_native.cpp")
+      target_include_directories(tilelang_ascend_distributed_host PRIVATE "${sdk}/pkg_inc" "${sdk}/asc")
+      target_link_libraries(tilelang_ascend_distributed_host PRIVATE "${sdk_runtime}")
+    endif()
   endif()
   install(TARGETS tilelang_ascend_distributed_host LIBRARY DESTINATION tilelang/lib)
 endfunction()

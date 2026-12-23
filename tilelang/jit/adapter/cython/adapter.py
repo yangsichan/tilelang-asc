@@ -5,7 +5,7 @@ import ctypes
 import logging
 import torch
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from collections.abc import Callable
 from tilelang import tvm as tvm
 from tvm.target import Target
@@ -27,6 +27,9 @@ from tilelang.jit.adapter.utils import (
 )
 from tilelang.backend.target import determine_target
 from tilelang.utils.language import retrieve_func_from_module
+
+if TYPE_CHECKING:
+    from tilelang.ascend.distributed.codegen import DistributedSource
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +119,8 @@ class CythonKernelAdapter(BaseKernelAdapter):
         verbose: bool = False,
         pass_configs: dict[str, Any] | None = None,
         compile_flags: list[str] | None = None,
+        *,
+        communication: DistributedSource | None = None,
     ):
         """Initialize the adapter with the given TIR function or module.
 
@@ -124,6 +129,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
             result_idx: Indices of output tensors
             target: Target platform (e.g., 'cuda')
             func_or_mod: TIR function or module to be compiled
+            communication: Static Ascend communication requirements for AIV compilation.
             verbose: Enable verbose logging
         """
         self.params = params
@@ -153,6 +159,10 @@ class CythonKernelAdapter(BaseKernelAdapter):
         self.wrapper = TLWrapper(self.target)
         self.lib_generator = LibraryGenerator(self.target, verbose=verbose)
         self.lib_generator.assign_pass_configs(pass_configs)
+        if communication is not None:
+            from tilelang.ascend.distributed.codegen import compile_options
+
+            compile_flags = [*compile_options(communication.backend, communication.protocols), *(compile_flags or [])]
         self.lib_generator.assign_compile_flags(compile_flags)
 
         self.wrapper.assign_optimized_module(self.ir_module)

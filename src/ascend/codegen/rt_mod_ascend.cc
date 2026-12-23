@@ -21,13 +21,10 @@ namespace codegen {
 
 namespace {
 
-std::string AscendCodeGen(IRModule mod, bool p0 = false, bool relaxed = false,
-                          int mesh_world = 0) {
+std::string AscendCodeGen(IRModule mod) {
   bool output_ssa = false;
   CodeGenTileLangAscend cg;
   cg.Init(output_ssa);
-  if (p0)
-    cg.EnableDistributedP0(relaxed, mesh_world);
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
 
   for (auto kv : mod->functions) {
@@ -44,6 +41,10 @@ std::string AscendCodeGen(IRModule mod, bool p0 = false, bool relaxed = false,
         << "CodeGenTileLangAscend: Function must have "
            "calling_conv=kDeviceKernelLaunch "
         << "or be marked as a global function (tir.is_global_func=True)";
+    if (f->GetAttr<Integer>("tl.distributed.world_size")) {
+      ICHECK_EQ(mod->functions.size(), 1U)
+          << "Distributed JIT expects exactly one device kernel";
+    }
     cg.AddFunction(f);
   }
 
@@ -137,19 +138,6 @@ ffi::Module BuildTileLangAscendWithoutCompile(IRModule mod, Target target) {
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef()
-      .def("target.source.tilelang_ascend_distributed_p0",
-           [](IRModule mod, bool relaxed) {
-             ICHECK_EQ(mod->functions.size(), 1U)
-                 << "Distributed P0 AOT exports exactly one device kernel";
-             return ffi::String(AscendCodeGen(mod, true, relaxed));
-           })
-      .def("target.source.tilelang_ascend_distributed_mesh",
-           [](IRModule mod, int world) {
-             ICHECK(world >= 2 && world <= 16) << "Invalid distributed mesh world size";
-             ICHECK_EQ(mod->functions.size(), 1U)
-                 << "Distributed mesh AOT exports exactly one device kernel";
-             return ffi::String(AscendCodeGen(mod, true, false, world));
-           })
       .def("target.build.ascend", BuildTileLangAscend)
       .def("target.build.tilelang_ascend", BuildTileLangAscend)
       .def("target.build.tilelang_ascend_without_compile",

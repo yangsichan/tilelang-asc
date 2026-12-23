@@ -83,9 +83,6 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_WARP_SPECIALIZED = "tl.disable_warp_specialized"
     """Disable warp specialization optimization. Default: False"""
 
-    TL_ASCEND_EXPERIMENTAL_JETTY = "tl.ascend.experimental_jetty"
-    """Allow hardware-validation-only operations in the Jetty compiler."""
-
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 
@@ -110,6 +107,9 @@ class PassConfigKey(str, Enum):
     library. Host IR uses the selected host codegen; target_host="c" requires
     a host C/C++ compiler, including on Windows.
     """
+
+    TL_ASCEND_MC2_ENGINE = "tl.ascend.mc2_engine"
+    """Select the static MC2 code generator for distributed Ascend kernels (ccu or aicpu_ts)."""
 
     TL_DEVICE_COMPILE_FLAGS = "tl.device_compile_flags"
     """Additional device compiler flags passed to nvcc/NVRTC.

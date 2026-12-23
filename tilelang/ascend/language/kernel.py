@@ -1,8 +1,8 @@
 """Ascend NPU dialect of ``T.Kernel``.
 
 Ascend owns its launch surface. The NPU launch is a 1-D grid of AI cores with
-no SIMT thread domain at kernel scope, so this dialect's ``Kernel`` declares a local core grid, optionally
-with a logical rank mesh: passing ``threads=`` or ``cluster_dims=`` is
+no SIMT thread domain at kernel scope. Both launch forms accept an optional
+logical rank mesh. Passing ``threads=`` or ``cluster_dims=`` is
 rejected by Python itself rather than by a runtime probe inside the shared
 launch path. Thread domains are declared explicitly *inside* the kernel body by
 ``T.SimtVF(threads=...)`` (real threadIdx scopes) or ``T.SimdVF()`` (register
@@ -136,11 +136,9 @@ def get_thread_extents() -> list[int]:
 
 @kernel_launch_factory
 def Kernel(
-    *grid: int | tirx.PrimExpr,
+    *blocks: int | tirx.PrimExpr,
     prelude: str | None = None,
     mesh: tuple[int, ...] | None = None,
-    blocks: int | None = None,
-    mixed: bool = False,
 ):
     """Construct a kernel launch frame for Ascend: a 1-D grid of AI cores.
 
@@ -152,7 +150,7 @@ def Kernel(
 
     Parameters
     ----------
-    *grid : int | PrimExpr
+    *blocks : int | PrimExpr
         Extent of the 1-D core grid. Exactly one dimension is allowed; a
         multi-dimensional launch is rejected here rather than silently
         flattened downstream.
@@ -160,13 +158,9 @@ def Kernel(
         AscendC source injected before the generated kernel, e.g. ``#include``
         lines or helper functions.
     mesh : tuple[int, ...], optional
-        Logical rank mesh in communicator order. Use with ``blocks=``;
-        binds coordinates followed by the local block ID. No cross-rank
-        launch or barrier is implied.
-    blocks : int, optional
-        Positive static local grid extent for a mesh launch.
-    mixed : bool, optional
-        Use the existing one-active-AIV mixed frame for a mesh launch.
+        Explicit rank mesh in communicator order. T.Kernel(N, mesh=(P,))
+        binds (rank, bx). A two-dimensional mesh binds (row, col, bx).
+        Omit mesh for the original local launch and bindings.
 
     Examples
     --------
@@ -178,16 +172,12 @@ def Kernel(
                     out[bx * 128 + i] = x[bx * 128 + i] * 2.0
     """
     if mesh is not None:
-        if grid:
-            raise TypeError("T.Kernel(mesh=...) requires blocks=, not a positional grid")
         from ._communication import _mesh_kernel
 
-        return _mesh_kernel(mesh=mesh, blocks=blocks, mixed=mixed, prelude=prelude)
-    if blocks is not None or mixed:
-        raise TypeError("blocks= and mixed=True require mesh=")
-    if len(grid) != 1:
-        raise ValueError(f"Ascend targets a 1-D core grid: T.Kernel(N) takes exactly one grid extent. Got {len(grid)}-D: {grid}.")
-    return launch_kernel(grid, prelude=prelude)
+        return _mesh_kernel(mesh, blocks, Kernel, prelude=prelude)
+    if len(blocks) != 1:
+        raise ValueError(f"Ascend targets a 1-D core grid: T.Kernel(N) takes exactly one grid extent. Got {len(blocks)}-D: {blocks}.")
+    return launch_kernel(blocks, prelude=prelude)
 
 
 @kernel_launch_factory
@@ -195,6 +185,7 @@ def MixedKernel(
     *blocks: int | tirx.PrimExpr,
     sids: int = 2,
     prelude: str | None = None,
+    mesh: tuple[int, ...] | None = None,
 ):
     """Construct an Ascend NPU Mixed-kernel launch frame with sub-kernel ID binding.
 
@@ -209,11 +200,15 @@ def MixedKernel(
         via ``asc_get_sub_block_id()`` in generated code.
     prelude : str, optional
         Import C code injected before the generated kernel.
+    mesh : tuple[int, ...], optional
+        Prepend rank coordinates to (bx, sid). For example,
+        T.MixedKernel(N, mesh=(P,)) binds (rank, bx, sid). Use sids=1
+        and T.Vector(1) for one CommRW issuer per block, with lane=bx.
 
     Returns
     -------
-    res : KernelLaunchFrame
-        The resulting frame providing ``(bx, sid)`` variable bindings.
+    res : context manager
+        Yields (bx, sid), optionally prefixed by the mesh coordinates.
 
     Examples
     --------
@@ -227,6 +222,10 @@ def MixedKernel(
                 # AIV code using both bx and sid
                 ...
     """
+    if mesh is not None:
+        from ._communication import _mesh_kernel
+
+        return _mesh_kernel(mesh, blocks, MixedKernel, sids=sids, prelude=prelude)
     from tilelang.language.eager.builder import Builder
 
     if Builder.current() is None:

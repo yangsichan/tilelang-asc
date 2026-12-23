@@ -13,7 +13,12 @@ from tilelang.jit.adapter.cython.kernel_cache import CythonKernelCache
 from tilelang.jit.adapter.nvrtc.kernel_cache import NVRTCKernelCache
 from tilelang.jit.adapter.torch.kernel_cache import TorchKernelCache
 from tilelang.jit.adapter.kernel_cache import TVMFFIKernelCache
-from tilelang.ascend.kernel_cache import AscendCythonKernelCache, AscendTVMFFIKernelCache, PTOTVMFFIKernelCache
+from tilelang.ascend.kernel_cache import (
+    AscendCythonKernelCache,
+    AscendMc2KernelCache,
+    AscendTVMFFIKernelCache,
+    PTOTVMFFIKernelCache,
+)
 
 if TYPE_CHECKING:
     from .kernel_cache import KernelCache
@@ -30,10 +35,9 @@ _dispatch_map: dict[str, KernelCache] = {
     "torch": TorchKernelCache(),
 }
 
-_ascend_dispatch_map: dict[str, KernelCache | None] = {
+_ascend_dispatch_map: dict[str, KernelCache] = {
     "tvm_ffi": AscendTVMFFIKernelCache(),
     "cython": AscendCythonKernelCache(),
-    "jetty": None,  # A Jetty device image has no generic host library to cache.
 }
 
 # The legacy "pto" launcher reuses the generic Cython cache layout.
@@ -46,8 +50,9 @@ _pto_dispatch_map: dict[str, KernelCache] = {
 def _resolve_cache_dispatch(
     target: TargetLike | None,
     target_host: TargetLike | None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
     verbose: bool | None,
+    pass_configs=None,
 ):
     if target is None:
         target = env.get_default_target()
@@ -75,6 +80,8 @@ def _resolve_cache_dispatch(
             )
     # Dispatch on the resolved backend module rather than on the target kind.
     if context.module.name == "ascend":
+        if pass_configs and pass_configs.get("tl.ascend.mc2_engine") is not None:
+            return AscendMc2KernelCache(), context, verbose
         dispatch_map = _ascend_dispatch_map
     elif context.module.name == "pto":
         dispatch_map = _pto_dispatch_map
@@ -91,7 +98,7 @@ def cached(
     *args,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "jetty"] | None = None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
     verbose: bool | None = None,
     pass_configs: dict | None = None,
     compile_flags: list[str] | str | None = None,
@@ -99,16 +106,7 @@ def cached(
     """
     Caches and reuses compiled kernels (using KernelCache class).
     """
-    cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
-    if cache is None:
-        return JITKernel(
-            func,
-            out_idx=out_idx,
-            backend_context=backend_context,
-            verbose=verbose,
-            pass_configs=pass_configs,
-            compile_flags=compile_flags,
-        )
+    cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose, pass_configs)
     return cache.cached(
         func,
         out_idx,
