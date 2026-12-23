@@ -81,7 +81,7 @@ def test_ascend_binary_cache_hit_skips_bisheng_compile(monkeypatch, tmp_path):
 def test_distributed_aibin_cache_hit_skips_bisheng_compile(monkeypatch, tmp_path):
     from unittest.mock import Mock
 
-    from examples.ascend.distributed_v3.ub_mem_add import pull_add
+    from examples.ascend.distributed.peer_add import pull_add
     from tilelang.ascend import backend
     from tilelang.ascend.kernel_cache import AscendTVMFFIKernelCache
 

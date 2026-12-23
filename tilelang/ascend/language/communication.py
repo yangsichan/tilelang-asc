@@ -22,7 +22,7 @@ __all__ = (
 )
 
 
-def channel(peer, *, protocol, workspace=None, owner=None, lane=0):
+def channel(peer, *, protocol, workspace=None, lane=0):
     """Select an exclusive CommRW channel for this peer.
 
     Use lane=bx for a multi-block kernel. The default lane 0 may only
@@ -30,8 +30,6 @@ def channel(peer, *, protocol, workspace=None, owner=None, lane=0):
     """
     if protocol != "ub_ctp":
         raise ValueError("T.channel requires protocol='ub_ctp'")
-    if owner is not None:
-        raise NotImplementedError("CommRW uses the issuing block as the exclusive lane owner")
     return _rw.channel(peer, workspace, lane)
 
 

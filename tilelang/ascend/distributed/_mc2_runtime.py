@@ -8,7 +8,7 @@ import struct
 from ._runtime import _HOST_TO_DEVICE, _P, _Q
 
 _SCALARS = {"int32": "i", "uint32": "I", "int64": "q", "uint64": "Q"}
-_MC2_PREFIX = 152  # offsetof(tl::dist_v3::Launch, mesh)
+_MC2_PREFIX = 152  # offsetof(tl::distributed::Launch, mesh)
 
 
 def _scalar(value, dtype):

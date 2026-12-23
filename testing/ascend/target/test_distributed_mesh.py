@@ -1,15 +1,12 @@
-"""Validate V3 mesh launches and the ordinary grid-only ABI."""
+"""Validate mesh launches and the ordinary grid-only ABI."""
 
 import pytest
 from tvm.error import InternalError
 
 import tilelang
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import export_source
 from tilelang.contrib import bisheng
 from tilelang.testing import without_kernel_cache
-
-BACKEND = "aiv_comm"
 
 
 @pytest.mark.parametrize("shape", [(0,), (-1, 4), (), [4], (2, 2, 2), (True,), (2.0,)])
@@ -29,12 +26,12 @@ def pull(A: T.Tensor((32, 8), "int32"), Y: T.Tensor((32, 8), "int32")):
 
 
 def test_mesh_launch_metadata_and_copy_offsets():
-    a = export_source(pull)
+    a = tilelang.lower(pull, target="ascend").communication
     assert a.mesh_shape == (2, 2) and a.blocks == 32
     assert not a.mixed and a.plan == ("pull",)
     assert a.window_params == a.remote_params
     assert tuple(a.device_params[i] for i in a.remote_params) == ("A",)
-    assert "distributed_v3.h" in a.source
+    assert "distributed_aiv.h" in a.source
     assert "tl_dist_context(tl_dist_launch, 4)" in a.source
     assert ".Rank()" in a.source
 
@@ -62,6 +59,8 @@ def test_real_mesh_jit(backend, monkeypatch, tmp_path):
     cache._memory_cache.clear()
     monkeypatch.setattr(JITKernel, "_compile_artifact", lambda *_: pytest.fail("unexpected recompile"))
     restored = tilelang.compile(pull, target="ascend", execution_backend=backend)
+    if backend == "cython":
+        assert kernel.adapter.buffer_device_map == restored.adapter.buffer_device_map == {}
     assert restored.artifact.communication == dist_source
     assert type(restored.adapter) is type(kernel.adapter)
     assert len(restored.params) == 2
@@ -76,7 +75,7 @@ def test_mesh_rejects_oversized_local_grid():
             T.copy(tmp, B[bx, :])
 
     with pytest.raises(InternalError, match="1 to 32 local blocks"):
-        export_source(too_many_blocks)
+        tilelang.lower(too_many_blocks, target="ascend")
 
 
 def test_large_mesh_pull():
@@ -89,7 +88,7 @@ def test_large_mesh_pull():
             T.ascend_wait_flag("MTE2_MTE3", 0)
             T.copy(tmp, B)
 
-    source = export_source(pull_32)
+    source = tilelang.lower(pull_32, target="ascend").communication
     assert source.mesh_shape == (4, 8) and source.blocks == 1
     assert "tl_dist_context(tl_dist_launch, 32)" in source.source
 
@@ -103,7 +102,7 @@ def test_mesh_size_is_checked_before_codegen():
             T.copy(tmp, B)
 
     with pytest.raises(ValueError, match="at least 2 ranks"):
-        export_source(too_small)
+        tilelang.lower(too_small, target="ascend")
 
 
 @pytest.mark.parametrize("launch", [T.Kernel, T.MixedKernel])
@@ -161,7 +160,7 @@ def test_mixed_mesh_prefixes_both_coordinates_and_preserves_default_sid():
             T.ascend_wait_flag("MTE2_MTE3", 0)
             T.copy(ub, Y[i, :])
 
-    output = export_source(paired, backend=BACKEND)
+    output = tilelang.lower(paired, target="ascend").communication
     assert output.mesh_shape == (2, 2) and output.blocks == 2 and output.mixed
     assert output.plan == ("pull",)
     assert "asc_get_sub_block_id()" in output.source
@@ -177,4 +176,4 @@ def test_mixed_mesh_rejects_competing_commrw_issuers():
             T.drain(ch)
 
     with pytest.raises(InternalError, match="sids=1"):
-        export_source(conflict, backend=BACKEND)
+        tilelang.lower(conflict, target="ascend")

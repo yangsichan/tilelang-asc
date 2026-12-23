@@ -1,4 +1,4 @@
-// Shared Host-side UB_MEM setup for CANN 9.1 mesh launchers.
+// HCCL windows and channel acquisition for a standalone mesh.
 #pragma once
 
 #include <acl/acl.h>
@@ -24,8 +24,9 @@ inline void mesh_check(int status, const char *msg) {
 }
 #define TL_MESH_CHECK(expr) mesh_check(static_cast<int>(expr), #expr)
 
-inline Window source_windows(HcclComm comm, int rank, int world, size_t min_bytes,
-                             uint64_t *peers, uint64_t *ctp_handles = nullptr, int lanes = 1) {
+inline Window source_windows(HcclComm comm, int rank, int world, uint64_t *peers,
+                             uint64_t *ctp_handles, int lanes) {
+  constexpr size_t min_bytes = 32;
   mesh_require(lanes >= 1 && lanes <= 32 && (ctp_handles || lanes == 1),
                "invalid CommRW lane count");
   mesh_require(world - 1 <= INT_MAX / lanes, "too many mesh channels");

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes as C
 
-from ._kernel import AivCommKernel as AivCommKernel
 from ._runtime import _HOST_TO_DEVICE, _Q
 
 
@@ -50,7 +49,7 @@ def _check_lanes(kernel, context):
 
 
 def _write_rank_record(native, ptr, kernel, rank, size, regions):
-    """Pack regions by device ABI index. The self peer entry carries the V3 signal tag."""
+    """Pack regions by device ABI index. The self peer entry carries the signal tag."""
     count = len(kernel.device_params)
     locals_, bytes_, peers = (_Q * count)(), (_Q * count)(), (_Q * (count * size))()
     for i, local, nbytes, mapped, signal in regions:

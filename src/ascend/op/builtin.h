@@ -14,6 +14,7 @@ namespace tl {
 // Ascend-specific pass configuration keys. Their string values remain stable
 // because they are part of the Python PassContext interface.
 static constexpr const char *kEnableAutoSchedule = "tl.enable_auto_schedule";
+static constexpr const char *kAscendMc2Engine = "tl.ascend.mc2_engine";
 
 /*!
  * \brief Marker op for user-declared auto-schedule conflict facts.

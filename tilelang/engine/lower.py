@@ -195,11 +195,9 @@ def _lower_with_context_impl(
     ):
         from tilelang.ascend.distributed.codegen import lower_distributed
 
-        engine = func_or_mod.attrs.get("tl.distributed.mc2")
         return lower_distributed(
             func_or_mod,
             context,
-            backend="mc2_" + str(engine) if engine else "aiv_comm",
             runtime_only=runtime_only,
             enable_host_codegen=enable_host_codegen,
             enable_device_compile=enable_device_compile,

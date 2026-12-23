@@ -319,11 +319,8 @@ class JITKernel(Generic[_P, _T]):
         enable_host_codegen = self.execution_backend_spec.enable_host_codegen
         enable_device_compile = self.execution_backend_spec.enable_device_compile
 
-        engine = pass_configs.pop(PassConfigKey.TL_ASCEND_MC2_ENGINE, None)
-        if engine is not None:
-            if engine not in ("ccu", "aicpu_ts") or tilelang_func.attrs.get("tl.distributed.mesh_shape") is None:
-                raise ValueError("tl.ascend.mc2_engine requires a mesh and either ccu or aicpu_ts")
-            tilelang_func = tilelang_func.with_attr("tl.distributed.mc2", engine)
+        if PassConfigKey.TL_ASCEND_MC2_ENGINE in pass_configs and tilelang_func.attrs.get("tl.distributed.mesh_shape") is None:
+            raise ValueError("tl.ascend.mc2_engine requires a distributed kernel with a mesh")
 
         base_pass_instruments = []
         if pass_configs.get(PassConfigKey.TL_ENABLE_DUMP_IR):
@@ -375,7 +372,13 @@ class JITKernel(Generic[_P, _T]):
             from tilelang.jit.adapter.distributed import Mc2KernelAdapter, adapter_signature
 
             if source.backend != "aiv_comm":
-                return create_adapter(Mc2KernelAdapter, func=tilelang_func, artifact=artifact)
+                # MC2 compiles its standalone image after the lowering PassContext exits.
+                return create_adapter(
+                    Mc2KernelAdapter,
+                    func=tilelang_func,
+                    artifact=artifact,
+                    compile_flags=pass_configs.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS),
+                )
             tilelang_func, params = adapter_signature(tilelang_func, params)
 
         if execution_backend == "tvm_ffi":

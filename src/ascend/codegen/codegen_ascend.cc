@@ -622,7 +622,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool reads_sid = false;
   bool needs_mixed_sync = false;
   bool has_one_sid_binding = false;
-  const bool is_aiv_comm = f->HasNonzeroAttr("tl.distributed.v3");
+  const bool is_aiv_comm = f->HasNonzeroAttr("tl.distributed.aiv");
   const auto world = f->GetAttr<Integer>("tl.distributed.world_size");
   const int64_t world_size = world ? world.value()->value : 0;
   bool single_aiv_regions = true;
@@ -666,9 +666,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     if (const auto *call = n.as<CallNode>()) {
       auto dist_op = DistributedOp(call);
       has_distributed_ |= !dist_op.empty();
-      if (!dist_op.empty() && dist_op.substr(0, 4) != "mc2_" &&
-          dist_op != "v3_pull" && dist_op != "remote" &&
-          dist_op != "region" && dist_op != "rank" && dist_op != "world_size")
+      if (dist_op.substr(0, 4) == "aiv_" && dist_op != "aiv_pull")
         supports_dual_aiv = false;
       if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
           call->op.same_as(tl::ascend_cross_core_wait_flag())) {
@@ -808,7 +806,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     for (size_t i = 0; i + 1 < f->params.size(); ++i)
       distributed_param_index_[f->params[i].get()] = i;
     if (auto lanes = f->GetAttr<Integer>("tl.distributed.ctp_lanes")) {
-      preamble_stream_ << "#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES "
+      preamble_stream_ << "#define TL_CTP_LANES "
                        << lanes.value()->value << "\n";
     }
     if (mc2) {
@@ -840,7 +838,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
           << "\n#define TL_MC2_BLOCKS " << blocks->value
           << "\n#include <tl_templates/ascend/distributed_mc2.h>\n";
     } else {
-      preamble_stream_ << "#include <tl_templates/ascend/distributed_v3.h>\n";
+      preamble_stream_ << "#include <tl_templates/ascend/distributed_aiv.h>\n";
     }
   }
 
@@ -895,16 +893,16 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   this->PreFunctionBody(f);
   if (has_distributed_) {
     stream << "  auto tl_dist_launch = reinterpret_cast<__gm__ const "
-              "tl::dist_v3::Launch *>("
+              "tl::distributed::Launch *>("
            << GetVarID(f->params.back().get()) << ");\n";
-    stream << "  tl::dist_v3::Context tl_dist_context(tl_dist_launch";
+    stream << "  tl::distributed::Context tl_dist_context(tl_dist_launch";
     if (is_aiv_comm)
       stream << ", " << world_size;
     stream << ");\n";
   }
   int func_scope = this->BeginScope();
   this->PrintStmt(f->body);
-  if (has_distributed_)
+  if (mc2)
     stream << "  tl_dist_context.Finish();\n";
   this->EndScope(func_scope);
   this->PrintIndent();
@@ -1921,7 +1919,7 @@ void CodeGenTileLangAscend::EmitGemmL1_(const CallNode *op) {
   const std::string dtype = GetStringImmArg(op, 9, kIntrinsic, "dtype");
 
   std::ostringstream function_name;
-  function_name << (has_distributed_ ? "tl::dist_v3::GemmConservative<"
+  function_name << (has_distributed_ ? "tl::distributed::GemmConservative<"
                                      : "ascend_gemm_l1<")
                 << m << ", " << k << ", " << n << ", " << tile_k_sub << ", "
                 << (transpose_b ? "true" : "false") << ", " << dtype << ">";
@@ -2040,7 +2038,7 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
            dtype == DataType::UInt(64) || dtype == DataType::Float(16) ||
            dtype == DataType::BFloat(16))
         << "Unsupported distributed element type";
-    os << "tl::dist_v3::Region{" << param->second << ", " << dtype.bytes()
+    os << "tl::distributed::Region{" << param->second << ", " << dtype.bytes()
        << ", static_cast<uint64_t>(" << PrintExpr(op->args[1])
        << "), static_cast<uint64_t>(" << PrintExpr(op->args[2]) << ")}";
     return true;
@@ -2054,7 +2052,7 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
   };
   if (name == "remote") {
     ICHECK_EQ(op->args.size(), 2U);
-    os << "tl::dist_v3::Remote{";
+    os << "tl::distributed::Remote{";
     emit_args(0, 2);
     os << "}";
     return true;
@@ -2102,22 +2100,22 @@ bool CodeGenTileLangAscend::EmitDistributed_(const CallNode *op,
     if (variable) {
       emit_args(2, end);
     } else {
-      os << "tl::dist_v3::CollectiveLayout{";
+      os << "tl::distributed::CollectiveLayout{";
       emit_args(reduces ? 3 : 2, end);
       os << "}";
     }
     os << ")";
     return true;
   }
-  const char *method = name == "v3_pull" ? "Pull"
-                       : name == "v3_read" ? "Read"
-                       : name == "v3_write" ? "Write"
-                       : name == "v3_commit" ? "Commit"
-                       : name == "v3_drain" ? "Drain"
-                       : name == "v3_write_notify" ? "WriteNotify"
-                       : name == "v3_write_value" ? "WriteValue"
-                       : name == "v3_read_signal" ? "ReadSignal"
-                       : name == "v3_poll" ? "Poll"
+  const char *method = name == "aiv_pull" ? "Pull"
+                       : name == "aiv_read" ? "Read"
+                       : name == "aiv_write" ? "Write"
+                       : name == "aiv_commit" ? "Commit"
+                       : name == "aiv_drain" ? "Drain"
+                       : name == "aiv_write_notify" ? "WriteNotify"
+                       : name == "aiv_write_value" ? "WriteValue"
+                       : name == "aiv_read_signal" ? "ReadSignal"
+                       : name == "aiv_poll" ? "Poll"
                        : name == "mc2_commit" ? "Commit"
                        : name == "mc2_wait" ? "Wait"
                        : nullptr;
@@ -2404,9 +2402,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   }
   // --- Scalar GM dcache bypass intrinsics ---
   else if (op->op.same_as(tl::ascend_data_barrier())) {
-    // Optional payload pointers are alias information for
-    // MarkScalarDcacheBypass.
-    ICHECK_GE(op->args.size(), 1U);
+    ICHECK_EQ(op->args.size(), 1U);
     const auto *kind = op->args[0].as<IntImmNode>();
     ICHECK(kind && (kind->value == 0 || kind->value == 1));
     this->PrintIndent();

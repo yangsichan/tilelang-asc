@@ -6,8 +6,8 @@ from math import prod
 import tvm
 from tvm import arith, tirx
 
-from ..language.mc2 import _check_fixed_layout
-from .distributed import _mc2_world_arg, _name
+from ...language.mc2 import _check_fixed_layout
+from . import _mc2_world_arg, _name
 
 _COMMIT = "mc2_commit"
 _WAIT = "mc2_wait"
@@ -37,8 +37,8 @@ class Mc2Task:
     repeat: int | None = 1
     count: int | None = None
     stride: int | None = 0
-    # (device parameter index, element offset) for each uint64 table.
-    tables: tuple[tuple[int, int | None], ...] = ()
+    # (device parameter index, static element offset) for each uint64 table.
+    tables: tuple[tuple[int, int], ...] = ()
     capacities: tuple[int, ...] = ()
     # The destination byte offset and self transfer size may depend on rank.
     write_args: tuple[tirx.PrimExpr, ...] = ()
@@ -161,13 +161,15 @@ def describe_mc2_tasks(calls, indices, func, *, world, engine, cann_version):
             limit = prod(int(d) for d in shape) - size
             if limit < 0 or (start is not None and not 0 <= start <= limit):
                 raise ValueError(f"MC2 region exceeds the GM tensor {base.name}")
-            if start is None:
-                bounds.append((offset, limit))
             if i < payloads:
+                if start is None:
+                    bounds.append((offset, limit))
                 capacities.append(size * width if name == _WRITE else size)
             else:
                 if base not in indices:
                     raise ValueError("MC2 tables must be GM kernel parameters")
+                if start is None:
+                    raise ValueError("MC2 tables require a static element offset for host agreement checks")
                 if size != world:
                     table = "byte" if name == _WRITE else "count and displacement"
                     raise ValueError(f"MC2 {table} tables require one entry per rank")
@@ -293,7 +295,7 @@ def _loop_calls(loop, *, expanding=False):
         name = _name(node)
         if name in {"tirx.break_loop", "tirx.continue_loop", "tirx.ret", "tirx.thread_return", "tl.loop_break"}:
             raise ValueError("MC2 loops cannot exit early or skip rounds")
-        if (name.startswith("mc2_") and node not in direct) or (expanding and name.startswith("v3_")):
+        if (name.startswith("mc2_") and node not in direct) or (expanding and name.startswith("aiv_")):
             eligible = False
 
     tirx.stmt_functor.post_order_visit(loop.body, check_control)

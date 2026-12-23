@@ -67,7 +67,7 @@ def prepare_distributed(func, _mod, _ctx):
         if not mesh:
             raise ValueError("Distributed operations require explicit mesh= on T.Kernel or T.MixedKernel")
         detected = True
-        mutates_remotely = name in {"tl.distributed.v3_poll", "tl.distributed.v3_read_signal"}
+        mutates_remotely = name in {"tl.distributed.aiv_poll", "tl.distributed.aiv_read_signal"}
         args = [_lower_region(arg, remotely_mutable=mutates_remotely) for arg in node.args]
         if name.startswith("tl.distributed.mc2_") and name not in {"tl.distributed.mc2_commit", "tl.distributed.mc2_wait"}:
             index = _mc2_world_arg(name.removeprefix(_PREFIX))

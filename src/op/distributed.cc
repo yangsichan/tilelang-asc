@@ -37,16 +37,16 @@ TL_DIST_OP("mc2_all_to_all_v_write", 7, kOpaque); // src, two tables, offset, si
 TL_DIST_OP("mc2_commit", 1, kOpaque);
 TL_DIST_OP("mc2_wait", 1, kOpaque);
 
-TL_DIST_OP("v3_pull", 2, kOpaque);
+TL_DIST_OP("aiv_pull", 2, kOpaque);
 // Every CommRW submission and completion carries (workspace, lane, ...).
-TL_DIST_OP("v3_read", 5, kOpaque);
-TL_DIST_OP("v3_write", 5, kOpaque);
-TL_DIST_OP("v3_commit", 3, kOpaque);
-TL_DIST_OP("v3_drain", 4, kOpaque);
-TL_DIST_OP("v3_write_notify", 6, kOpaque);
-TL_DIST_OP("v3_write_value", 4, kOpaque);
-TL_DIST_OP("v3_read_signal", 1, kOpaque);
-TL_DIST_OP("v3_poll", 2, kOpaque);
+TL_DIST_OP("aiv_read", 5, kOpaque);
+TL_DIST_OP("aiv_write", 5, kOpaque);
+TL_DIST_OP("aiv_commit", 3, kOpaque);
+TL_DIST_OP("aiv_drain", 4, kOpaque);
+TL_DIST_OP("aiv_write_notify", 6, kOpaque);
+TL_DIST_OP("aiv_write_value", 4, kOpaque);
+TL_DIST_OP("aiv_read_signal", 1, kOpaque);
+TL_DIST_OP("aiv_poll", 2, kOpaque);
 
 #undef TL_DIST_OP
 } // namespace tl

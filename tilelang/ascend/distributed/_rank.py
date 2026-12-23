@@ -10,7 +10,7 @@ from threading import RLock
 from . import _aiv_runtime as aiv_runtime
 from . import _mc2_runtime as mc2_runtime
 from . import _runtime as runtime
-from ._kernel import Mc2Kernel
+from ._kernel import AivCommKernel, Mc2Kernel
 from ._mc2_agreement import check_rank_layout
 
 _WIDTH = {"float16": 2, "bfloat16": 2, "int32": 4, "float32": 4, "uint64": 8}
@@ -183,7 +183,7 @@ class RankContext:
             return window
 
     def _arguments(self, kernel, args):
-        if not isinstance(kernel, aiv_runtime.AivCommKernel) or kernel.mesh_shape != self.shape:
+        if not isinstance(kernel, AivCommKernel) or kernel.mesh_shape != self.shape:
             raise ValueError("Expected a kernel matching the bound mesh")
         if not set(kernel.protocols).issubset(self.protocols):
             raise ValueError("Missing required CommRW binding")

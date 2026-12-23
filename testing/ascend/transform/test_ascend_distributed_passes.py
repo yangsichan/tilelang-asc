@@ -43,8 +43,8 @@ def test_preserve_transfer_regions_and_order(auto):
 
     device = _lower(send, auto=auto)["send_kernel"]
     calls = _calls(device.body)
-    transfers = [op.op.name for op in calls if op.op.name.startswith(DIST + "v3_")]
-    assert transfers == [DIST + n for n in ("v3_write", "v3_commit", "v3_drain")]
+    transfers = [op.op.name for op in calls if op.op.name.startswith(DIST + "aiv_")]
+    assert transfers == [DIST + n for n in ("aiv_write", "aiv_commit", "aiv_drain")]
     regions = [op for op in calls if op.op.name == DIST + "region"]
     assert sorted((int(r.args[1]), int(r.args[2])) for r in regions) == [(8, 8), (24, 8)]
 
@@ -67,4 +67,4 @@ def test_plain_sibling_still_uses_same_automatic_pipeline():
     alone = _lower(local_copy)["local_copy_kernel"]
     pair = _lower(tvm.IRModule({"local_copy": local_copy, "publish": publish}))
     ir.assert_structural_equal(alone, pair["local_copy_kernel"], map_free_vars=True)
-    assert any(c.op.name == DIST + "v3_write_value" for c in _calls(pair["publish_kernel"].body))
+    assert any(c.op.name == DIST + "aiv_write_value" for c in _calls(pair["publish_kernel"].body))

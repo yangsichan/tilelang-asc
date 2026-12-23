@@ -1,4 +1,4 @@
-// Narrow C ABI for the experimental Python mesh runtime (CANN 9.1).
+// C ABI for the standalone Ascend mesh runtime.
 #include "tl_templates/ascend/distributed_mesh_host.h"
 
 #ifdef TL_ASCEND_CTP_ENTITIES
@@ -25,12 +25,12 @@ extern "C" int tl_mesh_init_rank(uint32_t world, const HcclRootInfo *root,
   return HcclCommInitRootInfoConfig(world, root, rank, &config, comm);
 }
 
-static int mesh_windows(HcclComm comm, int rank, int world,
-                               uint64_t *local, uint64_t *capacity, uint64_t *peers,
-                               char *error, size_t error_size, uint64_t *ctp, int lanes = 1) {
+static int mesh_windows(HcclComm comm, int rank, int world, uint64_t *local,
+                        uint64_t *capacity, uint64_t *peers, char *error,
+                        size_t error_size, uint64_t *ctp, int lanes) {
   try {
     tl::dist_mesh::mesh_require(rank >= 0 && rank < world && world >= 2, "invalid mesh rank/world");
-    const auto window = tl::dist_mesh::source_windows(comm, rank, world, 32, peers, ctp, lanes);
+    const auto window = tl::dist_mesh::source_windows(comm, rank, world, peers, ctp, lanes);
     *local = window.local;
     *capacity = window.bytes;
     return 0;
@@ -38,7 +38,7 @@ static int mesh_windows(HcclComm comm, int rank, int world,
     std::snprintf(error, error_size, "%s", exc.what());
     return 1;
   } catch (...) {
-    std::snprintf(error, error_size, "unknown UB_MEM initialization failure");
+    std::snprintf(error, error_size, "unknown mesh window initialization failure");
     return 1;
   }
 }
@@ -46,16 +46,10 @@ static int mesh_windows(HcclComm comm, int rank, int world,
 extern "C" int tl_mesh_windows(HcclComm comm, int rank, int world,
                                uint64_t *local, uint64_t *capacity, uint64_t *peers,
                                char *error, size_t error_size) {
-  return mesh_windows(comm, rank, world, local, capacity, peers, error, error_size, nullptr);
+  return mesh_windows(comm, rank, world, local, capacity, peers, error, error_size, nullptr, 1);
 }
 
 #ifdef TL_ASCEND_COMM_RW
-extern "C" int tl_mesh_ctp_windows(HcclComm comm, int rank, int world,
-                                   uint64_t *local, uint64_t *capacity, uint64_t *peers,
-                                   char *error, size_t error_size, uint64_t *handles) {
-  return mesh_windows(comm, rank, world, local, capacity, peers, error, error_size, handles);
-}
-
 extern "C" int tl_mesh_ctp_lanes(HcclComm comm, int rank, int world,
                                  uint64_t *local, uint64_t *capacity, uint64_t *peers,
                                  char *error, size_t error_size, uint64_t *handles, int lanes) {

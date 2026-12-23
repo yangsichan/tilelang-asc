@@ -445,6 +445,10 @@ class CythonKernelAdapter(BaseKernelAdapter):
         Maps buffer variables to their corresponding devices.
         """
         func = self.prim_func
+        if is_ascend_target(self.target) and func.attrs and "tl.distributed.mesh_shape" in func.attrs:
+            # Mesh and rank contexts validate buffers before passing raw pointers.
+            # The adapter receives no Torch tensors, including on cache restore.
+            return {}
         params = func.params
         buffer_map = func.buffer_map
         buffer_device_map = {}

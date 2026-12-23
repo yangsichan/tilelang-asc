@@ -8,10 +8,10 @@ import tvm
 from tvm import tirx
 
 from tilelang.ascend.backend import _compile_aibin_with_cache
-from tilelang.ascend.transform.distributed_mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
 from tilelang.ascend.transform.distributed import _name, has_distributed_calls
-from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
-from tilelang.backend.module import BackendContext, create_backend_context
+from tilelang.ascend.transform.distributed.aiv import prepare_aiv_comm
+from tilelang.ascend.transform.distributed.mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
+from tilelang.backend.module import BackendContext
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, host_codegen, lower_to_host_device_ir
 from tilelang.engine.param import CompiledArtifact
@@ -40,32 +40,12 @@ class DistributedSource:
     mc2_tasks: tuple[Mc2Task, ...] = ()
     aiv_plan: tuple[str, ...] = ()
 
-    def dump_plan(self):
-        """Summarize static AIV sites, including those in a kernel with MC2 tasks."""
-        operations = self.aiv_plan if self.mc2_tasks else self.plan
-        return dict(
-            protocols=self.protocols,
-            blocks=self.blocks,
-            mixed=self.mixed,
-            operations=operations,
-            lanes=self.lanes if "ub_ctp" in self.protocols else 0,
-            comm_workspace_bytes=512 if "ub_ctp" in self.protocols else 0,
-            waits=tuple(op for op in operations if op in {"drain", "wait_until"}),
-            explicit_commits=sum(op == "commit" for op in operations),
-        )
-
 
 @dataclass(kw_only=True)
 class DistributedArtifact(CompiledArtifact):
     """Split IR plus the static communication plan. No group, stream or device buffers."""
 
     communication: DistributedSource
-
-
-def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_comm") -> DistributedSource:
-    """Inspect JIT source and communication requirements without compiling a device image."""
-    context = create_backend_context("ascend", None, "tvm_ffi")
-    return lower_distributed(func, context, backend=backend).communication
 
 
 def _assign_mc2_owner(kernel, owner):
@@ -95,21 +75,19 @@ def lower_distributed(
     func: tirx.PrimFunc,
     context: BackendContext,
     *,
-    backend: str,
-    runtime_only: bool = False,
-    enable_host_codegen: bool = False,
-    enable_device_compile: bool = False,
+    runtime_only: bool,
+    enable_host_codegen: bool,
+    enable_device_compile: bool,
 ) -> DistributedArtifact:
     """Lower once using the caller's target and pass context."""
-    if not isinstance(func, tirx.PrimFunc):
-        raise ValueError("Expected one distributed PrimFunc")
-    mc2 = {"mc2_aicpu_ts": "aicpu_ts", "mc2_ccu": "ccu"}.get(backend)
-    if not mc2 and backend != "aiv_comm":
-        raise ValueError(f"Unknown distributed backend: {backend}")
+    mc2 = tvm.transform.PassContext.current().config.get(PassConfigKey.TL_ASCEND_MC2_ENGINE)
+    if mc2 is not None and mc2 not in ("ccu", "aicpu_ts"):
+        raise ValueError("Expected ccu or aicpu_ts as the MC2 engine")
+    backend = f"mc2_{mc2}" if mc2 else "aiv_comm"
     target_arch = bisheng.get_target_npu_arch(context.target)
     if target_arch != "dav-3510":
         raise ValueError("The distributed compiler currently targets dav-3510")
-    shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
+    shape = tuple(int(v) for v in func.attrs["tl.distributed.mesh_shape"])
     world = prod(shape)
     if not 1 <= len(shape) <= 2 or min(shape) < 1 or not 2 <= world < 2**31:
         raise ValueError("Expected T.Kernel or T.MixedKernel with explicit mesh= and at least 2 ranks within int32 range")
@@ -130,7 +108,7 @@ def lower_distributed(
         window_params, remote_params = set(), set()
         signals, zeros = set(), set()
         mc2_tasks = ()
-        aiv_ops = set()
+        has_aiv = False
 
         indices = {param: i for i, param in enumerate(arguments)}
 
@@ -141,21 +119,22 @@ def lower_distributed(
             return indices[base]
 
         def visit(node):
+            nonlocal has_aiv
             name = _name(node)
             if name.startswith("mc2_") and not mc2:
-                raise ValueError("MC2 operations require an explicit MC2 backend")
+                raise ValueError("MC2 operations require an explicit MC2 engine")
             if name == "remote":
                 remote_params.add(param_index(node.args[0]))
-            if name.startswith("v3_"):
-                aiv_ops.add(name)
+            if name.startswith("aiv_"):
+                has_aiv = True
                 # MC2 arguments have their own GM table. Register only the
                 # windows used by AIV, even when an operand serves both.
                 window_params.update(param_index(arg) for arg in node.args if _name(arg) == "region")
-            if name in {"v3_poll", "v3_read_signal"}:
+            if name in {"aiv_poll", "aiv_read_signal"}:
                 signals.add(param_index(node.args[0]))
-            elif name == "v3_write_notify":
+            elif name == "aiv_write_notify":
                 signals.add(param_index(node.args[4].args[0]))
-            elif name == "v3_write_value" and isinstance(node.args[3], tirx.IntImm) and int(node.args[3]) == 0:
+            elif name == "aiv_write_value" and isinstance(node.args[3], tirx.IntImm) and int(node.args[3]) == 0:
                 zeros.add(param_index(node.args[2].args[0]))
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
@@ -163,7 +142,7 @@ def lower_distributed(
         if signals & zeros:
             raise ValueError("Signal epochs must be nonzero")
         protocols, aiv_plan, lanes = (), (), 1
-        if aiv_ops or not mc2:
+        if has_aiv or not mc2:
             kernel, protocols, aiv_plan, lanes = prepare_aiv_comm(kernel)
             if not aiv_plan:
                 raise ValueError("Expected an explicit AIV communication operation")
@@ -285,11 +264,12 @@ def compile_options(backend, protocols):
     return options
 
 
-def compile_device(artifact: DistributedSource) -> bytearray:
+def compile_device(artifact: DistributedSource, compile_flags=None) -> bytearray:
     """Compile a device image for the MC2 runtime."""
+    flags = bisheng.normalize_options(compile_flags)
     return _compile_aibin_with_cache(
         artifact.source,
         target_kind="ascend",
         target_arch=artifact.target_arch,
-        options=["-I" + TILELANG_TEMPLATE_PATH, *compile_options(artifact.backend, artifact.protocols)],
+        options=["-I" + TILELANG_TEMPLATE_PATH, *compile_options(artifact.backend, artifact.protocols), *flags],
     )

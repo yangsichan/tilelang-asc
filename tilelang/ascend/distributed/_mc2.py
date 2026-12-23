@@ -81,11 +81,11 @@ class Mc2Context:
         if not isinstance(kernel, Mc2Kernel):
             raise TypeError("Expected an MC2 kernel")
         self._validate(kernel.source)
-        if len(args) != len(kernel.params):
+        if len(args) != len(kernel._parameters):
             raise ValueError("Wrong MC2 argument count")
         buffers = {}
         spans = []
-        for (name, shape, dtype), t in zip(kernel.params, args):
+        for (name, shape, dtype), t in zip(kernel._parameters, args):
             if not shape:
                 buffers[name] = _scalar(t, dtype)
                 continue

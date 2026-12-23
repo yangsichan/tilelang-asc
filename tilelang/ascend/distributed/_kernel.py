@@ -53,10 +53,6 @@ class Mc2Kernel(AivCommKernel):
     def write_tasks(self):
         return self.source.plan.count("mc2_all_to_all_v_write")
 
-    @property
-    def params(self):
-        return self._parameters
-
     def __call__(self, *args, ctx=None, stream=None):
         from . import Mc2Context, _lock
 
@@ -68,7 +64,7 @@ class Mc2Kernel(AivCommKernel):
             return ctx.launch(self, args)
 
 
-def build_distributed_kernel(func, source, invoke=None):
+def build_distributed_kernel(func, source, invoke=None, *, compile_flags=None):
     """Map DSL arguments for an AIV host callable or an MC2 device image."""
     mc2 = source.backend.startswith("mc2_")
     specs = []
@@ -126,7 +122,7 @@ def build_distributed_kernel(func, source, invoke=None):
     return Mc2Kernel(
         invoke=None,
         source=source,
-        binary=bytes(compile_device(source)),
+        binary=bytes(compile_device(source, compile_flags)),
         scalar_types=tuple(scalars.get(name) for name in order) if scalars else (),
         **common,
     )

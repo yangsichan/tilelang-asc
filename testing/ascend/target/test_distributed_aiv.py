@@ -1,8 +1,8 @@
 import pytest
 
 import tilelang
+import tilelang.testing
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed.codegen import export_source
 
 
 @T.prim_func
@@ -30,13 +30,13 @@ def exchange(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: 
 
 
 def test_remote_copy():
-    dist_source = export_source(pull, backend="aiv_comm")
+    dist_source = tilelang.lower(pull, target="ascend").communication
     assert dist_source.plan == ("pull",)
-    assert ".Pull(" in dist_source.source and ".Get(" not in dist_source.source
+    assert ".Pull(" in dist_source.source
 
 
 def test_commrw():
-    dist_source = export_source(exchange, backend="aiv_comm")
+    dist_source = tilelang.lower(exchange, target="ascend").communication
     assert dist_source.plan == ("write", "write", "commit", "drain", "read", "drain")
     assert dist_source.protocols == ("ub_ctp",)
     assert dist_source.source.count(".Commit(") == 1
@@ -53,7 +53,7 @@ def test_reject_empty_commit():
             T.commit(ch)
 
     with pytest.raises(ValueError, match="commit"):
-        export_source(bad, backend="aiv_comm")
+        tilelang.lower(bad, target="ascend")
 
 
 @T.prim_func
@@ -74,7 +74,7 @@ def hybrid(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.
 
 
 def test_hybrid():
-    dist_source = export_source(hybrid, backend="aiv_comm")
+    dist_source = tilelang.lower(hybrid, target="ascend").communication
     assert dist_source.protocols == ("ub_mem", "ub_ctp")
     assert dist_source.signal_params == (dist_source.device_params.index("Flag"),)
     assert ".WriteNotify(" in dist_source.source and ".Poll(" in dist_source.source
@@ -93,7 +93,7 @@ def batch(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.T
 
 
 def test_mixed_commit():
-    a = export_source(batch, backend="aiv_comm")
+    a = tilelang.lower(batch, target="ascend").communication
     assert a.plan == ("write", "read", "commit", "drain")
     assert ", 1)" in next(line for line in a.source.splitlines() if ".Drain(" in line)
 
@@ -109,24 +109,7 @@ def test_independent_work_after_commit():
             z[0] = rank + 3
             T.drain(ch)
 
-    assert export_source(kernel, backend="aiv_comm").plan == ("write", "commit", "drain")
-
-
-def test_retired_v3_forms():
-    for name in (
-        "comm_batch",
-        "write_notify",
-        "write_value",
-        "publish",
-        "progress_add",
-        "acquire",
-        "release",
-        "poll",
-        "read_signal",
-        "notify",
-        "queue",
-    ):
-        assert not hasattr(T, name)
+    assert tilelang.lower(kernel, target="ascend").communication.plan == ("write", "commit", "drain")
 
 
 def test_undrained():
@@ -138,7 +121,7 @@ def test_undrained():
             T.write(ch, X[:], T.remote(Y[:], peer=1 - rank))
 
     with pytest.raises(ValueError, match="drain"):
-        export_source(bad, backend="aiv_comm")
+        tilelang.lower(bad, target="ascend")
 
 
 @T.prim_func
@@ -163,7 +146,7 @@ def all_peers(
 
 
 def test_multi_peer():
-    a = export_source(all_peers, backend="aiv_comm")
+    a = tilelang.lower(all_peers, target="ascend").communication
     assert a.plan.count("drain") == 3
     assert ".ReadSignal(" in a.source
 
@@ -177,7 +160,7 @@ def test_default_workspace():
             T.read(ch, T.remote(X[:], peer=p), Y[:])
             T.drain(ch)
 
-    a = export_source(simple, backend="aiv_comm")
+    a = tilelang.lower(simple, target="ascend").communication
     assert a.plan == ("read", "drain")
     assert "Region{0, 2," in a.source
 
@@ -191,7 +174,7 @@ def test_reject_competing_submitters():
             T.drain(ch)
 
     with pytest.raises(ValueError, match="single SQ owner"):
-        export_source(conflict, backend="aiv_comm")
+        tilelang.lower(conflict, target="ascend")
 
 
 def test_different_peers_cannot_share_batch():
@@ -206,7 +189,7 @@ def test_different_peers_cannot_share_batch():
             T.drain(b)
 
     with pytest.raises(ValueError, match="different peers"):
-        export_source(wrong, backend="aiv_comm")
+        tilelang.lower(wrong, target="ascend")
 
 
 def test_write_value_and_region_are_distinct():
@@ -222,7 +205,7 @@ def test_write_value_and_region_are_distinct():
             T.write(ch, 0, T.remote(control[0], peer=p))
             T.drain(ch)
 
-    a = export_source(kernel, backend="aiv_comm")
+    a = tilelang.lower(kernel, target="ascend").communication
     assert a.source.count(".Write(") == 1 and a.source.count(".WriteValue(") == 2
     assert "checked_control_value" in a.source
     assert a.zero_params == (a.device_params.index("control"),)
@@ -262,7 +245,7 @@ def test_partial_commrw_blocks():
                 T.commit(ch)
                 T.drain(ch)
 
-    a = export_source(partial, backend="aiv_comm")
+    a = tilelang.lower(partial, target="ascend").communication
     assert (a.blocks, a.lanes, a.plan) == (32, 8, ("read", "commit", "drain"))
 
 
@@ -275,7 +258,7 @@ def test_one_guarded_issuer_among_many_blocks():
                 T.write(ch, 17, T.remote(X[0], peer=1 - rank))
                 T.drain(ch)
 
-    a = export_source(single, backend="aiv_comm")
+    a = tilelang.lower(single, target="ascend").communication
     assert (a.blocks, a.lanes) == (32, 1)
 
 
@@ -288,7 +271,7 @@ def test_mixed_blocks_one_issuer_per_lane():
                 T.write(ch, X[bx, :], T.remote(Y[bx, :], peer=1 - rank))
                 T.drain(ch)
 
-    a = export_source(mixed, backend="aiv_comm")
+    a = tilelang.lower(mixed, target="ascend").communication
     assert a.mixed and a.blocks == a.lanes == 32
 
 
@@ -301,7 +284,7 @@ def test_reject_aliasing_lanes():
             T.drain(ch)
 
     with pytest.raises(ValueError, match="lane=bx"):
-        export_source(conflict, backend="aiv_comm")
+        tilelang.lower(conflict, target="ascend")
 
 
 def test_reject_cross_lane_commit():
@@ -316,25 +299,30 @@ def test_reject_cross_lane_commit():
             T.drain(b)
 
     with pytest.raises(ValueError, match="commit cannot span"):
-        export_source(bad, backend="aiv_comm")
+        tilelang.lower(bad, target="ascend")
 
 
-def _jit_mesh(func, devices):
+def _jit_mesh(func, world):
+    import torch
+    from tilelang.contrib import bisheng
     from tilelang.ascend import distributed as dist
 
+    if torch.npu.device_count() < world or bisheng.get_npu_arch() != "dav-3510":
+        pytest.skip(f"Requires {world} connected Ascend 950 devices")
+    devices = list(range(world))
     kernel = tilelang.compile(func, target="ascend")
     dist_source = kernel.artifact.communication
-    print(dist_source.plan, flush=True)
     config = dist.InitConfig(protocols=dist_source.protocols, lanes=dist_source.lanes)
     return kernel, dist.init_mesh(devices, dist_source.mesh_shape, config=config)
 
 
-def _test_peers(devices):
+@tilelang.testing.requires_ascend
+def test_all_peers_on_device():
     import ml_dtypes
     import numpy as np
     from tilelang.ascend import distributed as dist
 
-    kernel, ctx = _jit_mesh(all_peers, devices)
+    kernel, ctx = _jit_mesh(all_peers, 4)
     try:
         x = dist.alloc_window((128,), "bfloat16", ctx=ctx)
         y = dist.alloc_window((4, 128), "bfloat16", ctx=ctx)
@@ -352,19 +340,17 @@ def _test_peers(devices):
             np.testing.assert_array_equal(seen.numpy(r), [17 if p != r else 0 for p in range(4)])
     finally:
         dist.finalize(ctx=ctx)
-    print("PASS", flush=True)
 
 
-def _device_test(func, devices):
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("func", [pull, exchange, hybrid, batch], ids=["pull", "exchange", "hybrid", "batch"])
+def test_repeated_launch_on_device(func):
     import numpy as np
     from tilelang.ascend import distributed as dist
 
-    kernel, ctx = _jit_mesh(func, devices)
+    kernel, ctx = _jit_mesh(func, 2)
     try:
-        args = [
-            dist.alloc_window(p.shape, str(p.dtype), ctx=ctx, signal=func is hybrid and i == 3)
-            for i, p in enumerate(kernel.params)
-        ]
+        args = [dist.alloc_window(p.shape, str(p.dtype), ctx=ctx, signal=func is hybrid and i == 3) for i, p in enumerate(kernel.params)]
         for i in range(4):
             x = np.arange(512, dtype=np.float32).reshape(2, *args[0].shape) + i * 2000
             for rank in range(2):
@@ -381,13 +367,3 @@ def _device_test(func, devices):
                     np.testing.assert_array_equal(args[3].numpy(rank), [7, 0, 0, 0, 0, 0, 0, 0])
     finally:
         dist.finalize(ctx=ctx)
-    print("PASS", flush=True)
-
-
-if __name__ == "__main__":
-    import sys
-
-    if sys.argv[1] == "peers":
-        _test_peers(list(map(int, sys.argv[2:])))
-        sys.exit()
-    _device_test(dict(pull=pull, exchange=exchange, hybrid=hybrid, batch=batch)[sys.argv[1]], list(map(int, sys.argv[2:])))

@@ -1,7 +1,7 @@
 #pragma once
 #include "gemm.h"
 
-namespace tl::dist_v3 {
+namespace tl::distributed {
 // Keep the barriers local to Cube so that AIV communication can overlap GEMM.
 template <int M, int K, int N, int TILE_K_SUB, bool TRANS_B, typename InT,
           typename AccumT>
@@ -12,4 +12,4 @@ __aicore__ inline void GemmConservative(__cc__ AccumT *acc, __cbuf__ InT *a,
       acc, a, b, clear, offset, unit);
 }
 
-} // namespace tl::dist_v3
+} // namespace tl::distributed

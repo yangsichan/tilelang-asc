@@ -49,9 +49,9 @@ def bind_aiv_call(func, source, adapter: BaseKernelAdapter, backend: str):
 class Mc2KernelAdapter(BaseKernelAdapter):
     """Submit the AIBIN through the MC2 runtime selected by the caller's context."""
 
-    def __init__(self, func, artifact):
+    def __init__(self, func, artifact, compile_flags=None):
         self._kernel_source = artifact.kernel_source
-        self.kernel = build_distributed_kernel(func, artifact.communication)
+        self.kernel = build_distributed_kernel(func, artifact.communication, compile_flags=compile_flags)
         super().__init__(artifact.host_mod, artifact.params, None)
 
     def get_host_source(self):

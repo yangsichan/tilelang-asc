@@ -10,8 +10,8 @@ def _table(mesh, order, rank, binding):
     index, offset = binding
     world = len(mesh.devices)
     buffer = order[index]
-    if offset is None or offset < 0 or (offset + world) * 8 > buffer.nbytes:
-        raise ValueError("Expected a static, in-bounds MC2 table slice")
+    if offset < 0 or (offset + world) * 8 > buffer.nbytes:
+        raise ValueError("Expected an in-bounds MC2 table slice")
     mesh._n.device(mesh.devices[rank])
     host = (_Q * world)()
     mesh._n.copy(host, C.sizeof(host), buffer._pointers[rank] + offset * 8, C.sizeof(host), _DEVICE_TO_HOST)

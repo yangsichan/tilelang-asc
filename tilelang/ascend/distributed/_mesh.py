@@ -38,7 +38,6 @@ class InitConfig:
 
     protocols: tuple[str, ...]
     lanes: int = 1
-    comm_ub_bytes: int = 512
     arena_bytes: int | None = None
     timeout_ms: int = 15000
     library: str | Path | None = None
@@ -51,8 +50,6 @@ class InitConfig:
             raise ValueError("Expected protocols containing ub_mem, ub_ctp or both")
         if type(self.lanes) is not int or not 1 <= self.lanes <= 32 or (self.lanes > 1 and "ub_ctp" not in self.protocols):
             raise ValueError("Expected 1..32 lanes per UB_CTP peer, or 1 for UB_MEM alone")
-        if self.comm_ub_bytes != 512:
-            raise NotImplementedError("CommRW requires a 512-byte workspace per issuer")
         if self.arena_bytes is not None and (type(self.arena_bytes) is not int or self.arena_bytes <= 0 or self.arena_bytes % 64):
             raise ValueError("arena_bytes must be a positive multiple of 64")
         if type(self.timeout_ms) is not int or not 0 < self.timeout_ms <= 2**31 - 1:
@@ -95,9 +92,15 @@ class MeshWork:
 class MeshContext:
     """One standalone ACL process, ordered devices and one private stream per rank."""
 
-    def __init__(self, devices, mesh_shape, native):
+    def __init__(self, devices, mesh_shape, config: InitConfig):
+        config.validate_mesh()
         self.devices, self.shape = _geometry(devices, mesh_shape)
-        self._n = native
+        self.protocols = config.protocols
+        self.mc2_engine = config.mc2_engine
+        self.lanes = config.lanes
+        self._arena_bytes = config.arena_bytes
+        self._timeout_ms = config.timeout_ms
+        self._n = _Native(config.library)
         self._lock = RLock()
         self._resources = set()
         self._arena = {}
@@ -536,22 +539,13 @@ def require_no_standalone_mesh():
             raise RuntimeError("Finalize the standalone mesh before initializing a HCCL world")
 
 
-def init_mesh(devices, mesh_shape, *, library=None, protocols=("ub_mem",), lanes=1, arena_bytes=None, timeout_ms=10000, mc2_engine=None):
-    """Start one experimental standalone mesh. Do not mix with another ACL owner."""
+def init_mesh(devices, mesh_shape, config: InitConfig):
+    """Start the sole standalone mesh for this ACL process."""
     global _owner
     with _owner_lock:
         if _owner is not None:
             raise RuntimeError("A standalone mesh is already active in this process")
-        devices, shape = _geometry(devices, mesh_shape)
-        protocols = tuple(protocols)
-        if not protocols or not set(protocols) <= {"ub_mem", "ub_ctp"}:
-            raise ValueError("Expected ub_mem and/or ub_ctp")
-        ctx = MeshContext(devices, shape, _Native(library))
-        ctx.protocols = protocols
-        ctx.mc2_engine = mc2_engine
-        ctx.lanes = lanes
-        ctx._arena_bytes = arena_bytes
-        ctx._timeout_ms = timeout_ms
+        ctx = MeshContext(devices, mesh_shape, config)
         _owner = ctx
         try:
             ctx._start()

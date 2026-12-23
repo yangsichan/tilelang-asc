@@ -1,4 +1,4 @@
-"""Shared mesh geometry, peer descriptors and region checks for V3 and MC2."""
+"""Shared mesh geometry, peer descriptors and region checks for AIV and MC2."""
 
 from __future__ import annotations
 

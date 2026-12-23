@@ -56,7 +56,7 @@ def atomic_load(src, memory_order="seq_cst", *, scope="device"):
         raise ValueError("Ascend control reads require explicit memory_order='relaxed'")
     dtype, ptr = _control(src, scope)
     if scope == "window":
-        return impl._call("v3_read_signal", dtype, ptr)
+        return impl._call("aiv_read_signal", dtype, ptr)
     return _op("control_load", dtype, ptr)
 
 
@@ -68,7 +68,7 @@ def wait_until(src, target, cond="ge", *, scope="device"):
         raise ValueError("uint64 epochs require eq and uint32 counters require ge")
     target = impl._integer(target, "uint64", "target", int(exact), 2 ** (64 if exact else 32) - 1)
     if scope == "window":
-        _T.evaluate(impl._call("v3_poll", "void", ptr, target))
+        _T.evaluate(impl._call("aiv_poll", "void", ptr, target))
     else:
         _T.evaluate(_op("wait_control", "void", int(not exact), target, ptr))
     _dsb()

@@ -265,24 +265,22 @@ def test_host_library_lookup_and_missing_build(monkeypatch):
         host.host_library_path()
 
 
-def test_v3_arena_budget(monkeypatch):
+def test_mesh_arena_budget(monkeypatch):
     monkeypatch.setattr(m, "_Native", lambda _: Fake())
     cfg = dist.InitConfig(protocols=("ub_mem",), arena_bytes=64)
     mesh = dist.init_mesh([2, 0], (2,), config=cfg)
     try:
-        x = dist.alloc_window((32,), "float16", ctx=mesh, protocols=("ub_mem",))
+        x = dist.alloc_window((32,), "float16", ctx=mesh)
         assert x.nbytes == 64
         with pytest.raises(MemoryError):
             dist.alloc_window((1,), "float32", ctx=mesh)
-        with pytest.raises(ValueError, match="protocol"):
-            dist.alloc_window((1,), "float32", ctx=mesh, protocols=("ub_ctp",))
         dist.close(x)
         dist.alloc_window((16,), "float32", ctx=mesh)
     finally:
         dist.finalize(ctx=mesh)
 
 
-def test_v3_unsupported_resources():
+def test_mesh_unsupported_resources():
     with pytest.raises(ValueError, match="lane"):
         dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_ctp",), lanes=33))
     with pytest.raises(ValueError, match="protocols"):

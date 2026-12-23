@@ -90,17 +90,15 @@ class _Native:
         return sq.value, cq.value
 
     def ctp_windows(self, comm, rank, size, lanes):
-        name = "tl_mesh_ctp_lanes" if lanes > 1 else "tl_mesh_ctp_windows"
-        if not hasattr(self._shim, name):
+        fn = getattr(self._shim, "tl_mesh_ctp_lanes", None)
+        if fn is None:
             raise RuntimeError("Rebuild the Ascend mesh host library with CANN CommRW support")
-        fn = getattr(self._shim, name)
-        extra = (lanes,) if lanes > 1 else ()
-        fn.argtypes = (*self._windows.argtypes, C.POINTER(_Q), *([_I] if extra else []))
+        fn.argtypes = (*self._windows.argtypes, C.POINTER(_Q), _I)
         fn.restype = _I
         local, capacity = _Q(), _Q()
         peers, handles = (_Q * size)(), (_Q * (size * lanes))()
         error = C.create_string_buffer(512)
-        if fn(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error), handles, *extra):
+        if fn(comm, rank, size, C.byref(local), C.byref(capacity), peers, error, len(error), handles, lanes):
             raise RuntimeError(f"rank {rank} CTP: {error.value.decode(errors='replace')}")
         return local.value, capacity.value, tuple(peers), tuple(handles)
 

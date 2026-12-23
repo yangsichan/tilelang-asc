@@ -30,6 +30,35 @@ def compile_gather(backend="tvm_ffi"):
     return tilelang.compile(gather, target="ascend", execution_backend=backend, pass_configs={"tl.ascend.mc2_engine": "ccu"})
 
 
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_mc2_device_flags_and_binary_cache(monkeypatch, tmp_path, backend):
+    from tilelang.ascend.kernel_cache import AscendMc2KernelCache
+    from tilelang.env import env
+
+    monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(env, "is_cache_enabled", lambda: True)
+    cache = AscendMc2KernelCache()
+    monkeypatch.setattr(cache, "_memory_cache", {})
+    monkeypatch.setattr(codegen, "compile_options", lambda *_: ["-Imc2"])
+    monkeypatch.setattr(codegen.bisheng, "get_bisheng_version", lambda: "test compiler")
+    compile_image = Mock(return_value=bytearray(b"binary"))
+    monkeypatch.setattr(codegen.bisheng, "compile_ascend", compile_image)
+
+    for value in (1, 1, 2):
+        cache._memory_cache.clear()  # Force the adapter to look up the AIBIN.
+        tilelang.compile(
+            gather,
+            target="ascend",
+            execution_backend=backend,
+            pass_configs={"tl.ascend.mc2_engine": "ccu", "tl.device_compile_flags": ["-DA -DB"]},
+            compile_flags=f"-DVALUE={value}",
+        )
+    assert [call.kwargs["options"][1:] for call in compile_image.call_args_list] == [
+        ["-Imc2", "-DA", "-DB", "-DVALUE=1"],
+        ["-Imc2", "-DA", "-DB", "-DVALUE=2"],
+    ]
+
+
 def tensor(size, ptr):
     return SimpleNamespace(
         shape=(size,),
@@ -47,7 +76,7 @@ def test_mc2_borrowed_group(monkeypatch, backend):
     group.size.return_value, group.rank.return_value = 2, 1
     session = group.bind_tilelang_mc2.return_value
     session.device = 2
-    monkeypatch.setattr(codegen, "compile_device", lambda a: b"binary")
+    monkeypatch.setattr(codegen, "compile_device", Mock(return_value=b"binary"))
     ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
     x, y = tensor(4, 1024), tensor(8, 2048)
     try:
@@ -193,7 +222,7 @@ def test_mc2_mesh_tables_and_workspace(monkeypatch, engine):
     native.sync = Mock(wraps=native.sync)
     monkeypatch.setattr(_mesh, "_Native", lambda _: native)
     monkeypatch.setattr(_mc2_service, "_Engine", lambda *_: api)
-    monkeypatch.setattr(codegen, "compile_device", lambda _: b"binary")
+    monkeypatch.setattr(codegen, "compile_device", Mock(return_value=b"binary"))
 
     def compile_kernel(func):
         return tilelang.compile(func, target="ascend", pass_configs={"tl.ascend.mc2_engine": engine})
@@ -259,7 +288,7 @@ def test_mc2_rank_scalar_abi_and_inflight_records(monkeypatch):
     _mock_mc2_binary(native)
     native.write_record, native.copy = Mock(), Mock()
     monkeypatch.setattr(_runtime, "_Native", lambda _: native)
-    monkeypatch.setattr(codegen, "compile_device", lambda _: b"binary")
+    monkeypatch.setattr(codegen, "compile_device", Mock(return_value=b"binary"))
     g.bind_tilelang_mc2 = Mock()
     session = g.bind_tilelang_mc2.return_value
     session.device, session.prepare.return_value = 5, (111, 222)

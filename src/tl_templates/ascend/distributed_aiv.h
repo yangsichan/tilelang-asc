@@ -4,11 +4,11 @@
 #include "distributed_gemm.h"
 #include "distributed_mesh_record.h"
 #include "kernel_operator.h"
-#if defined(TL_V3_COMM_RW)
+#if defined(TL_CTP_LANES)
 #include "hcomm/hcomm.h"
 #endif
 
-namespace tl::dist_v3 {
+namespace tl::distributed {
 struct Region {
   uint32_t index, width;
   uint64_t offset, count;
@@ -18,7 +18,7 @@ struct Remote {
   int32_t peer;
 };
 
-#ifdef TL_V3_COMM_RW
+#ifdef TL_CTP_LANES
 // Hcomm 9.2.1: ordered, fenced, no CQE except on the final request.
 inline constexpr AscendC::UrmaWqeEntry kIntermediate = {5, 1, 0, 0, 0};
 #endif
@@ -27,7 +27,7 @@ class AivContext {
   __gm__ const ::tl::dist_mesh::Launch *mesh_ = nullptr;
 
 protected:
-  // Pure single-block MC2 kernels use the legacy launch prefix without a mesh.
+  // Pure single-block MC2 kernels use a compact launch prefix without a mesh.
   __aicore__ AivContext() = default;
 
   __aicore__ void InitMesh(__gm__ const ::tl::dist_mesh::Launch *mesh, int world) {
@@ -50,7 +50,7 @@ private:
     return table + static_cast<uint64_t>(index) * WorldSize();
   }
 
-#ifdef TL_V3_COMM_RW
+#ifdef TL_CTP_LANES
   __aicore__ __gm__ const uint64_t *CommTable() const {
     return PeerRow(::tl::dist_mesh::kMaxParams);
   }
@@ -72,7 +72,7 @@ private:
       Peer(peer);
       base = PeerRow(r.index)[peer];
       Require(base != 0);
-#ifdef TL_V3_COMM_RW
+#ifdef TL_CTP_LANES
       if (ctp) {
         auto table = CommTable();
         uint64_t local = table[0], remote = table[1 + peer];
@@ -90,7 +90,6 @@ public:
   }
   __aicore__ int Rank() const { return mesh_->rank; }
   __aicore__ int WorldSize() const { return mesh_->world; }
-  __aicore__ void Finish() const {}
 
   template <typename T>
   __aicore__ void Pull(Remote src, __ubuf__ T *dst) const {
@@ -119,12 +118,12 @@ public:
       Require(asc_get_system_cycle() - start < 1000000000LL);
   }
 
-#ifdef TL_V3_COMM_RW
+#ifdef TL_CTP_LANES
 private:
   AscendC::Hcomm<> comm_;
   __aicore__ uint64_t Bind(__ubuf__ uint8_t *ws, int lane, int p) {
     Peer(p);
-    Require(lane >= 0 && lane < TL_V3_CTP_LANES);
+    Require(lane >= 0 && lane < TL_CTP_LANES);
     auto handles = CommTable() + 1 + WorldSize();
     auto ch = handles[static_cast<uint64_t>(lane) * WorldSize() + p];
     Require(ch && !(reinterpret_cast<uint64_t>(ws) % 32) &&
@@ -199,4 +198,4 @@ public:
 using Launch = ::tl::dist_mesh::Launch;
 using Context = AivContext;
 #endif
-} // namespace tl::dist_v3
+} // namespace tl::distributed

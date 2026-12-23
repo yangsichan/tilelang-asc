@@ -35,7 +35,7 @@ def channel(peer, workspace, lane):
 
 
 def emit(name, *args):
-    _T.evaluate(impl._call("v3_" + name, "void", *args))
+    _T.evaluate(impl._call("aiv_" + name, "void", *args))
 
 
 def control(name, ch):

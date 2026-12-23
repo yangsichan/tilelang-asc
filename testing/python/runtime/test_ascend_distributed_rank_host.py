@@ -9,7 +9,7 @@ import pytest
 
 import tilelang
 from tilelang.ascend import distributed as dist
-from tilelang.ascend.distributed import _aiv_runtime as aiv_runtime
+from tilelang.ascend.distributed._kernel import AivCommKernel
 from tilelang.ascend.distributed import _runtime as runtime
 
 
@@ -104,7 +104,7 @@ def group(rank=1):
 
 
 def kernel(native):
-    return aiv_runtime.AivCommKernel(
+    return AivCommKernel(
         (2,), 2, ("Y", "X"), (1,), native.invoke, (("X", (8,), "float32"), ("Y", (8,), "float32")), frozenset({"X"}), False
     )
 
@@ -272,8 +272,8 @@ def compiler(monkeypatch, native):
     monkeypatch.setattr(TVMFFIKernelAdapter, "_get_executable", lambda self: execute)
 
 
-def test_framework_example_compiles_for_rank(native, compiler):
-    from examples.ascend.distributed_v3.framework_pull_add import pull_add
+def test_peer_add_binds_framework_window(native, compiler):
+    from examples.ascend.distributed.peer_add import pull_add
 
     k = tilelang.compile(pull_add, target="ascend", execution_backend="tvm_ffi")
     ctx = dist.bind(group=group(0), mesh_shape=(2,))
@@ -288,7 +288,7 @@ def test_framework_example_compiles_for_rank(native, compiler):
 
 
 def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, monkeypatch):
-    from examples.ascend.distributed_v3.ub_ctp_reduce_scatter import reduce_scatter
+    from examples.ascend.distributed.reduce_scatter import reduce_scatter
 
     stream = SimpleNamespace(device=SimpleNamespace(type="npu", index=5), npu_stream=31)
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: stream)))
@@ -310,7 +310,7 @@ def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, mo
 
 
 def test_jit_rebinds_commrw(native, compiler):
-    from examples.ascend.distributed_v3.ub_ctp_reduce_scatter import reduce_scatter
+    from examples.ascend.distributed.reduce_scatter import reduce_scatter
 
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
     def exchange():
@@ -346,7 +346,7 @@ def test_changed_mapping_is_not_reused_while_in_flight(native):
 
 
 def test_rank_lane_table(native, compiler):
-    from examples.ascend.distributed_v3.ub_ctp_lanes import exchange_rows
+    from examples.ascend.distributed.exchange_rows import exchange_rows
 
     kernel = tilelang.compile(exchange_rows, target="ascend", execution_backend="tvm_ffi")
     assert kernel.artifact.communication.lanes == 32
@@ -366,7 +366,8 @@ def test_rank_lane_table(native, compiler):
     x = dist.bind_window(ctx, Tensor(1024, shape=(32, 128)))
     y = dist.bind_window(ctx, Tensor(17408, shape=(32, 128)))
     ready = dist.bind_window(ctx, Tensor(33792, "uint64", (32, 8)), signal=True)
-    dist.wait(kernel(x, y, ready, ctx=ctx, stream=1))
+    step = dist.bind_window(ctx, Tensor(35840, "uint64", (8,)), signal=True)
+    dist.wait(kernel(x, y, ready, step, ctx=ctx, stream=1))
     (table,) = native.suffixes
     assert table[:3] == (1024, 81920, 1024)
     assert table[3::2] == tuple(range(100, 132))

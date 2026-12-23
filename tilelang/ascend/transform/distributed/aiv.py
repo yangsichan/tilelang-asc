@@ -2,12 +2,12 @@
 
 from tvm import arith, ir, tirx
 
-from .distributed import _name
+from . import _name
 
-_DATA = {"v3_read", "v3_write", "v3_write_notify", "v3_write_value"}
-_CONTROL = {"v3_commit", "v3_drain"}
+_DATA = {"aiv_read", "aiv_write", "aiv_write_notify", "aiv_write_value"}
+_CONTROL = {"aiv_commit", "aiv_drain"}
 _CTP = _DATA | _CONTROL
-_PUBLIC = {"v3_write_notify": "write", "v3_write_value": "write", "v3_poll": "wait_until", "v3_read_signal": "atomic_load"}
+_PUBLIC = {"aiv_write_notify": "write", "aiv_write_value": "write", "aiv_poll": "wait_until", "aiv_read_signal": "atomic_load"}
 
 
 def _lane_count(kernel, analyzer):
@@ -92,10 +92,10 @@ def prepare_aiv_comm(kernel):
                 for item in submitted:
                     if ir.structural_equal(item.args[0], op.args[0]) and not same_domain(item, op):
                         raise ValueError("Drain the channel before reusing its workspace for different peers or lanes")
-            if name in {"v3_read", "v3_write"} and int(op.args[-1]) == 0:
+            if name in {"aiv_read", "aiv_write"} and int(op.args[-1]) == 0:
                 pending.append(op)
                 continue
-            if name == "v3_commit":
+            if name == "aiv_commit":
                 if not 1 <= len(pending) <= 8:
                     raise ValueError("CommRW commit requires 1..8 contiguous staged transfers")
                 if not all(same_domain(item, op) for item in pending):
@@ -107,11 +107,11 @@ def prepare_aiv_comm(kernel):
             elif pending:
                 raise ValueError("CommRW staged transfers must be followed by commit in the same block")
 
-            if name == "v3_drain":
+            if name == "aiv_drain":
                 completed = [item for item in submitted if same_domain(item, op)]
                 if not completed:
                     raise ValueError("CommRW drain requires a matching submission in the same block")
-                if all(_name(item) != "v3_read" for item in completed):
+                if all(_name(item) != "aiv_read" for item in completed):
                     write_only_drains.add(op)
                 submitted = [item for item in submitted if not same_domain(item, op)]
             elif name in _DATA:
@@ -131,12 +131,12 @@ def prepare_aiv_comm(kernel):
             if name in _CTP:
                 required.add(node)
                 protocols.add("ub_ctp")
-            if name == "v3_pull":
+            if name == "aiv_pull":
                 protocols.add("ub_mem")
-            if name in {"v3_poll", "v3_read_signal"}:
+            if name in {"aiv_poll", "aiv_read_signal"}:
                 protocols.add("ub_ctp")
-            if name.startswith("v3_"):
-                operations.append(_PUBLIC.get(name, name[3:]))
+            if name.startswith("aiv_"):
+                operations.append(_PUBLIC.get(name, name.removeprefix("aiv_")))
 
     tirx.stmt_functor.post_order_visit(kernel.body, visit)
     if required != verified:
@@ -151,4 +151,4 @@ def prepare_aiv_comm(kernel):
     body = tirx.stmt_functor.ir_transform(kernel.body, None, rewrite, ["tirx.Call"])
     paths = tuple(path for path in ("ub_mem", "ub_ctp") if path in protocols)
     lanes = _lane_count(kernel, analyzer) if required else 1
-    return kernel.with_body(body).with_attr("tl.distributed.v3", 1), paths, tuple(operations), lanes
+    return kernel.with_body(body).with_attr("tl.distributed.aiv", 1), paths, tuple(operations), lanes

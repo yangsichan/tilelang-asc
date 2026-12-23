@@ -31,7 +31,6 @@ __all__ = [
     "alloc_window",
     "close",
     "finalize",
-    "host",
     "wait",
     "init_mesh",
     "alloc_local",
@@ -82,21 +81,11 @@ def init_mesh(devices, mesh_shape, *, library=None, protocols=None, config=None)
             raise RuntimeError("Finalize bound ranks before initializing a standalone mesh")
         if _mc2_context is not None:
             raise RuntimeError("Finalize the active MC2 context before initializing a standalone mesh")
-        if config is not None:
-            if not isinstance(config, InitConfig) or library is not None or protocols is not None:
-                raise TypeError("Pass a single dist.InitConfig or explicit mesh keyword arguments")
-            config.validate_mesh()
-            return _init_mesh(
-                devices,
-                mesh_shape,
-                library=config.library,
-                protocols=config.protocols,
-                lanes=config.lanes,
-                arena_bytes=config.arena_bytes,
-                timeout_ms=config.timeout_ms,
-                mc2_engine=config.mc2_engine,
-            )
-        return _init_mesh(devices, mesh_shape, library=library, protocols=("ub_mem",) if protocols is None else protocols)
+        if config is None:
+            config = InitConfig(library=library, protocols=("ub_mem",) if protocols is None else tuple(protocols))
+        elif not isinstance(config, InitConfig) or library is not None or protocols is not None:
+            raise TypeError("Pass a single dist.InitConfig or explicit mesh keyword arguments")
+        return _init_mesh(devices, mesh_shape, config)
 
 
 def init(*, mc2):
@@ -112,7 +101,7 @@ def init(*, mc2):
         return _mc2_context
 
 
-def alloc_window(shape, dtype=None, *, ctx=None, mesh=None, protocols=None, signal=False):
+def alloc_window(shape, dtype=None, *, ctx=None, mesh=None, signal=False):
     """Allocate a peer-visible window on every device in a standalone mesh.
 
     Data windows require a dtype and are left uninitialized. With signal=True,
@@ -124,8 +113,6 @@ def alloc_window(shape, dtype=None, *, ctx=None, mesh=None, protocols=None, sign
         mesh = ctx
     if not isinstance(mesh, MeshContext):
         raise TypeError("Expected a standalone mesh from dist.init_mesh")
-    if protocols is not None and set(protocols) != set(mesh.protocols):
-        raise ValueError("Mesh windows use the complete protocol set of their registered arena")
     if type(signal) is not bool:
         raise TypeError("signal must be a boolean")
     if not signal:
@@ -155,25 +142,6 @@ def alloc_local(shape, dtype, *, mesh):
     return mesh._buffer(shape, dtype, shared=False)
 
 
-class _Host:
-    @staticmethod
-    def barrier(*, mesh):
-        """Drain all private streams of a standalone mesh."""
-        if not isinstance(mesh, MeshContext):
-            raise TypeError("Expected a standalone mesh from dist.init_mesh")
-        with mesh._lock:
-            mesh._require()
-            work = mesh._work
-            if work is not None:
-                mesh._wait(work)
-            else:
-                mesh._sync()
-            return MeshWork(mesh, _done=True)
-
-
-host = _Host()
-
-
 def wait(work):
     """Wait for the submitted work and propagate any error."""
     if isinstance(work, RankWork):
@@ -183,7 +151,7 @@ def wait(work):
             return work.wait()
     if isinstance(work, MeshWork):
         return work._mesh._wait(work)
-    raise TypeError("Expected a work handle from a distributed kernel or dist.host.barrier")
+    raise TypeError("Expected a work handle from a distributed kernel")
 
 
 def close(resource):

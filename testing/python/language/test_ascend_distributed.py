@@ -1,4 +1,4 @@
-"""V3 communication frontend and region checks."""
+"""Distributed communication frontend and region checks."""
 
 import pytest
 
@@ -31,7 +31,7 @@ def test_channel_ir_round_trip():
     names = [op.op.name for op in calls(transfer)]
     assert "tl.distributed.world_size" in names
     assert "tl.distributed.rank" in names
-    assert names.index("tl.distributed.v3_write") < names.index("tl.distributed.v3_drain")
+    assert names.index("tl.distributed.aiv_write") < names.index("tl.distributed.aiv_drain")
     restored = ir.load_json(ir.save_json(transfer))
     assert [op.op.name for op in calls(restored)] == names
 

@@ -4,21 +4,17 @@
 #include <stdint.h>
 #include <adv_api/hccl/hccl.h>
 #include <adv_api/kernel_tiling.h>
-#include "distributed_v3.h"
+#include "distributed_aiv.h"
 
-#ifndef TL_MC2_BLOCKS
-#define TL_MC2_BLOCKS 1
-#endif
+namespace tl::distributed {
 
-namespace tl::dist_v3 {
-
-// The first 144 bytes are the original single-block, pure MC2 ABI. Multi-block
+// A pure single-block collective needs only the first 144 bytes. Multi-block
 // launches provide a zeroed uint64_t completion counter in GM. For a physical
 // 1C2V launch, one arrival counter per block follows the completion counter.
 // Window writes also require these counters for one block. The first 64-byte
 // boundary after them holds four uint64 rows per write, one entry per peer,
 // with each new table starting on a 64-byte boundary.
-// AIV operations use the usual V3 peer rows and CommRW table after the mesh.
+// AIV operations use the peer rows and CommRW table after the mesh.
 struct Launch {
   uint64_t context;
   uint64_t init_tiling;
@@ -57,7 +53,7 @@ class Context : public AivContext {
                                           : (!kMixed && kUseEpoch);
 
 public:
-#ifdef TL_V3_COMM_RW
+#ifdef TL_CTP_LANES
   using AivContext::Commit;
 #endif
 
@@ -346,4 +342,4 @@ private:
   __gm__ const Launch* launch_;
 };
 
-} // namespace tl::dist_v3
+} // namespace tl::distributed

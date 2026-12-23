@@ -57,8 +57,8 @@ CollectGlobalWriteBufferVars(const PrimFunc &f) {
       // even a read-only parameter, including views of the same allocation.
       if (const auto *op = call->op.as<OpNode>()) {
         external_writes |= call->op.same_as(ascend_wait_control()) ||
-                           op->name == "tl.distributed.v3_poll" ||
-                           op->name == "tl.distributed.v3_read" ||
+                           op->name == "tl.distributed.aiv_poll" ||
+                           op->name == "tl.distributed.aiv_read" ||
                            op->name == "tl.distributed.mc2_wait";
       }
       if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
