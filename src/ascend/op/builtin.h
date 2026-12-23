@@ -302,6 +302,14 @@ TVM_DLL const Op &ascend_set_copy_pad_value();
 TVM_DLL const Op &ascend_copy_ubuf_to_gm();
 
 /*!
+ * \brief Copy equal-length bursts between UB buffers on PIPE_V.
+ *
+ * ascend_copy_ubuf_to_ubuf(dst, src, burst_count, burst_len, src_gap, dst_gap)
+ * The burst length and both gaps are measured in 32-byte blocks.
+ */
+TVM_DLL const Op &ascend_copy_ubuf_to_ubuf();
+
+/*!
  * \brief Ascend DMA copy from GM to CBuf (L1).
  *
  * ascend_copy_gm_to_cbuf(dst, src, sid, loop1_src_stride, l2_cache_ctrl,
