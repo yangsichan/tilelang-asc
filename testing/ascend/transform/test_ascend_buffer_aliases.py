@@ -52,6 +52,21 @@ def test_dma_read_requires_a_completion_edge_before_reuse(release):
     assert _may_alias(after, a, b) == (release in ("MTE3_MTE2", "PIPE_ALL"))
 
 
+@pytest.mark.parametrize("release", ["none", "MTE3_MTE2", "V_MTE2"])
+def test_ub_to_ub_reuse_requires_vector_completion(release):
+    gm = tirx.decl_buffer((64,), "float32", name="gm")
+    src = tirx.decl_buffer((64,), "float32", name="src", scope="shared.dyn")
+    dst = tirx.decl_buffer((64,), "float32", name="dst", scope="shared.dyn")
+    later = tirx.decl_buffer((64,), "float32", name="later", scope="shared.dyn")
+    move = _call("ascend_copy_ubuf_to_ubuf", dst.access_ptr("w"), src.access_ptr("r"), 1, 8, 0, 0)
+    between = [] if release == "none" else _flags(release)
+    before = _module([src, dst, later], [_load(gm, src), *_flags("MTE2_V"), move, *between, _load(gm, later)], gm)
+    after = transform.InferBufferAliases()(before)
+    assert not _may_alias(after, src, dst)
+    assert _may_alias(after, src, later) == (release == "V_MTE2")
+    assert _may_alias(after, dst, later) == (release == "V_MTE2")
+
+
 @pytest.mark.parametrize("release_pipe", ["S_MTE2", "V_MTE2"])
 def test_pad_value_operand_is_scalar_even_inside_vector_block(release_pipe):
     gm = tirx.decl_buffer((64,), "float32", name="gm")
