@@ -13,7 +13,7 @@ STRIPES = LANES // WORLD
 PACK, PARTIAL = 21504, 40960
 
 
-@tilelang.jit(target="ascend", execution_backend="distributed")
+@tilelang.jit(target="ascend")
 def exchange_kernel(words, broadcast):
     @T.prim_func
     def send(
@@ -59,7 +59,7 @@ class Transport:
 
     def __init__(self, group, kernels):
         import torch
-        from tilelang.ascend.distributed._aiv_runtime import _Native
+        from tilelang.ascend.distributed._runtime import _Native
 
         self.rank = rank = group.rank()
         device = torch.device("npu", rank)
@@ -112,7 +112,7 @@ class Transport:
         seq = self.seq[i]
         kernel, windows, rx = self.ops[i][seq % 2]
         produce(*args, self.steps[i], seq + 1)
-        mesh.launch(kernel, *windows, ctx=self.ctx)
+        kernel(*windows, ctx=self.ctx)
         self.seq[i] = seq + 1
         return rx
 
@@ -122,4 +122,4 @@ class Transport:
 
 if __name__ == "__main__":
     for kernel in compile_exchanges():
-        print(kernel.adapter.kernel.dump_plan())
+        print(kernel.artifact.communication.dump_plan())

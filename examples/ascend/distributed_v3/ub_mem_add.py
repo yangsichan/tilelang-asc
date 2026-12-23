@@ -9,7 +9,7 @@ from tilelang.ascend import language as T
 ROWS, WIDTH = 4, 64  # One block per row and one FP32 SIMD vector per block.
 
 
-@tilelang.jit(target="ascend", execution_backend="distributed")
+@tilelang.jit(target="ascend")
 def ub_mem_add():
     @T.prim_func
     def pull_add(X: T.Tensor((ROWS, WIDTH), "float32"), Y: T.Tensor((ROWS, WIDTH), "float32")):
@@ -44,7 +44,7 @@ def check(ctx, kernel):
     for rank in range(2):
         x.copy_from(rank, inputs[rank])
 
-    dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+    dist.wait(kernel(x, y, ctx=ctx))
     for rank in range(2):
         np.testing.assert_allclose(y.numpy(rank), inputs[0] + inputs[1], rtol=1e-6, atol=1e-6)
 

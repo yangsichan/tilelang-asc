@@ -107,7 +107,7 @@ CASES = {
 
 
 def _jit_for_engine(engine):
-    @tilelang.jit(target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": engine})
+    @tilelang.jit(target="ascend", pass_configs={"tl.ascend.mc2_engine": engine})
     def collective(func):
         return func
 
@@ -123,7 +123,7 @@ def run(group, name, *tensors, engine="ccu"):
     ctx = dist.init(mc2=dist.Mc2Config(engine=engine, group=group))
     try:
         kernel = _JIT_BY_ENGINE[engine](func)
-        request = dist.launch(kernel, *tensors, ctx=ctx)
+        request = kernel(*tensors, ctx=ctx)
         dist.wait(request)
     finally:
         dist.finalize(ctx=ctx)
@@ -184,7 +184,7 @@ def check(mesh, name, kernel, *, warmup=0, iterations=0):
     args.extend(upload(table) for table in tables)
 
     def launch():
-        dist.wait(dist.launch(kernel, *args, mesh=mesh))
+        dist.wait(kernel(*args, ctx=mesh))
 
     launch()
     for rank in range(2):

@@ -20,8 +20,6 @@ public:
   using CodeGenC::PrintType;
 
   void Init(bool output_ssa);
-  // Only the distributed JIT uses the mesh launch record.
-  void EnableDistributedMesh(int world) { distributed_mesh_world_ = world; }
   void AddFunction(const PrimFunc &f);
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintType(DataType t, std::ostream &os) final; // NOLINT(*)
@@ -114,7 +112,6 @@ private:
   int simdvf_helper_counter_{0};
   VFMode vf_mode_{VFMode::kNone};
 
-  int distributed_mesh_world_{0};
   bool has_distributed_{false};
   bool inside_distributed_vector_{false};
   bool EmitDistributed_(const CallNode *op, std::ostream &os);

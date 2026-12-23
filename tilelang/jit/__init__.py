@@ -133,7 +133,7 @@ def compile(
         The TileLang TIR function to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -203,6 +203,7 @@ def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask
             config.target_host,
             config.execution_backend,
             config.verbose,
+            task.pass_configs,
         )
         return cache.compile_to_disk(
             task.func,
@@ -242,7 +243,7 @@ def _par_compile_process(
         return []
 
     cache_dir = os.pathsep.join(env.get_cache_read_dirs())
-    cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
+    cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose, pass_configs)
     if not cache.supports_disk_cache:
         raise ValueError(
             f'executor="process" does not support execution_backend="{backend_context.execution_backend.name}" '
@@ -257,6 +258,8 @@ def _par_compile_process(
         try:
             fn_out_idx, fn_pass_configs, fn_compile_flags = _merge_func_compile_args(func, out_idx, pass_configs, compile_flags)
             normalized_pc = normalize_pass_configs(fn_pass_configs)
+            if normalized_pc.get("tl.ascend.mc2_engine") is not None:
+                raise ValueError('executor="process" requires persistent host executables, unavailable for MC2')
             key, cached_kernel = cache.lookup(
                 func=func,
                 out_idx=fn_out_idx,
@@ -359,7 +362,7 @@ def par_compile(
         The TileLang TIR functions to compile and wrap.
     out_idx : Union[List[int], int], optional
         Index(es) of the output tensors to return (default: None).
-    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"], optional
+    execution_backend : Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
         Execution backend to use for kernel execution. If None, reads from
         TILELANG_EXECUTION_BACKEND environment variable (defaults to "auto").
     target : str, dict, or tvm.target.Target, optional
@@ -582,6 +585,8 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             else:
                 raise ValueError(f"Invalid function type: {type(self.func)}")
         assert isinstance(tir, PrimFunc), f"target function must be a PrimFunc but got {type(tir)}"
+        if self.mode == "eager" and tir.attrs and "tl.distributed.mesh_shape" in tir.attrs:
+            raise ValueError("Distributed JIT requires a lazy function returning a PrimFunc")
         return tir
 
     def _infer_jit_mode(self, *args: _P.args, **kwargs: _P.kwargs) -> Literal["lazy", "eager"]:
@@ -603,8 +608,6 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         if self.mode == "auto":
             self.mode = self._infer_jit_mode(*args, **kwargs)
         self.func.set_mode(self.mode)
-        if self.mode == "eager" and self.execution_backend == "distributed":
-            raise ValueError("Distributed JIT requires a lazy function returning a PrimFunc")
         if self.mode == "eager" and self.out_idx is not None:
             raise ValueError("out_idx is only supported in lazy mode. In eager mode, use T.empty() to declare output tensors instead.")
         return self.mode
@@ -778,7 +781,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             return kernel
 
 
-ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"]
+ExecutionBackend = Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"]
 
 
 @overload

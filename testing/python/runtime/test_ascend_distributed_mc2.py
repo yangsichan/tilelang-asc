@@ -13,7 +13,7 @@ import pytest
 import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend import language as T
-from tilelang.ascend.distributed import _aiv_runtime, _mc2_service, _mesh, codegen
+from tilelang.ascend.distributed import _mc2_service, _mesh, _runtime, codegen
 from tilelang.testing import without_kernel_cache
 
 
@@ -26,8 +26,8 @@ def gather(Z: T.Tensor((4,), "float32"), A: T.Tensor((8,), "float32")):
 
 
 @without_kernel_cache()
-def compile_gather():
-    return tilelang.compile(gather, target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": "ccu"})
+def compile_gather(backend="tvm_ffi"):
+    return tilelang.compile(gather, target="ascend", execution_backend=backend, pass_configs={"tl.ascend.mc2_engine": "ccu"})
 
 
 def tensor(size, ptr):
@@ -41,7 +41,8 @@ def tensor(size, ptr):
     )
 
 
-def test_mc2_borrowed_group(monkeypatch):
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_mc2_borrowed_group(monkeypatch, backend):
     group = Mock()
     group.size.return_value, group.rank.return_value = 2, 1
     session = group.bind_tilelang_mc2.return_value
@@ -50,25 +51,28 @@ def test_mc2_borrowed_group(monkeypatch):
     ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
     x, y = tensor(4, 1024), tensor(8, 2048)
     try:
-        kernel = compile_gather()
+        kernel = compile_gather(backend)
+        host_source = kernel.get_host_source()
+        assert host_source == str(kernel.artifact.host_mod)
+        assert "tl_dist_record" in host_source
         group.bind_tilelang_mc2.assert_called_once_with(engine="ccu")
         session.validate.assert_not_called()
         with pytest.raises(ValueError, match="disjoint"):
-            dist.launch(kernel, x, tensor(8, 1024), ctx=ctx)
-        work = dist.launch(kernel, x, y, ctx=ctx)
+            kernel(x, tensor(8, 1024), ctx=ctx)
+        work = kernel(x, y, ctx=ctx)
         session.validate.assert_called_once_with(kernel.artifact.communication)
         session.launch.assert_called_once_with(kernel.artifact.communication, b"binary", (y, x), sequence=0)
         dist.wait(work)
         dist.wait(work)
         session.launch.return_value.wait.assert_called_once()
-        dist.launch(kernel, x, y, ctx=ctx)
+        kernel(x, y, ctx=ctx)
     finally:
         dist.finalize(ctx=ctx)
     assert session.launch.return_value.wait.call_count == 2
     session.close.assert_called_once()
     group.destroy.assert_not_called()
     with pytest.raises(RuntimeError, match="closed"):
-        dist.launch(kernel, x, y, ctx=ctx)
+        kernel(x, y, ctx=ctx)
 
 
 def test_mc2_rebind(monkeypatch):
@@ -87,7 +91,7 @@ def test_mc2_rebind(monkeypatch):
         ctx = init()
         try:
             for _ in range(2):
-                dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+                dist.wait(kernel(x, y, ctx=ctx))
             ctx.session.validate.assert_called_once_with(kernel.artifact.communication)
             ctx.session.launch.assert_called_with(kernel.artifact.communication, b"binary", (y, x), sequence=1)
         finally:
@@ -98,7 +102,7 @@ def test_mc2_rebind(monkeypatch):
         ctx = init(**ctx_args)
         try:
             with pytest.raises(ValueError, match=error):
-                dist.launch(kernel, x, y, ctx=ctx)
+                kernel(x, y, ctx=ctx)
             ctx.session.launch.assert_not_called()
         finally:
             dist.finalize(ctx=ctx)
@@ -127,6 +131,14 @@ def write(x: T.Tensor((16,), "float32"), tables: T.Tensor((8,), "uint64")):
             x, send_offsets=tables[:2], send_sizes=tables[2:4], remote_win_offset=rank * 16, local_data_size=16, commit=True
         )
         T.mc2_wait(work)
+
+
+def _mock_mc2_binary(native):
+    """Emulate the ACL binary operations used by the mesh and bound-rank MC2 paths."""
+    native.load = lambda blob, size, config, out: native.alloc(out, size, None)
+    native.function = lambda binary, name, out: setattr(out._obj, "value", binary.value + 1)
+    native.unload = native.free
+    native.submit = Mock()
 
 
 @pytest.mark.parametrize("engine", ["ccu", "aicpu_ts"])
@@ -175,6 +187,7 @@ def test_mc2_mesh_tables_and_workspace(monkeypatch, engine):
     api.thread_res_get_info.side_effect = lambda comm, *args: setattr(args[-1]._obj, "value", 400 + comm)
     native.configured_group, native.copy = group, copy
     native.alloc = lambda out, *_: setattr(out._obj, "value", next(addresses))
+    _mock_mc2_binary(native)
     native.rank = lambda comm, out: setattr(out._obj, "value", comm % 10 - 1)
     native.windows = Mock(wraps=native.windows)
     native.sync = Mock(wraps=native.sync)
@@ -183,7 +196,7 @@ def test_mc2_mesh_tables_and_workspace(monkeypatch, engine):
     monkeypatch.setattr(codegen, "compile_device", lambda _: b"binary")
 
     def compile_kernel(func):
-        return tilelang.compile(func, target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": engine})
+        return tilelang.compile(func, target="ascend", pass_configs={"tl.ascend.mc2_engine": engine})
 
     mesh = dist.init_mesh([2, 0], (2,), config=dist.InitConfig(protocols=("ub_mem",), mc2_engine=engine))
     try:
@@ -198,18 +211,19 @@ def test_mc2_mesh_tables_and_workspace(monkeypatch, engine):
             invalid[index] = value
             tables.copy_from(1, invalid)
             with pytest.raises(ValueError, match=error):
-                dist.launch(k, x, y, tables, mesh=mesh)
+                k(x, y, tables, ctx=mesh)
         api.alloc_resource.assert_not_called()
         tables.copy_from(1, row)
-        dist.wait(dist.launch(k, x, y, tables, mesh=mesh))
+        dist.wait(k(x, y, tables, ctx=mesh))
         windows = {c.args[0] for c in native.windows.call_args_list}
         assert len(set(starts)) == 2 and windows.isdisjoint(starts)  # Ordinary collectives use HCCL scratch.
         assert len(set(workers.values())) == 2
         # A tiling cache hit after a different operation must reselect its tasks.
         src = dist.alloc_local((4,), "float32", mesh=mesh)
         dst = dist.alloc_local((8,), "float32", mesh=mesh)
-        dist.wait(dist.launch(compile_kernel(gather), src, dst, mesh=mesh))
-        dist.wait(dist.launch(k, x, y, tables, mesh=mesh))
+        gather_kernel = compile_kernel(gather)
+        dist.wait(gather_kernel(src, dst, ctx=mesh))
+        dist.wait(k(x, y, tables, ctx=mesh))
         assert all(commands[comm] == [8, 6, 8] for comm in starts)
         if engine == "ccu":
             dist.alloc_window((8,), "float32", mesh=mesh)
@@ -218,12 +232,14 @@ def test_mc2_mesh_tables_and_workspace(monkeypatch, engine):
             tables.copy_from(1, np.array([0, 16, 16, 999, 0, 0, 0, 0], np.uint64))
             tables.copy_from(0, np.array([0, 16, 999, 17, 0, 0, 0, 0], np.uint64))
             with pytest.raises(ValueError, match="Overlapping"):
-                dist.launch(window_write, x, tables, mesh=mesh)
+                window_write(x, tables, ctx=mesh)
             tables.copy_from(0, np.array([0, 16, 999, 16, 0, 0, 0, 0], np.uint64))
-            dist.wait(dist.launch(window_write, x, tables, mesh=mesh))
+            dist.wait(window_write(x, tables, ctx=mesh))
             assert set(starts[-2:]) == windows
     finally:
         dist.finalize(mesh=mesh)
+    assert native.submit.call_count == len(starts)
+    assert all(call.args[5] == len(call.args[4]) * C.sizeof(C.c_void_p) for call in native.submit.call_args_list)
     assert {c.args[0] for c in native.sync.call_args_list} >= {(500 if engine == "ccu" else 400) + comm for comm in starts}
     assert sum(c[0] == "destroy" for c in native.calls) == (6 if engine == "ccu" else 2)
     assert {c[-1] for c in native.calls if c[0] == "comm_destroy"} == windows | set(starts)
@@ -240,17 +256,18 @@ def test_mc2_rank_scalar_abi_and_inflight_records(monkeypatch):
             T.mc2_wait(work)
 
     native, g = Native(), group()
-    native.write_record, native.submit, native.copy = Mock(), Mock(), Mock()
-    monkeypatch.setattr(_aiv_runtime, "_Native", lambda _: native)
+    _mock_mc2_binary(native)
+    native.write_record, native.copy = Mock(), Mock()
+    monkeypatch.setattr(_runtime, "_Native", lambda _: native)
     monkeypatch.setattr(codegen, "compile_device", lambda _: b"binary")
     g.bind_tilelang_mc2 = Mock()
     session = g.bind_tilelang_mc2.return_value
     session.device, session.prepare.return_value = 5, (111, 222)
-    k = tilelang.compile(reduce, target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": "ccu"})
+    k = tilelang.compile(reduce, target="ascend", pass_configs={"tl.ascend.mc2_engine": "ccu"})
     ctx = dist.bind(group=g, mesh_shape=(2,))
     try:
         x, y = Tensor(1024), Tensor(2048)
-        first, second = (dist.launch(k, x, y, n, ctx=ctx, stream=42) for n in (8, 4))
+        first, second = (k(x, y, n, ctx=ctx, stream=42) for n in (8, 4))
         session.prepare.assert_called_with(k.artifact.communication, (y, x, 4), sequence=1, stream=42)
         record = second._record
         assert bytes(native.submit.call_args.args[4]) == struct.pack("@PPiP", 2048, 1024, 4, record)

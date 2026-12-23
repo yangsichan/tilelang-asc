@@ -9,7 +9,7 @@ from tilelang.ascend import language as T
 BLOCKS, WIDTH = 32, 128
 
 
-@tilelang.jit(target="ascend", execution_backend="distributed")
+@tilelang.jit(target="ascend")
 def ub_ctp_lanes():
     @T.prim_func
     def exchange_rows(
@@ -39,7 +39,7 @@ def check(ctx, kernel):
     ready = dist.alloc_window((BLOCKS, 8), ctx=ctx, signal=True)
     for rank in range(2):
         x.copy_from(rank, inputs[rank])
-    dist.wait(dist.launch(kernel, x, y, ready, ctx=ctx))
+    dist.wait(kernel(x, y, ready, ctx=ctx))
     for rank in range(2):
         np.testing.assert_array_equal(y.numpy(rank), inputs[1 - rank])
         np.testing.assert_array_equal(ready.numpy(rank)[:, 0], np.ones(BLOCKS, dtype=np.uint64))

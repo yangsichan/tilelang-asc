@@ -2,7 +2,7 @@
 
 import ctypes as C
 
-from ._aiv_runtime import _DEVICE_TO_HOST, _Q
+from ._runtime import _DEVICE_TO_HOST, _Q
 
 
 def _table(mesh, order, rank, binding):

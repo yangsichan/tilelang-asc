@@ -39,13 +39,32 @@ def test_mesh_launch_metadata_and_copy_offsets():
     assert ".Rank()" in a.source
 
 
-def test_real_mesh_jit():
-    if not bisheng.get_cann_version(bisheng.get_cann_home()).startswith(("9.1.0", "9.2.1")):
-        pytest.skip("Compiling AIV communication kernels requires CANN 9.1.0 or 9.2.1")
-    kernel = tilelang.compile(pull, target="ascend", execution_backend="distributed")
+@pytest.mark.parametrize("backend", ["tvm_ffi", "cython"])
+def test_real_mesh_jit(backend, monkeypatch, tmp_path):
+    if not bisheng.get_cann_version(bisheng.get_cann_home()).startswith(("9.1.0", "9.2.1", "9.3.0-beta.1")):
+        pytest.skip("Requires a supported UB_MEM compiler")
+    from tilelang.cache import _resolve_cache_dispatch
+    from tilelang.jit.kernel import JITKernel
+
+    monkeypatch.setattr(tilelang.env, "TILELANG_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(tilelang.env, "is_cache_enabled", lambda: True)
+    cache, _, _ = _resolve_cache_dispatch("ascend", None, backend, False)
+    monkeypatch.setattr(cache, "_memory_cache", {})
+    kernel = tilelang.compile(pull, target="ascend", execution_backend=backend)
+    assert tilelang.compile(pull, target="ascend", execution_backend=backend) is kernel
+    assert kernel.execution_backend == backend
+    assert "tl_dist_record" in kernel.adapter.get_host_source()
+    assert len(kernel.params) == 2
     dist_source = kernel.artifact.communication
     assert dist_source.mesh_shape == (2, 2) and dist_source.lanes == 1
     assert kernel.get_kernel_source() == dist_source.source
+
+    cache._memory_cache.clear()
+    monkeypatch.setattr(JITKernel, "_compile_artifact", lambda *_: pytest.fail("unexpected recompile"))
+    restored = tilelang.compile(pull, target="ascend", execution_backend=backend)
+    assert restored.artifact.communication == dist_source
+    assert type(restored.adapter) is type(kernel.adapter)
+    assert len(restored.params) == 2
 
 
 def test_mesh_rejects_oversized_local_grid():
@@ -114,8 +133,6 @@ def test_grid_only_launch_keeps_local_bindings_and_abi():
         assert func.attrs.get("tl.distributed.mesh_shape") is None
         code = tilelang.lower(func, target="ascend", runtime_only=True).kernel_source
         assert "tl_dist_launch" not in code
-        with pytest.raises(ValueError, match="explicit mesh="):
-            tilelang.compile(func, target="ascend", execution_backend="distributed")
 
 
 @without_kernel_cache()
@@ -130,7 +147,7 @@ def test_window_pull_requires_explicit_mesh():
     with pytest.raises(ValueError, match="explicit mesh="):
         tilelang.lower(missing_mesh, target="ascend", runtime_only=True)
     with pytest.raises(ValueError, match="explicit mesh="):
-        tilelang.compile(missing_mesh, target="ascend", execution_backend="distributed")
+        tilelang.compile(missing_mesh, target="ascend")
 
 
 def test_mixed_mesh_prefixes_both_coordinates_and_preserves_default_sid():

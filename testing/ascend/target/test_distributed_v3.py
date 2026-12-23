@@ -322,7 +322,7 @@ def test_reject_cross_lane_commit():
 def _jit_mesh(func, devices):
     from tilelang.ascend import distributed as dist
 
-    kernel = tilelang.compile(func, target="ascend", execution_backend="distributed")
+    kernel = tilelang.compile(func, target="ascend")
     dist_source = kernel.artifact.communication
     print(dist_source.plan, flush=True)
     config = dist.InitConfig(protocols=dist_source.protocols, lanes=dist_source.lanes)
@@ -344,7 +344,7 @@ def _test_peers(devices):
         for r in range(4):
             x.copy_from(r, data[r])
             y.copy_from(r, np.zeros_like(data))
-        dist.wait(dist.launch(kernel, x, y, flag, seen, ctx=ctx))
+        dist.wait(kernel(x, y, flag, seen, ctx=ctx))
         for r in range(4):
             expected = data.copy()
             expected[r] = 0
@@ -371,7 +371,7 @@ def _device_test(func, devices):
                 args[0].copy_from(rank, x[rank])
                 for y in args[1:]:
                     y.copy_from(rank, np.zeros(y.shape, dtype=y.dtype))
-            dist.wait(dist.launch(kernel, *args, ctx=ctx))
+            dist.wait(kernel(*args, ctx=ctx))
             for rank in range(2):
                 np.testing.assert_array_equal(args[1].numpy(rank), x[1 - rank])
                 if func is exchange or func is batch:

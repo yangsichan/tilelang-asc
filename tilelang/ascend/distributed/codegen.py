@@ -13,9 +13,10 @@ from tilelang.ascend.transform.distributed import _name, has_distributed_calls
 from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
 from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.contrib import bisheng
-from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
+from tilelang.engine.lower import _prepare_device_codegen_mod, host_codegen, lower_to_host_device_ir
 from tilelang.engine.param import CompiledArtifact
 from tilelang.env import TILELANG_TEMPLATE_PATH
+from tilelang.transform import PassConfigKey
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,20 @@ class DistributedSource:
     mc2_tasks: tuple[Mc2Task, ...] = ()
     aiv_plan: tuple[str, ...] = ()
 
+    def dump_plan(self):
+        """Summarize static AIV sites, including those in a kernel with MC2 tasks."""
+        operations = self.aiv_plan if self.mc2_tasks else self.plan
+        return dict(
+            protocols=self.protocols,
+            blocks=self.blocks,
+            mixed=self.mixed,
+            operations=operations,
+            lanes=self.lanes if "ub_ctp" in self.protocols else 0,
+            comm_workspace_bytes=512 if "ub_ctp" in self.protocols else 0,
+            waits=tuple(op for op in operations if op in {"drain", "wait_until"}),
+            explicit_commits=sum(op == "commit" for op in operations),
+        )
+
 
 @dataclass(kw_only=True)
 class DistributedArtifact(CompiledArtifact):
@@ -49,7 +64,7 @@ class DistributedArtifact(CompiledArtifact):
 
 def export_source(func: tirx.PrimFunc, *, backend: str = "aiv_comm") -> DistributedSource:
     """Inspect JIT source and communication requirements without compiling a device image."""
-    context = create_backend_context("ascend", None, "distributed")
+    context = create_backend_context("ascend", None, "tvm_ffi")
     return lower_distributed(func, context, backend=backend).communication
 
 
@@ -76,13 +91,24 @@ def _assign_mc2_owner(kernel, owner):
     return kernel.with_body(tirx.stmt_functor.ir_transform(kernel.body, None, remap, ["tirx.AttrStmt"]))
 
 
-def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: str) -> DistributedArtifact:
+def lower_distributed(
+    func: tirx.PrimFunc,
+    context: BackendContext,
+    *,
+    backend: str,
+    runtime_only: bool = False,
+    enable_host_codegen: bool = False,
+    enable_device_compile: bool = False,
+) -> DistributedArtifact:
     """Lower once using the caller's target and pass context."""
     if not isinstance(func, tirx.PrimFunc):
         raise ValueError("Expected one distributed PrimFunc")
     mc2 = {"mc2_aicpu_ts": "aicpu_ts", "mc2_ccu": "ccu"}.get(backend)
     if not mc2 and backend != "aiv_comm":
         raise ValueError(f"Unknown distributed backend: {backend}")
+    target_arch = bisheng.get_target_npu_arch(context.target)
+    if target_arch != "dav-3510":
+        raise ValueError("The distributed compiler currently targets dav-3510")
     shape = tuple(int(v) for v in (func.attrs.get("tl.distributed.mesh_shape", ()) if func.attrs else ()))
     world = prod(shape)
     if not 1 <= len(shape) <= 2 or min(shape) < 1 or not 2 <= world < 2**31:
@@ -91,7 +117,7 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         raise ValueError("Expected a distributed kernel with communication operations")
 
     with context.target:
-        host, device, params, target, target_host = lower_to_host_device_ir(func, context)
+        host, device, params, target, target_host = lower_to_host_device_ir(func, context, runtime_only)
         device = _prepare_device_codegen_mod(device)
         if len(device.functions) != 1:
             raise ValueError("Distributed JIT requires one split device kernel")
@@ -99,12 +125,14 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         owner = None
         if mc2:
             kernel, owner = prepare_mc2_owner(kernel)
+        # The trailing launch record is internal, outside both user parameter tables.
+        arguments = kernel.params[:-1]
         window_params, remote_params = set(), set()
         signals, zeros = set(), set()
         mc2_tasks = ()
         aiv_ops = set()
 
-        indices = {param: i for i, param in enumerate(kernel.params)}
+        indices = {param: i for i, param in enumerate(arguments)}
 
         def param_index(region):
             base = region.args[0]
@@ -155,27 +183,37 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
             if owner is not None:
                 kernel = _assign_mc2_owner(kernel, owner)
             kernel = kernel.with_attr("tl.distributed.mc2", mc2)
+            kernel = kernel.with_attr("tl.distributed.tasks", len(mc2_tasks))
 
-        build = tvm.get_global_func("target.source.tilelang_ascend_distributed_mesh")
-        device = tvm.IRModule({gvar: kernel})
-        kernel_source = str(build(device, world))
+        kernel = kernel.with_attr("tl.distributed.world_size", world)
         blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
-        if mc2:
-            kernel_source = (
-                f"#define TL_MC2_WORLD {world}\n#define TL_MC2_TASKS {len(plan)}\n#define TL_MC2_BLOCKS {blocks}\n" + kernel_source
-            )
-            if owner is not None:
-                kernel_source = "#define TL_MC2_SINGLE_ISSUER 1\n" + kernel_source
         if "ub_ctp" in protocols:
-            kernel_source = f"#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES {lanes}\n" + kernel_source
-        kernel_source = kernel_source.replace("ascend_gemm_l1<", "tl::dist_v3::GemmConservative<")
+            kernel = kernel.with_attr("tl.distributed.ctp_lanes", lanes)
+        device = tvm.IRModule({gvar: kernel})
+        # The MC2 runtime consumes a standalone AIBIN even for kernels with AIV communication.
+        if enable_device_compile and not mc2:
+            current = tvm.transform.PassContext.current()
+            cfg = dict(current.config)
+            flags = bisheng.normalize_options(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS))
+            cfg[PassConfigKey.TL_DEVICE_COMPILE_FLAGS] = [*compile_options(backend, protocols), *flags]
+            with tvm.transform.PassContext(opt_level=current.opt_level, config=cfg):
+                module = context.codegen_device(device, compile_device=True)
+        else:
+            module = context.codegen_device(device, compile_device=False)
+        kernel_source = module.inspect_source()
+
+    rt_mod = None
+    if enable_host_codegen and not mc2:
+        host = host_codegen(host, context)
+        host.import_module(module)
+        rt_mod = host
     source = DistributedSource(
         source=kernel_source,
         symbol=str(kernel.attrs["global_symbol"]),
-        device_params=tuple(param.name for param in kernel.params),
+        device_params=tuple(param.name for param in arguments),
         window_params=tuple(sorted(window_params)),
         backend=backend,
-        target_arch=bisheng.get_target_npu_arch(target),
+        target_arch=target_arch,
         blocks=blocks,
         mesh_shape=shape,
         remote_params=tuple(sorted(remote_params)),
@@ -188,34 +226,38 @@ def lower_distributed(func: tirx.PrimFunc, context: BackendContext, *, backend: 
         mc2_tasks=mc2_tasks,
         aiv_plan=aiv_plan,
     )
-    return DistributedArtifact(host, device, params, kernel_source, target=target, target_host=target_host, communication=source)
+    return DistributedArtifact(
+        host, device, params, kernel_source, rt_mod=rt_mod, target=target, target_host=target_host, communication=source
+    )
 
 
-def compile_device(artifact: DistributedSource) -> bytearray:
-    """Compile a dav-3510 AIBIN against the selected CANN SDK."""
+def compile_options(backend, protocols):
+    """CANN options shared by TVM FFI, Cython and the MC2 runtime."""
     home = bisheng.get_cann_home()
     sdk = Path(home)
     headers = sdk / "asc" / "include"
     comm_headers = headers / "comm_api" / "aicore"
     version = bisheng.get_cann_version(home)
-    if artifact.backend == "aiv_comm":
-        if not home or not any(version == v or version.startswith(v + ".") for v in ("9.1.0", "9.2.1")):
-            raise RuntimeError("Compiling AIV communication kernels requires CANN 9.1.0 or 9.2.1")
-    elif artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+    if backend == "aiv_comm":
+        # UB_MEM needs no CommRW headers. The framework's symmetric memory
+        # provider also runs on the 9.3 SDK, whose CommRW ABI differs.
+        supported = ("9.1.0", "9.2.1") if "ub_ctp" in protocols else ("9.1.0", "9.2.1", "9.3.0-beta.1")
+        if not home or not any(version == v or version.startswith(v + ".") for v in supported):
+            raise RuntimeError(f"Compiling {protocols} requires CANN {', '.join(supported)}")
+    elif backend in {"mc2_aicpu_ts", "mc2_ccu"}:
         if not (headers / "adv_api" / "hccl" / "hccl.h").is_file():
             raise RuntimeError("MC2 requires the selected CANN SDK Hccl device API")
     else:
-        raise ValueError(f"Unknown distributed backend: {artifact.backend}")
+        raise ValueError(f"Unknown distributed backend: {backend}")
     compiler = Path(bisheng.find_bisheng_path()).resolve()
     # Relocatable shared CANN installations may symlink bin/bisheng to
     # a sibling tool directory. Match their explicit SDK entry point.
     sdk_compiler = sdk / "bin" / "bisheng"
     if not compiler.is_relative_to(sdk.resolve()) and not (
-        artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"} and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
+        backend in {"mc2_aicpu_ts", "mc2_ccu"} and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
     ):
         raise RuntimeError(f"Bisheng {compiler} does not belong to the selected CANN SDK {sdk}")
     includes = [
-        TILELANG_TEMPLATE_PATH,
         headers,
         headers / "basic_api",
         headers / "tensor_api",
@@ -226,24 +268,28 @@ def compile_device(artifact: DistributedSource) -> bytearray:
         sdk / "include" / "hcomm",
         sdk / "pkg_inc",
     ]
-    if artifact.plan and "ub_ctp" in artifact.protocols:
+    if "ub_ctp" in protocols:
         if not (comm_headers / "hcomm/hcomm.h").is_file():
             raise RuntimeError("CommRW requires CANN Hcomm device headers")
         includes.insert(0, comm_headers)
     options = [f"-I{path}" for path in includes]
-    if artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+    if backend in {"mc2_aicpu_ts", "mc2_ccu"}:
         # The SDK reads the scalar tiling buffer through its internal types.
         # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
         options.append("-fno-strict-aliasing")
-    needs_921_workaround = version == "9.2.1" or version.startswith("9.2.1.")
-    if needs_921_workaround or (artifact.backend in {"mc2_aicpu_ts", "mc2_ccu"} and version.startswith("9.3.")):
+    if version == "9.2.1" or version.startswith(("9.2.1.", "9.3.")):
         # These Bisheng/libstdc++ combinations reject constrained std::pair
         # assignment in CCE device compilation.
         # Disable the library feature test, not C++20 syntax.
         options.append("-U__cpp_concepts")
+    return options
+
+
+def compile_device(artifact: DistributedSource) -> bytearray:
+    """Compile a device image for the MC2 runtime."""
     return _compile_aibin_with_cache(
         artifact.source,
         target_kind="ascend",
         target_arch=artifact.target_arch,
-        options=options,
+        options=["-I" + TILELANG_TEMPLATE_PATH, *compile_options(artifact.backend, artifact.protocols)],
     )

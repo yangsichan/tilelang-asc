@@ -4,7 +4,7 @@ import ctypes as C
 import struct
 from contextlib import ExitStack
 
-from ._aiv_runtime import _HOST_TO_DEVICE, _NORMAL_ONLY, _OUT, _P, _Q, _U, _bind
+from ._runtime import _HOST_TO_DEVICE, _NORMAL_ONLY, _OUT, _P, _Q, _U, _bind
 
 # MC2 OpExecuteConfig, HcclCMDType and HcclDataType.
 ENGINES = {"aicpu_ts": 2, "ccu": 6}

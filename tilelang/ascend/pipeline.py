@@ -16,7 +16,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 from . import transform as ascend_transform
 from .target import target_is_pto
-from .transform.distributed import has_distributed_calls, prepare_distributed, preserves_order
+from .transform.distributed import add_launch_record, has_distributed_calls, prepare_distributed, preserves_order
 
 _MERGE_UB_ALIGNMENT = 32
 
@@ -221,6 +221,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = ascend_transform.AscendThreadSync("shared")(mod)
     mod = ascend_transform.AscendThreadSync("shared.dyn")(mod)
     mod = tilelang.transform.MergeIfStmt()(mod)
+    if has_ordered:
+        mod = add_launch_record(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)

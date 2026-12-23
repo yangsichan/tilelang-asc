@@ -97,3 +97,29 @@ def has_distributed_calls(func):
 
     tirx.stmt_functor.pre_order_visit(func.body, visit)
     return found
+
+
+def add_launch_record(mod):
+    """Expose the rank-local GM record to both host wrappers before ABI lowering.
+
+    The runtime supplies checked device addresses and MC2 scalar values.
+    Keep DSL order on the host and let the split call carry the permutation
+    to device order.
+    """
+    devices = {gv for gv, func in mod.functions.items() if isinstance(func, tirx.PrimFunc) and has_distributed_calls(func)}
+    for gv, func in list(mod.functions.items()):
+        if not isinstance(func, tirx.PrimFunc):
+            continue
+        record = tirx.Var("tl_dist_record", "int64")
+        if gv in devices:
+            mod.update_func(gv, tirx.PrimFunc([*func.params, record], func.body, func.ret_type, func.buffer_map, func.attrs, func.span))
+        elif preserves_order(func):
+
+            def append_record(call, record=record):
+                if isinstance(call.op, ir.GlobalVar) and call.op in devices:
+                    return tirx.Call(call.dtype, call.op, [*call.args, record], call.annotations, span=call.span)
+
+            body = tirx.stmt_functor.ir_transform(func.body, None, append_record, ["tirx.Call"])
+            args = [func.buffer_map[p].data if p in func.buffer_map else p for p in func.params]
+            mod.update_func(gv, tirx.PrimFunc([*args, record], body, func.ret_type, {}, func.attrs, func.span))
+    return mod

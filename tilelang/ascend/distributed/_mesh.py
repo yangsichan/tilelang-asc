@@ -11,33 +11,25 @@ from concurrent.futures import ThreadPoolExecutor, wait
 
 import numpy as np
 
-from ._aiv_runtime import (
+from ._aiv_runtime import _check_lanes, _ctp_bytes, _validate_channels, _write_ctp, _write_rank_record
+from ._kernel import _DTYPES, AivCommKernel, Mc2Kernel
+from ._mc2_agreement import check_agreement
+from ._mc2_runtime import _MC2_PREFIX, _mc2_extra, _scalar, _submit_rank, _write_mc2_record
+from ._mc2_service import ENGINES, Mc2Service
+from ._runtime import (
     _ALIGN,
     _CUBE_CORES,
     _DEVICE_TO_HOST,
     _HOST_TO_DEVICE,
     _I,
-    _MC2_PREFIX,
     _NORMAL_ONLY,
     _P,
     _U,
     _VECTOR_CORES,
     _Native,
     _check_blocks,
-    _check_lanes,
-    _ctp_bytes,
     _geometry,
-    _mc2_extra,
-    _scalar,
-    _submit_rank,
-    _validate_channels,
-    _write_ctp,
-    _write_mc2_record,
-    _write_rank_record,
 )
-from ._kernel import _DTYPES, AivCommKernel, Mc2Kernel
-from ._mc2_agreement import check_agreement
-from ._mc2_service import ENGINES, Mc2Service
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -336,15 +328,19 @@ class MeshContext:
     def _prepare(self, kernel):
         if kernel in self._kernels:
             return self._kernels[kernel]
+        if not isinstance(kernel, Mc2Kernel):
+            # Keep the generated host callable alive while its work is in flight.
+            self._kernels[kernel] = None
+            return None
         handles = []
-        blob = C.create_string_buffer(kernel._binary)
+        blob = C.create_string_buffer(kernel.binary)
         for dev in self.devices:
             self._n.device(dev)
             bin_handle, fn = _P(), _P()
-            self._n.load(blob, len(kernel._binary), None, C.byref(bin_handle))
+            self._n.load(blob, len(kernel.binary), None, C.byref(bin_handle))
             # Keep partial loads visible to finalize if function lookup fails.
             self._loaded.append((dev, bin_handle.value))
-            self._n.function(bin_handle, kernel.symbol.encode(), C.byref(fn))
+            self._n.function(bin_handle, kernel.source.symbol.encode(), C.byref(fn))
             handles.append(fn.value)
         self._kernels[kernel] = tuple(handles)
         return self._kernels[kernel]
@@ -398,6 +394,8 @@ class MeshContext:
             try:
                 fns = self._prepare(kernel)
                 plans = self._collective(kernel) if mc2 else None
+                # The AIV host wrapper reorders DSL arguments. MC2 submits the device ABI directly.
+                launch_args = order if mc2 else args
                 arguments = []
                 for rank, (dev, _) in enumerate(self._streams):
                     self._n.device(dev)
@@ -409,7 +407,7 @@ class MeshContext:
                             mapped = tuple(base + buf._offset for base in self._windows[rank][2])
                         regions.append((i, buf._pointers[rank], buf.nbytes, mapped, buf._signal))
                     _write_rank_record(self._n, self._records[rank], kernel, rank, size, regions)
-                    pointers = tuple(b._pointers[rank] if isinstance(b, MeshBuffer) else b for b in order)
+                    pointers = tuple(b._pointers[rank] if isinstance(b, MeshBuffer) else b for b in launch_args)
                     record = self._records[rank]
                     if mc2:
                         record -= _MC2_PREFIX
@@ -421,7 +419,9 @@ class MeshContext:
                     if mc2:
                         service = self._services[rank, bool(kernel.write_tasks)]
                         self._workers[rank].submit(service.start, plans[rank][0]).result()
-                    _submit_rank(self._n, fns[rank], kernel.blocks, stream, *arguments[rank], kernel.scalar_types)
+                        _submit_rank(self._n, fns[rank], kernel.blocks, stream, *arguments[rank], kernel.scalar_types)
+                    else:
+                        kernel.invoke(dev, stream, *arguments[rank])
             except Exception as exc:
                 self._poisoned = True
                 work._error = exc
@@ -501,8 +501,12 @@ class MeshContext:
             for worker in self._workers:
                 worker.shutdown()
             self._workers = ()
+            while self._loaded:
+                dev, handle = self._loaded[-1]
+                self._n.device(dev)
+                self._n.unload(handle)
+                self._loaded.pop()
             for bucket, release in (
-                (self._loaded, self._n.unload),
                 (self._allocations, self._n.free),
                 (self._streams, self._n.destroy_stream),
                 (self._mc2_comms, self._n.comm_destroy),

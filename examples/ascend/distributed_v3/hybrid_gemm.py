@@ -9,7 +9,7 @@ from tilelang.ascend import language as T
 M, K, N = 32, 64, 64
 
 
-@tilelang.jit(target="ascend", execution_backend="distributed")
+@tilelang.jit(target="ascend")
 def hybrid_gemm():
     @T.prim_func
     def sharded_linear(
@@ -89,7 +89,7 @@ def check(ctx, kernel):
         x.copy_from(rank, inputs[rank])
         w.copy_from(rank, weights[rank])
 
-    dist.wait(dist.launch(kernel, x, w, peer_x, send, y, ready, ctx=ctx))
+    dist.wait(kernel(x, w, peer_x, send, y, ready, ctx=ctx))
     for rank in range(2):
         # The first M rows use W[0]. The last M rows use W[1].
         expected = np.vstack([inputs[rank] @ shard.T for shard in weights])

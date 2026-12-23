@@ -67,7 +67,7 @@ class JITKernel(Generic[_P, _T]):
         self,
         func: PrimFunc = None,
         out_idx: list[int] | int = None,
-        execution_backend: Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"] = "tvm_ffi",
+        execution_backend: Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] = "tvm_ffi",
         target: TargetLike = "auto",
         target_host: TargetLike | None = None,
         verbose: bool = False,
@@ -85,7 +85,7 @@ class JITKernel(Generic[_P, _T]):
             The TileLang TIR function to compile and wrap.
         out_idx : Union[List[int], int], optional
             Index(es) of the output tensors to return (default: None).
-        execution_backend : Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"], optional
+        execution_backend : Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"], optional
             Execution backend to use for kernel execution.
         target : str, dict, or tvm.target.Target, optional
             Compilation target (default: "auto"). Use a dict for target attributes,
@@ -192,6 +192,11 @@ class JITKernel(Generic[_P, _T]):
                 supports_callee_allocated_outputs=instance.execution_backend_spec.supports_callee_allocated_outputs,
             )
 
+        if isinstance(func, PrimFunc) and func.attrs and "tl.distributed.mesh_shape" in func.attrs:
+            from tilelang.jit.adapter.distributed import adapter_signature, restore_artifact
+
+            instance.artifact = restore_artifact(kernel_lib_path, device_kernel_source, params, instance.backend_context)
+            func, params = adapter_signature(func, params)
         adapter = instance._create_adapter_from_database(
             func_or_mod=func,
             params=params,
@@ -213,6 +218,11 @@ class JITKernel(Generic[_P, _T]):
             adapter.func = wrapper(adapter.func, self.prim_func)
         self.adapter = adapter
         self.torch_function = adapter.func
+        source = getattr(self.artifact, "communication", None)
+        if source is not None and source.backend == "aiv_comm":
+            from tilelang.jit.adapter.distributed import bind_aiv_call
+
+            self.torch_function = bind_aiv_call(self.prim_func, source, adapter, self.execution_backend)
 
     def __call__(self, *args: _P.args, **kwds: _P.kwargs) -> _T:
         """
@@ -238,7 +248,7 @@ class JITKernel(Generic[_P, _T]):
         out_idx: list[int] | int | None,
     ) -> BaseKernelAdapter:
         """Compile one kernel and construct its adapter in one tool session."""
-        if self.execution_backend == "distributed" and out_idx is not None and out_idx != []:
+        if out_idx not in (None, []) and tilelang_func.attrs and "tl.distributed.mesh_shape" in tilelang_func.attrs:
             raise ValueError("Distributed launches require explicit output buffers, out_idx is unsupported")
 
         if self.execution_backend == "tvm_ffi":
@@ -309,10 +319,11 @@ class JITKernel(Generic[_P, _T]):
         enable_host_codegen = self.execution_backend_spec.enable_host_codegen
         enable_device_compile = self.execution_backend_spec.enable_device_compile
 
-        if self.execution_backend == "distributed":
-            from tilelang.jit.adapter.distributed import prepare_lowering
-
-            lower_distributed = prepare_lowering(self.target, pass_configs)
+        engine = pass_configs.pop(PassConfigKey.TL_ASCEND_MC2_ENGINE, None)
+        if engine is not None:
+            if engine not in ("ccu", "aicpu_ts") or tilelang_func.attrs.get("tl.distributed.mesh_shape") is None:
+                raise ValueError("tl.ascend.mc2_engine requires a mesh and either ccu or aicpu_ts")
+            tilelang_func = tilelang_func.with_attr("tl.distributed.mc2", engine)
 
         base_pass_instruments = []
         if pass_configs.get(PassConfigKey.TL_ENABLE_DUMP_IR):
@@ -329,9 +340,6 @@ class JITKernel(Generic[_P, _T]):
             tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=pass_instruments),
             self.target,
         ):
-            if self.execution_backend == "distributed":
-                return lower_distributed(tilelang_func, self.backend_context)
-
             from tilelang.engine.lower import lower_with_context
 
             artifact = lower_with_context(
@@ -361,17 +369,22 @@ class JITKernel(Generic[_P, _T]):
         target = self.target
         compile_flags = self.compile_flags
 
-        if execution_backend == "distributed":
-            from tilelang.jit.adapter.distributed import DistributedKernelAdapter
+        params = artifact.params
+        source = getattr(artifact, "communication", None)
+        if source is not None:
+            from tilelang.jit.adapter.distributed import Mc2KernelAdapter, adapter_signature
 
-            return create_adapter(DistributedKernelAdapter, func=tilelang_func, artifact=artifact)
+            if source.backend != "aiv_comm":
+                return create_adapter(Mc2KernelAdapter, func=tilelang_func, artifact=artifact)
+            tilelang_func, params = adapter_signature(tilelang_func, params)
+
         if execution_backend == "tvm_ffi":
             # Use TVMFFIKernelAdapter for interoperability with PyTorch via DLPack.
             # But we need to ensure that the runtime is enabled and the runtime module is not None.
             assert artifact.rt_mod is not None, "tvm_ffi backend requires a runtime module."
             adapter = create_adapter(
                 TVMFFIKernelAdapter,
-                params=artifact.params,
+                params=params,
                 result_idx=out_idx,
                 target=target,
                 func_or_mod=tilelang_func,
@@ -386,7 +399,7 @@ class JITKernel(Generic[_P, _T]):
         elif execution_backend == "cython":
             adapter = create_adapter(
                 CythonKernelAdapter,
-                params=artifact.params,
+                params=params,
                 result_idx=out_idx,
                 target=target,
                 func_or_mod=tilelang_func,
@@ -396,6 +409,7 @@ class JITKernel(Generic[_P, _T]):
                 verbose=self.verbose,
                 pass_configs=self.pass_configs,
                 compile_flags=compile_flags,
+                communication=source,
             )
         elif execution_backend == "nvrtc":
             from tilelang.jit.adapter import NVRTCKernelAdapter
@@ -583,7 +597,7 @@ class JITKernel(Generic[_P, _T]):
         Profiler
             A Profiler instance for benchmarking the runtime module.
         """
-        if self.execution_backend == "distributed":
+        if getattr(self.artifact, "communication", None) is not None:
             raise NotImplementedError("Distributed profiling requires a communication domain and explicit buffers")
         return Profiler(self.params, self.out_idx, tensor_supply_type).with_default_adapter(self.adapter)
 

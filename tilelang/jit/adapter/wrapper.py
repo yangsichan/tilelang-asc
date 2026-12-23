@@ -997,6 +997,7 @@ class TLAscendSourceWrapper(TLCUDASourceWrapper):
         "float4_e2m1fn": "float4_e2m1x2_t",
         "float64": "double",
         "int64": "int64_t",
+        "uint64": "uint64_t",
         "int32": "int",
         "uint32": "unsigned int",
         "bool": "int8_t",

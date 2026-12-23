@@ -623,6 +623,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool needs_mixed_sync = false;
   bool has_one_sid_binding = false;
   const bool is_aiv_comm = f->HasNonzeroAttr("tl.distributed.v3");
+  const auto world = f->GetAttr<Integer>("tl.distributed.world_size");
+  const int64_t world_size = world ? world.value()->value : 0;
   bool single_aiv_regions = true;
   // UB_MEM uses the issuing AIV's own UB. MC2 issues on physical AIV 0.
   // CommRW still needs a single owner per queue.
@@ -781,9 +783,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   }
 
   if (has_distributed_) {
-    ICHECK(distributed_mesh_world_ >= 2)
-        << "Distributed mesh kernels require execution_backend=\"distributed\"";
-    ICHECK(is_aiv_comm || static_cast<bool>(mc2)) << "Expected at least one mesh communication backend";
+    ICHECK_GE(world_size, 2) << "Missing distributed mesh size";
+    ICHECK(is_aiv_comm || static_cast<bool>(mc2))
+        << "Expected at least one mesh communication backend";
     ICHECK(!incompatible_distributed)
         << "Unsupported distributed kernel region (imported C or SIMT)";
     ICHECK(kernel_mode_ != AscendKernelMode::kCube &&
@@ -791,7 +793,10 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
             supports_dual_aiv))
         << "Distributed communication requires an AIV region. "
            "CommRW in T.MixedKernel requires sids=1 with T.Vector(1)";
-    ICHECK_LE(f->params.size(), 16) << "Exceeded Distributed mesh launch table capacity";
+    ICHECK(!f->params.empty() && f->params.back().dtype() == DataType::Int(64))
+        << "Missing distributed launch record";
+    ICHECK_LE(f->params.size() - 1, 16)
+        << "Exceeded Distributed mesh launch table capacity";
     auto grid = f->GetAttr<ffi::Map<ffi::String, PrimExpr>>("thread_extent");
     ICHECK(grid && grid.value().count("blockIdx.x"))
         << "Distributed mesh requires a static local block grid";
@@ -800,8 +805,12 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
         << "Distributed mesh supports 1 to 32 local blocks";
     name_supply_->ReserveName("tl_dist_launch");
     name_supply_->ReserveName("tl_dist_context");
-    for (size_t i = 0; i < f->params.size(); ++i)
+    for (size_t i = 0; i + 1 < f->params.size(); ++i)
       distributed_param_index_[f->params[i].get()] = i;
+    if (auto lanes = f->GetAttr<Integer>("tl.distributed.ctp_lanes")) {
+      preamble_stream_ << "#define TL_V3_COMM_RW 1\n#define TL_V3_CTP_LANES "
+                       << lanes.value()->value << "\n";
+    }
     if (mc2) {
       ICHECK(mc2.value() == "aicpu_ts" || mc2.value() == "ccu");
       ICHECK(has_vector || !reads_sid || has_one_sid_binding)
@@ -814,15 +823,22 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       // A grid-wide MC2 commit synchronizes the producing AIVs before the
       // issuing core can release the request to HCCL. A single 1C2V block
       // also needs batch scheduling when both AIVs participate.
-      if ((blocks->value > 1 &&
-           !f->HasNonzeroAttr("tl.distributed.mc2_single_issuer")) ||
+      const bool single_issuer =
+          f->HasNonzeroAttr("tl.distributed.mc2_single_issuer");
+      if ((blocks->value > 1 && !single_issuer) ||
           (dual && blocks->value == 1))
         require_batch_mode_ = true;
+      if (single_issuer)
+        preamble_stream_ << "#define TL_MC2_SINGLE_ISSUER 1\n";
       if (kernel_mode_ == AscendKernelMode::kMix)
         preamble_stream_ << "#define TL_MC2_MIXED " << mix_aiv_count_ << "\n";
       if (mc2.value() == "ccu")
         preamble_stream_ << "#define TL_MC2_CCU 1\n";
-      preamble_stream_ << "#include <tl_templates/ascend/distributed_mc2.h>\n";
+      preamble_stream_
+          << "#define TL_MC2_WORLD " << world_size << "\n#define TL_MC2_TASKS "
+          << f->GetAttr<Integer>("tl.distributed.tasks").value()->value
+          << "\n#define TL_MC2_BLOCKS " << blocks->value
+          << "\n#include <tl_templates/ascend/distributed_mc2.h>\n";
     } else {
       preamble_stream_ << "#include <tl_templates/ascend/distributed_v3.h>\n";
     }
@@ -875,17 +891,15 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     }
     stream << ' ' << vid;
   }
-  if (has_distributed_) {
-    if (!f->params.empty())
-      stream << ", ";
-    stream << "__gm__ const tl::dist_v3::Launch *tl_dist_launch";
-  }
   stream << ") {\n";
   this->PreFunctionBody(f);
   if (has_distributed_) {
+    stream << "  auto tl_dist_launch = reinterpret_cast<__gm__ const "
+              "tl::dist_v3::Launch *>("
+           << GetVarID(f->params.back().get()) << ");\n";
     stream << "  tl::dist_v3::Context tl_dist_context(tl_dist_launch";
     if (is_aiv_comm)
-      stream << ", " << distributed_mesh_world_;
+      stream << ", " << world_size;
     stream << ");\n";
   }
   int func_scope = this->BeginScope();
@@ -1907,9 +1921,10 @@ void CodeGenTileLangAscend::EmitGemmL1_(const CallNode *op) {
   const std::string dtype = GetStringImmArg(op, 9, kIntrinsic, "dtype");
 
   std::ostringstream function_name;
-  function_name << "ascend_gemm_l1<" << m << ", " << k << ", " << n << ", "
-                << tile_k_sub << ", " << (transpose_b ? "true" : "false")
-                << ", " << dtype << ">";
+  function_name << (has_distributed_ ? "tl::dist_v3::GemmConservative<"
+                                     : "ascend_gemm_l1<")
+                << m << ", " << k << ", " << n << ", " << tile_k_sub << ", "
+                << (transpose_b ? "true" : "false") << ", " << dtype << ">";
   EmitCApiCall_(function_name.str(), {{op->args[0]},
                                       {op->args[1]},
                                       {op->args[2]},

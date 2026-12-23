@@ -15,7 +15,7 @@ from tilelang.jit.adapter.torch.kernel_cache import TorchKernelCache
 from tilelang.jit.adapter.kernel_cache import TVMFFIKernelCache
 from tilelang.ascend.kernel_cache import (
     AscendCythonKernelCache,
-    AscendDistributedKernelCache,
+    AscendMc2KernelCache,
     AscendTVMFFIKernelCache,
     PTOTVMFFIKernelCache,
 )
@@ -36,7 +36,6 @@ _dispatch_map: dict[str, KernelCache] = {
 }
 
 _ascend_dispatch_map: dict[str, KernelCache] = {
-    "distributed": AscendDistributedKernelCache(),
     "tvm_ffi": AscendTVMFFIKernelCache(),
     "cython": AscendCythonKernelCache(),
 }
@@ -51,8 +50,9 @@ _pto_dispatch_map: dict[str, KernelCache] = {
 def _resolve_cache_dispatch(
     target: TargetLike | None,
     target_host: TargetLike | None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"] | None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
     verbose: bool | None,
+    pass_configs=None,
 ):
     if target is None:
         target = env.get_default_target()
@@ -80,6 +80,8 @@ def _resolve_cache_dispatch(
             )
     # Dispatch on the resolved backend module rather than on the target kind.
     if context.module.name == "ascend":
+        if pass_configs and pass_configs.get("tl.ascend.mc2_engine") is not None:
+            return AscendMc2KernelCache(), context, verbose
         dispatch_map = _ascend_dispatch_map
     elif context.module.name == "pto":
         dispatch_map = _pto_dispatch_map
@@ -96,7 +98,7 @@ def cached(
     *args,
     target: TargetLike | None = None,
     target_host: TargetLike | None = None,
-    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto", "distributed"] | None = None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
     verbose: bool | None = None,
     pass_configs: dict | None = None,
     compile_flags: list[str] | str | None = None,
@@ -104,7 +106,7 @@ def cached(
     """
     Caches and reuses compiled kernels (using KernelCache class).
     """
-    cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
+    cache, backend_context, verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose, pass_configs)
     return cache.cached(
         func,
         out_idx,

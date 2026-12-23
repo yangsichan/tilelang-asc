@@ -9,7 +9,7 @@ from tilelang.ascend import language as T
 WIDTH = 64
 
 
-@tilelang.jit(target="ascend", execution_backend="distributed")
+@tilelang.jit(target="ascend")
 def ub_ctp_reduce_scatter():
     @T.prim_func
     def reduce_scatter(
@@ -61,7 +61,7 @@ def check(ctx, kernel):
     for rank in range(2):
         x.copy_from(rank, inputs[rank])
 
-    dist.wait(dist.launch(kernel, x, inbox, y, ctx=ctx))
+    dist.wait(kernel(x, inbox, y, ctx=ctx))
     summed = inputs[0] + inputs[1]
     for rank in range(2):
         np.testing.assert_allclose(y.numpy(rank), summed[rank::2], rtol=1e-6, atol=1e-6)

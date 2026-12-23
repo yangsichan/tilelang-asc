@@ -19,6 +19,7 @@ class Fake:
         self.dev = None
         self.ptr = 9000
         self.fail_sync = False
+        self.fail_device = None
 
     def init(self, _):
         self.calls.append("init")
@@ -61,15 +62,11 @@ class Fake:
     def write_record(self, record, rank, size, count, addresses, sizes, peers):
         self.calls.append(("record", rank, tuple(addresses), tuple(sizes), tuple(peers)))
 
-    def load(self, blob, size, opts, out):
-        self._allocate(out)
-
-    def function(self, bin_, name, out):
-        self._allocate(out)
-
-    def submit(self, fn, blocks, stream, cfg, args, nbytes, placeholders, count):
-        assert nbytes == len(args) * C.sizeof(C.c_void_p)
-        self.calls.append(("submit", self.dev, tuple(args)))
+    def invoke(self, device, stream, pointers, record):
+        assert self.dev == device
+        if device == self.fail_device:
+            raise RuntimeError("device launch failed")
+        self.calls.append(("submit", device, (*pointers, record)))
 
     def sync(self, stream, timeout):
         self.calls.append(("sync", self.dev))
@@ -81,9 +78,6 @@ class Fake:
 
     def free(self, ptr):
         self.calls.append(("free", self.dev, ptr))
-
-    def unload(self, ptr):
-        self.calls.append(("unload", self.dev, ptr))
 
     def destroy_stream(self, ptr):
         self.calls.append(("destroy", self.dev, ptr))
@@ -104,14 +98,13 @@ def live(monkeypatch):
         dist.finalize(mesh=mesh)
 
 
-def kernel():
+def kernel(fake):
     return m.AivCommKernel(
-        "probe",
         (2,),
         28,
         ("out", "source"),
         (0, 1),
-        b"test",
+        fake.invoke,
         (("source", (8,), "int32"), ("out", (8,), "int32")),
         frozenset({"source"}),
         True,
@@ -121,13 +114,17 @@ def kernel():
 @without_kernel_cache()
 def test_jit_checks_mesh_at_launch(live, monkeypatch):
     from tilelang.ascend import language as T
+    from tilelang.ascend import backend
     from tilelang.ascend.distributed import codegen
+    from tilelang.jit.adapter.tvm_ffi import TVMFFIKernelAdapter
 
     mesh, fake = live
     image = b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00" + bytes(46)
-    monkeypatch.setattr(codegen, "compile_device", lambda _: image)
+    monkeypatch.setattr(codegen, "compile_options", lambda *_: [])
+    monkeypatch.setattr(backend, "_compile_aibin_with_cache", lambda *_args, **_kwargs: bytearray(image))
+    monkeypatch.setattr(TVMFFIKernelAdapter, "_get_executable", lambda self: lambda *args: fake.calls.append(("submit", fake.dev)))
 
-    @tilelang.jit(target="ascend", execution_backend="distributed")
+    @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
     def make(shape, blocks):
         @T.prim_func
         def copy(A: T.Tensor((8,), "int32"), B: T.Tensor((8,), "int32")):
@@ -142,13 +139,18 @@ def test_jit_checks_mesh_at_launch(live, monkeypatch):
 
     src = dist.alloc_window((8,), "int32", ctx=mesh)
     dst = dist.alloc_local((8,), "int32", mesh=mesh)
+    wrong_mesh = make((4,), 1)
     with pytest.raises(ValueError, match="does not match runtime mesh"):
-        dist.launch(make((4,), 1), src, dst, ctx=mesh)
+        wrong_mesh(src, dst, ctx=mesh)
     monkeypatch.setattr(mesh, "_limits", ((1, 1), (1, 1)))
+    too_many_blocks = make(mesh.shape, 2)
     with pytest.raises(ValueError, match="capacity"):
-        dist.launch(make(mesh.shape, 2), src, dst, ctx=mesh)
+        too_many_blocks(src, dst, ctx=mesh)
     assert not any(c[0] == "submit" for c in fake.calls)
-    dist.wait(dist.launch(make(mesh.shape, 1), src, dst, ctx=mesh))
+    k = make(mesh.shape, 1)
+    for _ in range(2):
+        dist.wait(k(src, dst, ctx=mesh))
+    assert [c for c in fake.calls if c[0] == "submit"] == [("submit", 2), ("submit", 0)] * 2
 
 
 def test_window_address_and_real_device_parameter_order(live):
@@ -158,14 +160,15 @@ def test_window_address_and_real_device_parameter_order(live):
     out = dist.alloc_local((8,), "int32", mesh=mesh)
     for rank in range(2):
         data.copy_from(rank, np.zeros(8, np.int32))
-    request = dist.launch(kernel(), data, out, mesh=mesh)
+    k = kernel(fake)
+    request = k(data, out, ctx=mesh)
     records = [c for c in fake.calls if isinstance(c, tuple) and c[0] == "record"]
     assert records == [
         ("record", 0, (out._pointers[0], 1056), (32, 32), (0, 0, 0, 2080)),
         ("record", 1, (out._pointers[1], 2080), (32, 32), (0, 0, 1056, 0)),
     ]
     submit = [c for c in fake.calls if isinstance(c, tuple) and c[0] == "submit"]
-    assert [(c[1], c[2][:2]) for c in submit] == [(2, (out._pointers[0], 1056)), (0, (out._pointers[1], 2080))]
+    assert [(c[1], c[2][:2]) for c in submit] == [(2, (1056, out._pointers[0])), (0, (2080, out._pointers[1]))]
     assert not any(isinstance(c, tuple) and c[0] == "sync" for c in fake.calls)
     with pytest.raises(RuntimeError, match="Wait"):
         data.copy_from(0, np.zeros(8, np.int32))
@@ -186,35 +189,49 @@ def test_preflight_refusals(live):
         dist.alloc_window((1,), ctx=mesh, signal=True)
     a = dist.alloc_window((8,), "int32", mesh=mesh)
     local = dist.alloc_local((8,), "int32", mesh=mesh)
+    k = kernel(fake)
     with pytest.raises(ValueError, match="remote input"):
-        dist.launch(kernel(), local, a, mesh=mesh)
+        k(local, a, ctx=mesh)
     with pytest.raises(ValueError, match="Aliased"):
-        dist.launch(kernel(), a, a, mesh=mesh)
+        k(a, a, ctx=mesh)
+    too_many_blocks = replace(k, blocks=32)
     with pytest.raises(ValueError, match="capacity"):
-        dist.launch(replace(kernel(), blocks=32), a, local, mesh=mesh)
+        too_many_blocks(a, local, ctx=mesh)
+    wrong_mesh = replace(k, mesh_shape=(1, 2))
     with pytest.raises(ValueError, match="shape"):
-        dist.launch(replace(kernel(), mesh_shape=(1, 2)), a, local, mesh=mesh)
+        wrong_mesh(a, local, ctx=mesh)
     with pytest.raises(MemoryError):
         dist.alloc_window((128,), "int32", mesh=mesh)
     dist.close(a)
     with pytest.raises(ValueError, match="live allocation"):
-        dist.launch(kernel(), a, local, mesh=mesh)
+        k(a, local, ctx=mesh)
     assert not any(isinstance(c, tuple) and c[0] == "submit" for c in fake.calls)
 
 
-def test_timeout_does_not_release_live_windows(live):
+@pytest.mark.parametrize("partial_launch", [False, True])
+def test_timeout_does_not_release_live_windows(live, partial_launch):
     mesh, fake = live
     a = dist.alloc_window((8,), "int32", mesh=mesh)
     out = dist.alloc_local((8,), "int32", mesh=mesh)
-    work = dist.launch(kernel(), a, out, mesh=mesh)
+    k = kernel(fake)
     fake.fail_sync = True
-    with pytest.raises(RuntimeError, match="stream timeout"):
-        dist.wait(work)
+    if partial_launch:
+        fake.fail_device = mesh.devices[1]
+        with pytest.raises(RuntimeError, match="device launch failed"):
+            k(a, out, ctx=mesh)
+        assert [c[1] for c in fake.calls if c[0] == "submit"] == [mesh.devices[0]]
+        with pytest.raises(RuntimeError, match="only finalize"):
+            k(a, out, ctx=mesh)
+    else:
+        work = k(a, out, ctx=mesh)
+        with pytest.raises(RuntimeError, match="stream timeout"):
+            dist.wait(work)
     with pytest.raises(RuntimeError, match="stream timeout"):
         dist.finalize(mesh=mesh)
-    assert not any(isinstance(c, tuple) and c[0] in {"free", "unload", "comm_destroy"} for c in fake.calls)
+    assert not any(isinstance(c, tuple) and c[0] in {"free", "destroy", "comm_destroy"} for c in fake.calls)
     fake.fail_sync = False
     dist.finalize(mesh=mesh)
+    assert any(c[0] == "free" for c in fake.calls)
     assert fake.calls[-1] == "finalize"
 
 
@@ -314,6 +331,6 @@ def test_standalone_ctp_lanes(ctp_mesh):
     assert tables[1][3::2] == tuple(range(100, 164, 2))
     x = dist.alloc_window((8,), "int32", ctx=ctx)
     y = dist.alloc_window((8,), "int32", ctx=ctx)
-    spec = replace(kernel(), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)
-    dist.wait(dist.launch(spec, x, y, ctx=ctx))
+    spec = replace(kernel(fake), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)
+    dist.wait(spec(x, y, ctx=ctx))
     assert sum(call[0] == "submit" for call in fake.calls) == 2

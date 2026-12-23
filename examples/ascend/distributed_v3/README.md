@@ -16,7 +16,7 @@ For inference integration, start with the two-worker example. Each process submi
 
 ## Bind an existing group and symmetric tensor
 
-The [two-worker example](framework_pull_add.py) reuses the [standalone peer add](ub_mem_add.py). Each worker calls `ub_mem_add()` once and launches the resulting kernel twice on its current stream.
+Both peer-add examples use the same `pull_add` PrimFunc. The [standalone example](ub_mem_add.py) calls the decorated `ub_mem_add()` factory. In the [two-worker example](framework_pull_add.py), each worker compiles once with `tilelang.compile()` and calls `kernel(window, y, ctx=ctx)` twice on its current stream.
 
 Use a dav-3510 build with `USE_ASCEND=ON` and `TILELANG_ASCEND_DISTRIBUTED_HOST=ON`, two connected NPUs, Torch NPU with HCCL, and the DeepGEMM-Ascend `SymmBuffer` API used by DeepInfer. Each worker needs a compatible CANN compiler for JIT compilation and the matching HCCL runtime for execution. If you use separate SDK installations, restore the runtime's library and kernel paths before creating the symmetric buffer.
 
@@ -33,16 +33,17 @@ ASCEND_RT_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc-per-node=2 \
 In an existing worker, keep its process group, device, stream and allocation. For a contiguous FP32 input `x[4, 64]` and a local FP32 output `y[4, 64]`, the integration is
 
 ```python
-from examples.ascend.distributed_v3.ub_mem_add import ub_mem_add
+import tilelang
+from examples.ascend.distributed_v3.ub_mem_add import pull_add
 from tilelang.ascend import distributed as dist
 
-kernel = ub_mem_add()
+kernel = tilelang.compile(pull_add, target="ascend")
 # Each address points at the start of x as seen by this NPU.
 ctx = dist.bind(group=group, mesh_shape=kernel.artifact.communication.mesh_shape)
 window = dist.bind_window(ctx, x, peer_ptrs=peer_ptrs, owner=symm)
 
 # Submit on this rank after both inputs become readable.
-work = dist.launch(kernel, window, y, ctx=ctx)
+work = kernel(window, y, ctx=ctx)
 result = y + 1
 ```
 
@@ -78,7 +79,7 @@ done
 
 ### Compile once with the lazy JIT
 
-Each standalone example defines an outer `@tilelang.jit(target="ascend", execution_backend="distributed")` function that returns an inner `@T.prim_func`. Calling the outer function returns a `JITKernel`. The [shared driver](_mesh_example.py) reads the kernel's communication requirements before it creates the mesh.
+Each standalone example defines an outer `@tilelang.jit(target="ascend")` function that returns an inner `@T.prim_func`. Calling the outer function returns a `JITKernel`. The [shared driver](_mesh_example.py) reads the kernel's communication requirements before it creates the mesh.
 
 ```python
 from examples.ascend.distributed_v3.hybrid_gemm import check, hybrid_gemm
@@ -94,7 +95,11 @@ finally:
     dist.finalize(ctx=ctx)
 ```
 
-With caching enabled, `@tilelang.jit` and `tilelang.compile` can reuse the same unbound `JITKernel` within a process. A new process sharing `TILELANG_CACHE_DIR` still lowers the kernel to recover its communication plan. On an AIBIN cache hit it skips Bisheng compilation and linking. Each launch uses the communication resources supplied by the caller.
+For AIV kernels, use the usual Ascend execution backends. The default is `tvm_ffi`. To select Cython, set `execution_backend="cython"` on the decorator or run the example with `TILELANG_EXECUTION_BACKEND=cython`. The same choice is available on `tilelang.compile`.
+
+Keep `mesh=` and the communication operations in the DSL. Both the lazy decorator and `tilelang.compile()` return a `JITKernel`. Call `work = kernel(*args, ctx=ctx)` with the arguments in DSL declaration order. Submission is asynchronous. Use `dist.wait(work)` to wait for completion. The runtime validates the windows and provides a rank-local record to the generated host function. The record is private to the runtime.
+
+For pure AIV kernels, each backend caches its executable and static communication requirements together. A cache hit in another process restores both without lowering the kernel again. Group handles, window addresses, queues and streams come from the current context. Kernels with MC2 tasks use the in-process JIT cache and the AIBIN disk cache. Select their engine with `tl.ascend.mc2_engine`.
 
 To inspect the `PrimFunc` without compiling a device image, call `hybrid_gemm.get_tir()`.
 
@@ -185,7 +190,7 @@ The exporter allows up to eight preparations per launch on CCU and two on AICPU.
 
 ### Schedule multiple blocks and mix communication
 
-- **Whole grid.** Put the same MC2 calls on every participating vector block. The distributed backend supports 1 to 32 local blocks, subject to the device's core count. The runtime synchronizes local producers before submission. Physical AIV 0 issues the collective once per rank and publishes each completion to the other blocks. Variable-size operations read the tables during preparation, even with deferred commit.
+- **Whole grid.** Put the same MC2 calls on every participating vector block. MC2 supports 1 to 32 local blocks, subject to the device's core count. The runtime synchronizes local producers before submission. Physical AIV 0 issues the collective once per rank and publishes each completion to the other blocks. Variable-size operations read the tables during preparation, even with deferred commit.
 - **One logical block.** Guard the complete sequence with `if bx == k:` for a constant in-range block index. The compiler maps that logical block to physical AIV 0. This schedule skips synchronization with other blocks, so explicitly order any producers and consumers on them.
 - **Several logical blocks.** To operate on different slices, put each sequence in its own `if bx == k:` guard. Keep these guards free of other operations and omit the `else` branch. The compiler substitutes each block's index and issues the collectives in program order across the grid. All ranks must follow the same collective schedule. Rank-dependent branches can strand peers and are rejected.
 - **Serial loops.** A loop over a live handle may interleave copies and computation with one commit and wait per round. To prepare a new handle in each iteration, use a small constant trip count and finish the handle within the iteration. Each preparation uses one tiling slot. Keep channel operations outside loops that require this expansion. See the [loop and block tests](../../../testing/ascend/target/test_distributed_mc2.py).
@@ -204,9 +209,9 @@ MC2_COUNT=16384 python "$ex/mc2_collectives.py" --devices 0 1 --engine ccu --war
 MC2_COUNT=16384 python "$ex/mc2_collectives.py" all_reduce --devices 0 1 --engine aicpu_ts
 ```
 
-`MC2_COUNT` defaults to 64 FP32 elements per shard. Each case checks both ranks against NumPy before warmup. Set `--iterations 0` for correctness only. By default the driver warms up five times and reports the median wall time in microseconds over 20 calls to `dist.launch` plus `dist.wait`. It includes Host submission, table checks and synchronization. Compilation, mesh setup, buffer initialization and NumPy comparison are outside the timed interval. Each AllGather launch includes both rounds. The other cases run one round. AICPU_TS skips the CCU-only window write.
+`MC2_COUNT` defaults to 64 FP32 elements per shard. Each case checks both ranks against NumPy before warmup. Set `--iterations 0` for correctness only. By default the driver warms up five times and reports the median wall time in microseconds over 20 calls to `dist.wait(kernel(*args, ctx=mesh))`. It includes Host submission, table checks and synchronization. Compilation, mesh setup, buffer initialization and NumPy comparison are outside the timed interval. Each AllGather launch includes both rounds. The other cases run one round. AICPU_TS skips the CCU-only window write.
 
-Select the same engine for compilation and the mesh. This example uses the driver's `check` helper to allocate inputs, run `dist.wait(dist.launch(...))` and compare both ranks.
+Select the same engine for compilation and the mesh. This example uses the driver's `check` helper to allocate inputs, launch the compiled kernel and compare both ranks.
 
 ```python
 import tilelang
@@ -215,7 +220,7 @@ from tilelang.ascend import distributed as dist
 
 engine = "ccu"
 kernel = tilelang.compile(
-    mc2.all_reduce, target="ascend", execution_backend="distributed",
+    mc2.all_reduce, target="ascend",
     pass_configs={"tl.ascend.mc2_engine": engine},
 )
 config = dist.InitConfig(protocols=("ub_mem",), mc2_engine=engine)
@@ -251,14 +256,14 @@ import tilelang
 from tilelang.ascend import distributed as dist
 from examples.ascend.distributed_v3 import mc2_collectives as mc2
 
-@tilelang.jit(target="ascend", execution_backend="distributed", pass_configs={"tl.ascend.mc2_engine": "ccu"})
+@tilelang.jit(target="ascend", pass_configs={"tl.ascend.mc2_engine": "ccu"})
 def all_reduce():
     return mc2.all_reduce
 
 kernel = all_reduce()
 ctx = dist.init(mc2=dist.Mc2Config(engine="ccu", group=group))
 try:
-    dist.wait(dist.launch(kernel, x, y, ctx=ctx))
+    dist.wait(kernel(x, y, ctx=ctx))
 finally:
     dist.finalize(ctx=ctx)
 ```
@@ -274,7 +279,7 @@ In both paths `ordered` contains the local tensors and integer arguments in devi
 
 For adapters that submit the AIBIN, append a GM pointer to the [launch record](../../../src/tl_templates/ascend/distributed_mc2.h) after the device arguments. Tiling uses 64 bytes plus 512 bytes per preparation. A pure single-block MC2 kernel without window writes can use the 144-byte prefix with context, tiling pointer and 16 argument slots. The full record has a counter pointer at byte 144 and the mesh at byte 152, followed at byte 416 by the peer table and any CommRW data. For multi-block launches or window writes, supply a fresh zeroed array of `blocks + 1` 64-bit counters for completion and producer arrivals.
 
-For window writes, reserve scratch immediately after the counters. Round the start address up to 64 bytes and reserve `round_up(32 * world_size, 64)` bytes per write. The device packs two rows of byte counts and two rows of offsets for CCU into this area. The two public tables remain independent. See [the launch record helpers](../../../tilelang/ascend/distributed/_aiv_runtime.py) for allocation and initialization.
+For window writes, reserve scratch immediately after the counters. Round the start address up to 64 bytes and reserve `round_up(32 * world_size, 64)` bytes per write. The device packs two rows of byte counts and two rows of offsets for CCU into this area. The two public tables remain independent. See [the launch record helpers](../../../tilelang/ascend/distributed/_mc2_runtime.py) for allocation and initialization.
 
 ## MegaMoE EP2 with a borrowed UB_MEM mapping
 
