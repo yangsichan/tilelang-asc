@@ -13,6 +13,32 @@ from testing.ascend._ir import calls, copy, kernel, nodes, seq, task_core_masks
 from testing.ascend.auto_schedule._scheduled_ir import unit
 
 
+@pytest.mark.parametrize("in_loop", [False, True], ids=["sequence", "loop"])
+@pytest.mark.parametrize("wait_core", [1, 4], ids=["same-core", "disjoint-cores"])
+def test_cross_core_sync_order_across_pipes(in_loop, wait_core):
+    i = tirx.Var("i", "int32")
+    arrive = T.ascend_sync_inter_arrive("PIPE_MTE3", 4)
+    wait = T.ascend_sync_inter_wait("PIPE_MTE2", 4)
+    body = seq(
+        unit(tirx.Evaluate(arrive), core=1, stage=-1, cost=(1, 1)),
+        unit(tirx.Evaluate(wait), core=wait_core, stage=-1, cost=(1, 1)),
+    )
+    if in_loop:
+        body = unit(tirx.For(i, 0, 3, tirx.ForKind.SERIAL, body, annotations={"num_stages": 2}), core=None, stage=-1)
+
+    # Inspect hard dependencies directly. A solver tie can preserve source order
+    # even when the scheduler is free to reverse the barrier.
+    name = "z3_schedule_loop_python" if in_loop else "z3_schedule_python"
+    solver = getattr(z3_scheduler, name)
+    with patch.object(z3_scheduler, name, wraps=solver) as schedule:
+        transform.AutoSchedule()(kernel(body))
+    schedule.assert_called_once()
+    deps = inspect.signature(solver).bind(*schedule.call_args.args, **schedule.call_args.kwargs).arguments["data_deps"]
+    edges = {tuple(dep[:-1]) for dep in deps}
+    expected = {(0, 1, 0), (1, 0, 1)} if in_loop else {(0, 1)}
+    assert edges == (expected if wait_core == 1 else set())
+
+
 def test_nested_pipe_wait_orders_the_following_pipe_user():
     a = tirx.decl_buffer((64,), "float32", name="A")
     ub = tirx.decl_buffer((64,), "float32", name="ub", scope="shared.dyn")
