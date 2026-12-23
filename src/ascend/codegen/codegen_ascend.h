@@ -147,6 +147,7 @@ private:
   void EmitSetCopyPadValue_(const CallNode *op);
   void EmitGmToUbufCopy_(const CallNode *op);
   void EmitUbufToGmCopy_(const CallNode *op);
+  void EmitUbufToUbufCopy_(const CallNode *op);
   void EmitGmToL1Copy_(const CallNode *op);
   void EmitFillL1_(const CallNode *op);
   void EmitL1ToL0Copy_(const CallNode *op, bool is_l0a);
