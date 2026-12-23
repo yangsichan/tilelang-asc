@@ -73,6 +73,7 @@ enum class SpecialRegister : uint16_t {
   kPipeFixpipe = 1 << 9,
   kPipeScalar = 1 << 10,
   kMmadDirection = 1 << 11, // set_mmad_direction <- read by Cube (MAD) ops
+  kCrossCoreSync = 1 << 12, // write-only token shared by cross-core set/wait
 };
 
 inline uint16_t PipeSpecialRegisterMask(uint16_t pipe_mask) {
