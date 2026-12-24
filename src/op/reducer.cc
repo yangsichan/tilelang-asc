@@ -238,6 +238,12 @@ AnalyzeReducerUpdateSite(const ReducerUpdateSiteHint &site,
       return reject("induced layout shape mismatch");
     }
   }
+  // A fused thread index can wrap modulo the thread count. Projection may
+  // then retain serial iterations as distinct replicas of the same slot.
+  // Only use the narrow plan if every partial has a unique (thread, slot).
+  if (!induced->DetectInjective()->errors.empty()) {
+    return reject("cannot prove the induced reducer layout is injective");
+  }
   analysis.induced = induced;
   analysis.is_output_dim = is_output_dim;
 

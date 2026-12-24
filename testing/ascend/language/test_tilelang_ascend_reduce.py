@@ -219,6 +219,41 @@ def test_reducer_v2_multidim_narrow_plan(coalesced_width):
     torch.testing.assert_close(actual, a.sum(dim=0), rtol=1e-5, atol=1e-5)
 
 
+def make_wrapped_reducer_kernel(per_column):
+    size = 24 if per_column else 1
+
+    @T.prim_func
+    def kernel(A: T.Tensor((64, 24), "float32"), B: T.Tensor((size,), "float32")):
+        with T.Kernel(1) as _, T.SimtVF(threads=256):
+            partial = T.alloc_reducer((size,), "float32", op="sum")
+            T.reducer_init(partial)
+            for i, j in T.Parallel(64, 24):
+                T.reducer_update(partial[j if per_column else 0], A[i, j])
+            result = T.alloc_fragment((size,), "float32")
+            T.finalize_reducer(partial, result)
+            T.copy(result, B)
+
+    return kernel
+
+
+@pytest.mark.parametrize("per_column", [False, True])
+def test_reducer_v2_wrapped_layout_codegen(per_column):
+    # (i * 12 + j // 2) % 256 wraps three times. Projecting out the
+    # reduction axes aliases partials in both the scalar and column layouts.
+    with determine_target("ascend", return_object=True):
+        source = tilelang.lower(make_wrapped_reducer_kernel(per_column), target="ascend").kernel_source
+    assert "AscendAllReduce<tl::SumOp, 256, 1," in source
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("per_column", [False, True])
+def test_reducer_v2_wrapped_layout_sum(per_column):
+    compiled = tilelang.compile(make_wrapped_reducer_kernel(per_column), target="ascend", out_idx=-1)
+    a = torch.arange(64 * 24, dtype=torch.float32, device="npu").reshape(64, 24)
+    expected = a.sum(dim=0) if per_column else a.sum().reshape(1)
+    torch.testing.assert_close(compiled(a), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("op", ["bitand", "bitor", "bitxor"])
 @pytest.mark.parametrize("target", ["ascend", pytest.param("pto", marks=pytest.mark.pto)])
 def test_reducer_v2_rejects_unsupported_bitwise_collectives(op, target):
