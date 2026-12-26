@@ -2531,6 +2531,39 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_vcvt())) {
     ICHECK(op->args.size() >= 4 && op->args.size() <= 6);
     DataType elem = op->dtype.element_of();
+    const DataType src_type = op->args[0].dtype();
+    const bool narrow = src_type.is_bfloat16() && elem.is_float8_e8m0fnu();
+    const bool widen = src_type.is_float8_e8m0fnu() && elem.is_bfloat16();
+    if (narrow || widen) {
+      // CANN 9.2 encodes the controls in the name and writes to a destination.
+      const auto control = [&](size_t i) {
+        return Downcast<StringImm>(op->args[i])->value;
+      };
+      std::string func;
+      if (narrow) {
+        func = control(2) == "ROUND_C" ? "asc_bfloat162e8m0_ru"
+                                       : "asc_bfloat162e8m0_rz";
+        if (control(3) == "RS_ENABLE") {
+          func += "_sat";
+        }
+      } else {
+        func = "asc_e8m02bfloat16";
+      }
+      if (control(op->args.size() - 2) == "PART_ODD") {
+        func += "_v2";
+      }
+
+      const std::string src = PrintExpr(op->args[0]);
+      const std::string mask = PrintExpr(op->args[1]);
+      const std::string dst = name_supply_->FreshName("vcvt_result");
+      PrintIndent();
+      PrintType(op->dtype, stream);
+      stream << " " << dst << ";\n";
+      PrintIndent();
+      stream << func << "(" << dst << ", " << src << ", " << mask << ");\n";
+      os << dst;
+      return;
+    }
     os << "simd_inst::vcvt<";
     PrintType(elem, os);
     os << ">(";
