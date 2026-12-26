@@ -365,6 +365,83 @@ def test_vld2_rejects_a_single_vector_distribution():
         T.simd.vld2(src[0], dist="NORM_B16")
 
 
+@pytest.mark.parametrize("dist,payload", [("NORM", 32), ("US", 16), ("DS", 64)])
+def test_vld2_bool_buffer_loads_two_predicate_payloads(dist, payload):
+    """A bool buffer takes the predicate path instead of the data path.
+
+    ``bool`` is the SimdVF predicate element, so the pair is two back-to-back
+    predicate payloads rather than one 512-byte deinterleaved span. Both halves
+    lower to ordinary ``tl.simd.pld`` calls, whose emission
+    ``test_predicate_load_store_ascend_codegen`` already pins, so this checks the
+    split and the byte accounting.
+    """
+    masks = tirx.decl_buffer((256,), "bool", scope="shared.dyn")
+
+    low, high = T.simd.vld2(masks[8], dist=dist)
+
+    assert _op_name(low) == "tl.simd.pld"
+    assert _op_name(high) == "tl.simd.pld"
+    assert str(low.dtype) == "boolx256"
+    assert str(high.dtype) == "boolx256"
+    assert [str(call.args[1]) for call in (low, high)] == [f'"{dist}"'] * 2
+    # One payload per result register, and the second one payload further on.
+    assert [int(call.args[0].args[1]) for call in (low, high)] == [payload, payload]
+    assert [int(call.args[0].args[0].indices[-1]) for call in (low, high)] == [8, 8 + payload]
+
+
+def test_vld2_bool_buffer_rejects_data_semantics():
+    """The CCE has no deinterleaving predicate load and no address-register form."""
+    masks = tirx.decl_buffer((256,), "bool", scope="shared.dyn")
+
+    with pytest.raises(ValueError, match="predicate payloads"):
+        T.simd.vld2(masks[0], dist="DINTLV_B8")
+    with pytest.raises(ValueError, match="does not take `off`"):
+        T.simd.vld2(masks[0], off=tirx.const(32, "int32"))
+
+
+@pytest.mark.parametrize("dtype,dist", [("float32", "DINTLV_B8"), ("uint8", "DINTLV_B32"), ("bfloat16", "DINTLV_B32")])
+def test_vld2_rejects_a_distribution_that_contradicts_the_dtype(dtype, dist):
+    """The AscendC lowering takes the granularity from the element type.
+
+    A name that disagrees would be ignored there and honoured by the PTO
+    lowering, so the two backends would deinterleave differently.
+    """
+    src = tirx.decl_buffer((512,), dtype, scope="shared.dyn")
+    with pytest.raises(ValueError, match="must match dtype"):
+        T.simd.vld2(src[0], dist=dist)
+
+
+def test_vld2_infers_the_distribution_from_the_element_width():
+    @T.prim_func
+    def kernel(A: T.Tensor((512,), "uint8"), B: T.Tensor((512,), "uint8")):
+        with T.Kernel(1):
+            src = T.alloc_shared((512,), "uint8")
+            dst = T.alloc_shared((512,), "uint8")
+            T.copy(A, src)
+            with T.SimdVF():
+                first, second = T.simd.vld2(src[0])
+                T.simd.vsts(dst[0], first, T.simd.pset(8), dist="NORM_B8")
+                T.simd.vsts(dst[256], second, T.simd.pset(8), dist="NORM_B8")
+            T.copy(dst, B)
+
+    (call,) = calls(kernel, "tl.simd.vld2")
+    assert str(call.args[1]) == '"DINTLV_B8"'
+
+
+def test_bool_buffers_are_rejected_on_the_data_movement_path():
+    """bool never reaches codegen, which used to map it to its float fallback."""
+    masks = tirx.decl_buffer((256,), "bool", scope="shared.dyn")
+    data = tirx.decl_buffer((256,), "uint8", scope="shared.dyn")
+    predicate = tirx.Var("m", "boolx256")
+
+    with pytest.raises(TypeError, match="predicate type"):
+        T.simd.vld(masks[0])
+    with pytest.raises(TypeError, match="predicate type"):
+        T.simd.vsts(data[0], predicate)
+    with pytest.raises(TypeError, match="predicate type"):
+        T.simd.vst2(masks[0], predicate, predicate)
+
+
 def test_ascend_simd_vpack_u16_to_u8_codegen():
     """Compile-only check that S.vpack(uint16) lowers to simd_inst::vpack<uint8_t>."""
 

@@ -58,3 +58,31 @@ def test_dual_source_store_lane_order(dtype):
     values = (torch.arange(lanes * 2).reshape(2, lanes) % 251).to(torch_dtype)
     result = tilelang.compile(kernel, out_idx=-1)(values.npu())
     assert torch.equal(result.cpu(), values.T.contiguous().flatten())
+
+
+@tilelang.testing.requires_ascend
+def test_vld2_bool_buffer_round_trips_both_payloads():
+    """``vld2`` on a bool buffer returns the low and high 32-byte payloads."""
+
+    @T.prim_func
+    def kernel(A: T.Tensor((64,), "uint8"), B: T.Tensor((64,), "uint8")):
+        with T.Kernel(1):
+            raw = T.alloc_shared((64,), "uint8")
+            masks = T.alloc_shared((64,), "bool")
+            out = T.alloc_shared((64,), "uint8")
+            T.copy(A, raw)
+            with T.SimdVF():
+                T.simd.pst(masks[0], T.simd.pld(raw[0]))
+                T.simd.pst(masks[32], T.simd.pld(raw[32]))
+                T.simd.mem_bar("VST_VLD")
+                low, high = T.simd.vld2(masks[0])
+                T.simd.pst(out[0], low)
+                T.simd.pst(out[32], high)
+            T.copy(out, B)
+
+    # Predicate payloads travel as raw bits, so the bytes must come back intact
+    # and in order: the first result covers bytes 0..31, the second 32..63.
+    payload = torch.arange(64, dtype=torch.uint8)
+    result = tilelang.compile(kernel, target="ascend", out_idx=-1)(payload.npu())
+    torch.npu.synchronize()
+    assert torch.equal(result.cpu(), payload)
