@@ -489,6 +489,10 @@ int64_t GroupConstant(const std::optional<PrimExpr> &group,
   return value.value();
 }
 
+int PhysicalElemBits(DataType dtype) {
+  return dtype.is_bool() ? 8 : dtype.bits();
+}
+
 std::pair<int64_t, int64_t> GroupEnvelope(const VmiModes &modes, int64_t lanes,
                                           DataType elem_dtype, bool is_load,
                                           const std::string &op_name,
@@ -500,7 +504,7 @@ std::pair<int64_t, int64_t> GroupEnvelope(const VmiModes &modes, int64_t lanes,
   } else {
     per_group = CeilDiv(lanes, group, op_name, span);
     if (is_load) {
-      int bits = elem_dtype.bits();
+      int bits = PhysicalElemBits(elem_dtype);
       if (bits <= 0) {
         Fail(op_name +
                  " the physical element width is unknown, so the complete "
@@ -531,7 +535,7 @@ std::pair<int64_t, int64_t> BlockEnvelope(const std::optional<PrimExpr> &block,
                                           int64_t lanes, DataType elem_dtype,
                                           const std::string &op_name,
                                           const Span &span) {
-  int bits = elem_dtype.bits();
+  int bits = PhysicalElemBits(elem_dtype);
   if (bits <= 0) {
     Fail(op_name + " the physical element width is unknown, so the complete "
                    "block-stride footprint cannot be computed",
@@ -566,6 +570,9 @@ bool SupportsScalarBroadcastLoad(DataType dtype) {
   if (!dtype.is_scalar()) {
     return false;
   }
+  if (dtype.is_bool()) {
+    return true;
+  }
   if (dtype.is_int() || dtype.is_uint()) {
     return dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32;
   }
@@ -597,7 +604,7 @@ std::pair<int64_t, int64_t> AccessEnvelope(const VmiModes &modes, int64_t lanes,
     return {0, 1};
   }
   if (is_load) {
-    int bits = elem_dtype.bits();
+    int bits = PhysicalElemBits(elem_dtype);
     if (bits <= 0) {
       Fail(op_name + " the physical element width is unknown, so the complete "
                      "physical vector width cannot be computed",

@@ -266,6 +266,8 @@ std::string CCEUBufType(DataType dtype) {
     return (dtype.bits() == 16) ? "half" : "float";
   if (dtype.is_bfloat16())
     return "bfloat16_t";
+  if (dtype.is_bool())
+    return "uint8_t";
   if (dtype.is_int())
     return "int" + std::to_string(dtype.bits()) + "_t";
   if (dtype.is_uint())
@@ -3413,6 +3415,15 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
       return;
     }
 
+    if ((from_ty.is_int() || from_ty.is_uint() || from_ty.is_bool() ||
+         tl::IsAscendVectorizableFP8(from_ty)) &&
+        tl::IsAscendVectorizableFP8(target_ty)) {
+      os << GetAscendFP8ScalarValueType(target_ty) << "(static_cast<float>(";
+      PrintExpr(op->value, os);
+      os << "))";
+      return;
+    }
+
     if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_float() &&
         target_ty.bits() == 32) {
       os << "static_cast<float>(";
@@ -3430,6 +3441,23 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
 
     if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_bfloat16()) {
       os << "__float2bfloat16_rn(static_cast<float>(";
+      PrintExpr(op->value, os);
+      os << "))";
+      return;
+    }
+
+    if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_bool()) {
+      os << "(static_cast<float>(";
+      PrintExpr(op->value, os);
+      os << ") != 0.0f)";
+      return;
+    }
+
+    if (tl::IsAscendVectorizableFP8(from_ty) &&
+        (target_ty.is_int() || target_ty.is_uint())) {
+      os << "static_cast<";
+      PrintType(target_ty, os);
+      os << ">(static_cast<float>(";
       PrintExpr(op->value, os);
       os << "))";
       return;

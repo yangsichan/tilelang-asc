@@ -22,8 +22,10 @@ Covered contract:
   into generic codegen;
 * attribute rules: accepted conversions pin the emitted rounding/saturation
   mode, and unsupported combinations are rejected with a reason (unknown keys,
-  illegal sat policies, float <-> integer, f16 <-> bf16, out-of-scope FP8,
-  lane-uniform FP8);
+  illegal sat policies, mismatched rounding/saturation hints, lane-uniform FP8);
+* extended conversions go through float32: integer <-> float, f16 <-> bf16,
+  FP8 <-> half, bool via vcmp/vsel, and 64-bit targets via int64 plus
+  vinterpret_cast; float -> int truncates toward zero (rounding="Z", NOSAT);
 * classification scenarios: external scalars, uniform loads, Bind aliases, 2D
   kept/selected coordinates, nested casts, and scalar cast then broadcast.
 
@@ -550,27 +552,76 @@ def test_unknown_annotation_is_rejected():
 
 
 @pytest.mark.pto
-def test_float_int_conversion_is_rejected():
+def test_float_int_conversion_truncates_toward_zero():
+    source = _lower_source(_ann_kernel("float32", "int32", 128, {}))
+    line = _cast_lines(source)[0]
+    assert "to_dtype=pto.si32" in line, line
+    assert 'rounding="Z"' in line and 'saturate="NOSAT"' in line, line
+
     _expect_lower_error(
-        _ann_kernel("float32", "int32", 128, {}),
-        "float <-> integer conversions need per-combination",
+        _ann_kernel("float32", "int32", 128, {"round": "R"}),
+        "pins rounding to Z",
     )
+    _expect_lower_error(
+        _ann_kernel("float32", "int32", 128, {"sat": True}),
+        "cannot be honoured",
+    )
+    # Explicit sat=False agrees with the non-saturating chain.
+    _lower_source(_ann_kernel("float32", "int32", 128, {"sat": False}))
 
 
 @pytest.mark.pto
-def test_f16_bf16_cross_family_is_rejected():
-    _expect_lower_error(
-        _ann_kernel("float16", "bfloat16", 128, {}),
-        "cross-family f16 <-> bf16",
-    )
+def test_f16_bf16_cross_family_goes_through_float32():
+    source = _lower_source(_ann_kernel("float16", "bfloat16", 128, {}))
+    lines = _cast_lines(source)
+    assert len(lines) == 2, lines
+    assert "to_dtype=pto.f32" in lines[0], lines[0]
+    assert "to_dtype=pto.bf16" in lines[1], lines[1]
+    assert 'rounding="R"' in lines[1] and 'saturate="NOSAT"' in lines[1], lines[1]
 
 
 @pytest.mark.pto
-def test_fp8_to_half_is_rejected():
-    _expect_lower_error(
-        _fp8_kernel("float8_e4m3fn", "float16", 128),
-        "FP8 -> FP16/BF16 and FP8 <-> integer are out of scope",
-    )
+def test_fp8_to_half_goes_through_float32():
+    source = _lower_source(_fp8_kernel("float8_e4m3fn", "float16", 128))
+    lines = _cast_lines(source)
+    assert len(lines) == 2, lines
+    assert "to_dtype=pto.f32" in lines[0], lines[0]
+    assert "to_dtype=pto.f16" in lines[1], lines[1]
+    assert 'rounding="R"' in lines[1] and 'saturate="NOSAT"' in lines[1], lines[1]
+
+
+@pytest.mark.pto
+def test_f32_to_u64_uses_int64_plus_reinterpret():
+    source = _lower_source(_ann_kernel("float32", "uint64", 128, {}))
+    lines = _cast_lines(source)
+    assert len(lines) == 2, lines
+    assert "to_dtype=pto.si64" in lines[0], lines[0]
+    assert 'rounding="Z"' in lines[0] and 'saturate="NOSAT"' in lines[0], lines[0]
+    assert "to_dtype=pto.ui64" in lines[1], lines[1]
+
+
+@pytest.mark.pto
+def test_uint32_to_float32_splits_into_16bit_halves():
+    source = _lower_source(_ann_kernel("uint32", "bfloat16", 128, {}))
+    lines = _cast_lines(source)
+    assert len(lines) == 5, lines
+    assert "vmi.vshr(" in source and "vmi.vand(" in source
+    assert "vmi.vmul(" in source and "vmi.vadd(" in source
+    assert "to_dtype=pto.bf16" in lines[-1], lines[-1]
+    assert 'rounding="R"' in lines[-1] and 'saturate="NOSAT"' in lines[-1], lines[-1]
+
+
+@pytest.mark.pto
+def test_bool_conversions_lower_through_compare_and_select():
+    to_bool = _lower_source(_ann_kernel("bfloat16", "bool", 128, {}))
+    assert "to_dtype=pto.f32" in to_bool
+    assert "vmi.vcmp(" in to_bool and "vmi.vsel(" in to_bool
+    assert "to_dtype=pto.i8" in to_bool
+
+    from_bool = _lower_source(_ann_kernel("bool", "float8_e4m3fn", 128, {}))
+    assert "vmi.vcmp(" in from_bool and "vmi.vsel(" in from_bool
+    assert "to_dtype=pto.f8e4m3" in from_bool
+    assert 'rounding="R"' in from_bool and 'saturate="SAT"' in from_bool
 
 
 @pytest.mark.pto

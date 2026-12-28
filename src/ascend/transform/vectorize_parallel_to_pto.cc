@@ -156,6 +156,10 @@ private:
         "tl.vmi.vsqrt",
         "tl.vmi.vcvt",
         "tl.vmi.vinterpret_cast",
+        "tl.vmi.vcmp",
+        "tl.vmi.vsel",
+        "tl.vmi.vshr",
+        "tl.vmi.vand",
         "tl.access_ptr",
     };
     bool discardable = true;
@@ -652,11 +656,26 @@ private:
           CurrentMapping(), &analyzer_, bind_env_);
       if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
         if (value.dtype().lanes() == 1) {
+          PrimExpr scalar_val =
+              (store->buffer->dtype.is_bool() && value.dtype().is_bool())
+                  ? Cast(DataType::UInt(8), value)
+                  : value;
           value = EmitBind(
               "vbrc_val",
-              Call(VectorDType(value.dtype(), lanes_), VmiOp("vbrc"), {value},
+              Call(VectorDType(scalar_val.dtype(), lanes_), VmiOp("vbrc"),
+                   {scalar_val},
                    {{"size",
                      IntImm(DataType::Int(32), static_cast<int>(lanes_))}}),
+              &pre);
+        }
+        if (store->buffer->dtype.is_bool()) {
+          // A bool UB buffer has pointer element type pto.i8; re-view the
+          // byte-carrier ui8 vector as signless i8 before vstore.
+          value = EmitBind(
+              "bool_store",
+              Call(VectorDType(DataType::UInt(8), lanes_),
+                   VmiOp("vinterpret_cast"), {value},
+                   {{"to_dtype", StringImm("i8")}}),
               &pre);
         }
         Array<PrimExpr> start_idx;
@@ -769,6 +788,23 @@ private:
                   IntImm(DataType::Int(32), static_cast<int>(lanes_)),
                   IntImm(DataType::Int(32), 1)});
         // VMI with a return value goes through EmitBind.
+        if (load->dtype.is_bool()) {
+          // A bool UB buffer has pointer element type pto.i8; load as i8 and
+          // re-view as uint8 byte carrier so downstream VMI ops see ui8.
+          Var raw = EmitBind(
+              "vload",
+              Call(VectorDType(DataType::UInt(8), lanes_), VmiOp("vload"),
+                   {ptr, IntImm(DataType::Int(32), 0)},
+                   {{"size",
+                     IntImm(DataType::Int(32), static_cast<int>(lanes_))}}),
+              pre);
+          return EmitBind(
+              "bool_load",
+              Call(VectorDType(DataType::UInt(8), lanes_),
+                   VmiOp("vinterpret_cast"), {raw},
+                   {{"to_dtype", StringImm("uint8")}}),
+              pre);
+        }
         return EmitBind("vload",
                         Call(VectorDType(load->dtype, lanes_), VmiOp("vload"),
                              {ptr, IntImm(DataType::Int(32), 0)},
@@ -854,6 +890,9 @@ private:
       // Convert the input exactly once, then plan from the explicit shape of
       // that converted input (the original Cast carries the element types).
       PrimExpr value = ConvertExpr(cast->value, pre);
+      auto carrier = [](DataType dt) {
+        return dt.is_bool() ? DataType::UInt(8) : dt;
+      };
       pto_analysis::CastContext context;
       if (value.dtype().lanes() == 1) {
         context.value_kind = pto_analysis::CastValueKind::kScalar;
@@ -866,7 +905,10 @@ private:
         context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
         context.logical_lanes = lanes_;
       }
-      ICHECK_EQ(value.dtype().element_of(), cast->value.dtype())
+      DataType expected_elem = (value.dtype().lanes() == 1)
+                                   ? cast->value.dtype()
+                                   : carrier(cast->value.dtype());
+      ICHECK_EQ(value.dtype().element_of(), expected_elem)
           << "[VectorizeParallelToPTO] internal error: converted Cast input "
              "element type "
           << value.dtype().element_of() << " does not match the original "
@@ -890,11 +932,107 @@ private:
         return Cast(cast->dtype, value, scalar->annotations, cast->span);
       }
       const auto &vector = std::get<pto_analysis::VectorCastPlan>(plan.value());
+      auto emit_vbrc_const = [&](const std::string &name,
+                                 const PrimExpr &imm) -> Var {
+        return EmitBind(
+            name,
+            Call(VectorDType(imm.dtype(), lanes_), VmiOp("vbrc"), {imm},
+                 {{"size",
+                   IntImm(DataType::Int(32), static_cast<int>(lanes_))}}),
+            pre);
+      };
       PrimExpr current = value;
       for (const auto &step : vector.steps) {
-        ICHECK_EQ(current.dtype().element_of(), step.from)
+        ICHECK_EQ(current.dtype().element_of(), carrier(step.from))
             << "[VectorizeParallelToPTO] internal error: Cast step expects "
             << step.from << ", got " << current.dtype().element_of();
+        if (step.op == pto_analysis::VectorCastOp::kUint32ToFloat32) {
+          const DataType u32 = DataType::UInt(32);
+          const DataType i32 = DataType::Int(32);
+          const DataType f32 = DataType::Float(32);
+          Var shift16 = emit_vbrc_const("u32_sh16", IntImm(u32, 16));
+          Var hi = EmitBind("u32_hi",
+                            Call(VectorDType(u32, lanes_), VmiOp("vshr"),
+                                 {current, shift16, mask_var_}),
+                            pre);
+          Var mask_ff = emit_vbrc_const("u32_mask", IntImm(u32, 0xFFFF));
+          Var lo = EmitBind("u32_lo",
+                            Call(VectorDType(u32, lanes_), VmiOp("vand"),
+                                 {current, mask_ff, mask_var_}),
+                            pre);
+          Var hi_s = EmitBind("u32_hi_s",
+                              Call(VectorDType(i32, lanes_),
+                                   VmiOp("vinterpret_cast"), {hi},
+                                   {{"to_dtype", StringImm("int32")}}),
+                              pre);
+          Var lo_s = EmitBind("u32_lo_s",
+                              Call(VectorDType(i32, lanes_),
+                                   VmiOp("vinterpret_cast"), {lo},
+                                   {{"to_dtype", StringImm("int32")}}),
+                              pre);
+          Var hi_f = EmitBind("u32_hi_f",
+                              Call(VectorDType(f32, lanes_), VmiOp("vcvt"),
+                                   {hi_s},
+                                   {{"to_dtype", StringImm("float32")}}),
+                              pre);
+          Var lo_f = EmitBind("u32_lo_f",
+                              Call(VectorDType(f32, lanes_), VmiOp("vcvt"),
+                                   {lo_s},
+                                   {{"to_dtype", StringImm("float32")}}),
+                              pre);
+          Var scale = emit_vbrc_const("u32_scale", FloatImm(f32, 65536.0));
+          Var hi_scaled = EmitBind("u32_hi_scaled",
+                                   Call(VectorDType(f32, lanes_), VmiOp("vmul"),
+                                        {hi_f, scale, mask_var_}),
+                                   pre);
+          current = EmitBind("cast",
+                             Call(VectorDType(f32, lanes_), VmiOp("vadd"),
+                                  {hi_scaled, lo_f, mask_var_}),
+                             pre);
+          continue;
+        }
+        if (step.op == pto_analysis::VectorCastOp::kToBool) {
+          PrimExpr zero_imm = step.from.is_float()
+                                  ? PrimExpr(FloatImm(step.from, 0.0))
+                                  : PrimExpr(IntImm(step.from, 0));
+          Var zero = emit_vbrc_const("bool_zero", zero_imm);
+          Var cmp = EmitBind("bool_cmp",
+                             Call(DataType::Bool(static_cast<int>(lanes_)),
+                                  VmiOp("vcmp"),
+                                  {current, zero, mask_var_, StringImm("ne")}),
+                             pre);
+          Var ones =
+              emit_vbrc_const("bool_one", IntImm(DataType::UInt(8), 1));
+          Var zeros =
+              emit_vbrc_const("bool_z", IntImm(DataType::UInt(8), 0));
+          current = EmitBind("cast",
+                             Call(VectorDType(DataType::UInt(8), lanes_),
+                                  VmiOp("vsel"), {cmp, ones, zeros}),
+                             pre);
+          continue;
+        }
+        if (step.op == pto_analysis::VectorCastOp::kFromBool) {
+          Var zero_u8 =
+              emit_vbrc_const("bool_z", IntImm(DataType::UInt(8), 0));
+          Var cmp = EmitBind(
+              "bool_cmp",
+              Call(DataType::Bool(static_cast<int>(lanes_)), VmiOp("vcmp"),
+                   {current, zero_u8, mask_var_, StringImm("ne")}),
+              pre);
+          PrimExpr one_imm = step.to.is_float()
+                                 ? PrimExpr(FloatImm(step.to, 1.0))
+                                 : PrimExpr(IntImm(step.to, 1));
+          PrimExpr zero_imm = step.to.is_float()
+                                  ? PrimExpr(FloatImm(step.to, 0.0))
+                                  : PrimExpr(IntImm(step.to, 0));
+          Var ones = emit_vbrc_const("bool_one", one_imm);
+          Var zeros = emit_vbrc_const("bool_zero", zero_imm);
+          current = EmitBind("cast",
+                             Call(VectorDType(step.to, lanes_), VmiOp("vsel"),
+                                  {cmp, ones, zeros}),
+                             pre);
+          continue;
+        }
         Map<String, ObjectRef> attrs;
         attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
         PrimExpr call;
@@ -915,10 +1053,10 @@ private:
       }
       // Zero steps is the proven identity; a final type check keeps every
       // multi-step chain honest (source convert once, dtype/VL continuous).
-      ICHECK_EQ(current.dtype(), VectorDType(cast->dtype, lanes_))
+      ICHECK_EQ(current.dtype(), VectorDType(carrier(cast->dtype), lanes_))
           << "[VectorizeParallelToPTO] internal error: Cast plan ended at "
           << current.dtype() << ", expected "
-          << VectorDType(cast->dtype, lanes_);
+          << VectorDType(carrier(cast->dtype), lanes_);
       return current;
     }
     LOG(FATAL) << "[VectorizeParallelToPTO] internal error: unsupported "

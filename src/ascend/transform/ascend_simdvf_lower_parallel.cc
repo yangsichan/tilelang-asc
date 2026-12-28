@@ -49,13 +49,58 @@ private:
   int64_t vreg_size_{0};
   Var chunk_var_;
   Var mask_var_;
+  bool canonical_cast_mode_{false};
+  // NOTE: TVM's `Var()` default constructor creates a named Int(32) variable;
+  // use UnsafeInit to build a genuinely undefined sentinel.
+  static Var NullVar() { return Var(ffi::UnsafeInit{}); }
+  Var mask_b8_{ffi::UnsafeInit{}};
+  Var mask_b16_{ffi::UnsafeInit{}};
+  Var mask_b32_{ffi::UnsafeInit{}};
 
   int frag_counter_{0};
   int64_t elem_bits_{0};
   std::vector<Stmt> scalar_loads_;
 
+  struct RegValue {
+    Var v0;
+    Var v1; // populated for 64-bit element pairs (lanes 32..63)
+    bool is_pair() const { return v1.defined(); }
+  };
+
+  static int64_t PhysicalBits(DataType dtype) {
+    return dtype.is_bool() ? 8 : dtype.bits();
+  }
+
+  static DataType RegElemDType(DataType dtype) {
+    return dtype.is_bool() ? DataType::UInt(8) : dtype;
+  }
+
   static int64_t ComputeVRegSize(DataType dtype) {
-    return 8 * 32 / (dtype.bits() / 8);
+    return 8 * 32 / (PhysicalBits(dtype) / 8);
+  }
+
+  static bool IsSupportedFP8(DataType dtype) {
+    return dtype.is_float8_e4m3() || dtype.is_float8_e4m3fn() ||
+           dtype.is_float8_e5m2();
+  }
+
+  static bool NeedsCanonicalCastMode(const Stmt &body) {
+    bool found = false;
+    PostOrderVisit(body, [&](const ObjectRef &node) {
+      if (node.as<CastNode>() != nullptr) {
+        found = true;
+      } else if (const auto *load = node.as<BufferLoadNode>()) {
+        if (load->dtype.is_bool() || PhysicalBits(load->dtype) == 64) {
+          found = true;
+        }
+      } else if (const auto *store = node.as<BufferStoreNode>()) {
+        if (store->buffer->dtype.is_bool() ||
+            PhysicalBits(store->buffer->dtype) == 64) {
+          found = true;
+        }
+      }
+    });
+    return found;
   }
 
   static PrimExpr MatchIndexDType(const PrimExpr &value, DataType dtype) {
@@ -195,9 +240,35 @@ private:
   }
 
   Var MakeReg(DataType dtype) {
+    DataType elem = RegElemDType(dtype);
     std::string name = "vreg_" + std::to_string(frag_counter_++);
-    int vl = ComputeVRegSize(dtype);
-    return Var(name, dtype.with_lanes(vl));
+    int vl = ComputeVRegSize(elem);
+    return Var(name, elem.with_lanes(vl));
+  }
+
+  Var GetMask(int bits) {
+    if (!canonical_cast_mode_) {
+      return mask_var_;
+    }
+    if (bits == 8) {
+      if (!mask_b8_.defined()) {
+        mask_b8_ = Var("mask_b8", DataType::Bool(256));
+      }
+      return mask_b8_;
+    }
+    if (bits == 16) {
+      if (!mask_b16_.defined()) {
+        mask_b16_ = Var("mask_b16", DataType::Bool(256));
+      }
+      return mask_b16_;
+    }
+    ICHECK_EQ(bits, 32) << "SimdVF canonical mask width must be 8, 16, or 32, "
+                           "got "
+                        << bits;
+    if (!mask_b32_.defined()) {
+      mask_b32_ = Var("mask_b32", DataType::Bool(256));
+    }
+    return mask_b32_;
   }
 
   static Stmt MakeSeq(Array<Stmt> seq) {
@@ -298,7 +369,7 @@ private:
     return -1;
   }
 
-  PrimExpr SubstituteIndex(const PrimExpr &index) {
+  PrimExpr SubstituteIndex(const PrimExpr &index, int64_t elem_offset = 0) {
     class Replacer : public ExprMutator {
       const VarNode *pv_;
       PrimExpr pr_;
@@ -321,6 +392,9 @@ private:
     };
 
     PrimExpr par_repl = chunk_var_ * IntImm(DataType::Int(32), vreg_size_);
+    if (elem_offset != 0) {
+      par_repl = par_repl + IntImm(DataType::Int(32), elem_offset);
+    }
     PrimExpr outer_repl = outer_parallel_var_
                               ? PrimExpr(outer_serial_var_)
                               : PrimExpr(IntImm(DataType::Int(32), 0));
@@ -336,21 +410,499 @@ private:
   }
 
   PrimExpr MakeAddressOf(const Buffer &buffer,
-                         const Array<PrimExpr> &orig_indices, int rw_mask) {
+                         const Array<PrimExpr> &orig_indices, int rw_mask,
+                         int64_t elem_offset = 0) {
     Array<PrimExpr> idx;
     for (const auto &i : orig_indices) {
-      idx.push_back(SubstituteIndex(i));
+      idx.push_back(SubstituteIndex(i, elem_offset));
     }
     return MakeAccessPtr(buffer, idx, rw_mask);
+  }
+
+  Var EmitReinterpret(const Var &src, DataType dst_elem, Array<Stmt> *stmts) {
+    DataType elem = RegElemDType(dst_elem);
+    if (src->dtype.element_of() == elem) {
+      return src;
+    }
+    Var dst = MakeReg(elem);
+    ICHECK_EQ(src->dtype.bits() * src->dtype.lanes(),
+              dst->dtype.bits() * dst->dtype.lanes());
+    stmts->push_back(
+        tirx::Bind(dst, Call(dst->dtype, builtin::reinterpret(), {src})));
+    return dst;
+  }
+
+  Var EmitVcvt(const Var &src, DataType dst_elem,
+               const Array<PrimExpr> &controls, Array<Stmt> *stmts) {
+    int mask_bits = static_cast<int>(
+        std::min(PhysicalBits(src->dtype.element_of()), PhysicalBits(dst_elem)));
+    Var mask = GetMask(mask_bits);
+    Array<PrimExpr> args;
+    args.push_back(src);
+    args.push_back(mask);
+    for (const auto &ctrl : controls) {
+      args.push_back(ctrl);
+    }
+    Var dst = MakeReg(dst_elem);
+    stmts->push_back(tirx::Bind(dst, Call(dst->dtype, simd_vcvt(), args)));
+    return dst;
+  }
+
+  Var EmitDup(DataType elem, const PrimExpr &scalar_val, Array<Stmt> *stmts) {
+    DataType reg_elem = RegElemDType(elem);
+    Var mask = GetMask(static_cast<int>(PhysicalBits(reg_elem)));
+    Var dst = MakeReg(reg_elem);
+    stmts->push_back(tirx::Bind(
+        dst, Call(dst->dtype, simd_vdup(),
+                  {scalar_val, mask, StringImm("MODE_ZEROING")})));
+    return dst;
+  }
+
+  RegValue EmitIntlvPair(const Var &src0, const Var &src1, Array<Stmt> *stmts) {
+    Var pair("vpair_" + std::to_string(frag_counter_++), src0->dtype);
+    stmts->push_back(
+        tirx::Bind(pair, Call(src0->dtype, simd_vintlv(), {src0, src1})));
+    Var p0("vpair0_" + std::to_string(frag_counter_++), src0->dtype);
+    Var p1("vpair1_" + std::to_string(frag_counter_++), src0->dtype);
+    stmts->push_back(tirx::Bind(
+        p0, Call(src0->dtype, simd_pair_get(),
+                 {pair, IntImm(DataType::Int(32), 0)})));
+    stmts->push_back(tirx::Bind(
+        p1, Call(src0->dtype, simd_pair_get(),
+                 {pair, IntImm(DataType::Int(32), 1)})));
+    return {p0, p1};
+  }
+
+  RegValue EmitDintlvPair(const Var &src0, const Var &src1,
+                          Array<Stmt> *stmts) {
+    Var pair("vpair_" + std::to_string(frag_counter_++), src0->dtype);
+    stmts->push_back(
+        tirx::Bind(pair, Call(src0->dtype, simd_vdintlv(), {src0, src1})));
+    Var p0("vpair0_" + std::to_string(frag_counter_++), src0->dtype);
+    Var p1("vpair1_" + std::to_string(frag_counter_++), src0->dtype);
+    stmts->push_back(tirx::Bind(
+        p0, Call(src0->dtype, simd_pair_get(),
+                 {pair, IntImm(DataType::Int(32), 0)})));
+    stmts->push_back(tirx::Bind(
+        p1, Call(src0->dtype, simd_pair_get(),
+                 {pair, IntImm(DataType::Int(32), 1)})));
+    return {p0, p1};
+  }
+
+  Var EmitCmpNeZeroToBoolU8(const Var &src, DataType elem, Array<Stmt> *stmts) {
+    int bits = static_cast<int>(PhysicalBits(elem));
+    Var mask = GetMask(bits);
+    PrimExpr zero_imm = elem.is_float() ? PrimExpr(FloatImm(elem, 0.0))
+                                        : PrimExpr(IntImm(elem, 0));
+    Var zero_vec = EmitDup(elem, zero_imm, stmts);
+    Var cmp("vcmp_" + std::to_string(frag_counter_++), DataType::Bool(256));
+    stmts->push_back(
+        tirx::Bind(cmp, Call(DataType::Bool(256), simd_vcmp(),
+                             {src, zero_vec, mask, StringImm("ne")})));
+    DataType u_dt = DataType::UInt(bits);
+    Var one_vec = EmitDup(u_dt, IntImm(u_dt, 1), stmts);
+    Var zero_u = EmitDup(u_dt, IntImm(u_dt, 0), stmts);
+    Var sel = MakeReg(u_dt);
+    stmts->push_back(
+        tirx::Bind(sel, Call(sel->dtype, simd_vsel(), {one_vec, zero_u, cmp})));
+    // On little-endian Ascend, lane k of u32 (or lane 2*k of u16) holding 0/1
+    // already places that 0/1 byte at byte offset 4*k, matching the canonical
+    // b8 quarter-0 layout after reinterpret.
+    return EmitReinterpret(sel, DataType::UInt(8), stmts);
+  }
+
+  Var EmitU32ToF32(const Var &src_u32, Array<Stmt> *stmts) {
+    Var m32 = GetMask(32);
+    DataType u32 = DataType::UInt(32);
+    DataType i32 = DataType::Int(32);
+    DataType f32 = DataType::Float(32);
+    // Split u32 into two 16-bit non-negative halves so each converts via
+    // exact i32->f32; hardware has no u32->u64 or u32->f32 vcvt.
+    Var hi_u32 = MakeReg(u32);
+    stmts->push_back(
+        tirx::Bind(hi_u32, Call(hi_u32->dtype, simd_vshrs(),
+                                {src_u32, IntImm(DataType::Int(16), 16), m32,
+                                 StringImm("MODE_ZEROING")})));
+    Var mask_ff = EmitDup(u32, IntImm(u32, 0xFFFF), stmts);
+    Var lo_u32 = MakeReg(u32);
+    stmts->push_back(
+        tirx::Bind(lo_u32, Call(lo_u32->dtype, simd_vand(),
+                                {src_u32, mask_ff, m32,
+                                 StringImm("MODE_ZEROING")})));
+    Var hi_i32 = EmitReinterpret(hi_u32, i32, stmts);
+    Var lo_i32 = EmitReinterpret(lo_u32, i32, stmts);
+    Var hi_f32 = EmitVcvt(
+        hi_i32, f32, {StringImm("ROUND_R"), StringImm("MODE_ZEROING")}, stmts);
+    Var lo_f32 = EmitVcvt(
+        lo_i32, f32, {StringImm("ROUND_R"), StringImm("MODE_ZEROING")}, stmts);
+    Var scale = EmitDup(f32, FloatImm(f32, 65536.0), stmts);
+    Var hi_scaled = MakeReg(f32);
+    stmts->push_back(
+        tirx::Bind(hi_scaled, Call(hi_scaled->dtype, simd_vmul(),
+                                   {hi_f32, scale, m32,
+                                    StringImm("MODE_ZEROING")})));
+    Var res = MakeReg(f32);
+    stmts->push_back(
+        tirx::Bind(res, Call(res->dtype, simd_vadd(),
+                             {hi_scaled, lo_f32, m32,
+                              StringImm("MODE_ZEROING")})));
+    return res;
+  }
+
+  Var EmitToFloat32(const RegValue &src, DataType from, Array<Stmt> *stmts) {
+    DataType f32 = DataType::Float(32);
+    DataType f16 = DataType::Float(16);
+    if (from == f32) {
+      return src.v0;
+    }
+    if (from.is_float16() || from.is_bfloat16()) {
+      return EmitVcvt(src.v0, f32,
+                      {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                      stmts);
+    }
+    if (IsSupportedFP8(from)) {
+      return EmitVcvt(src.v0, f32,
+                      {StringImm("PART_P0"), StringImm("MODE_ZEROING")}, stmts);
+    }
+    if (from == DataType::Int(8) || from == DataType::UInt(8)) {
+      Var v_f16 = EmitVcvt(
+          src.v0, f16, {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+          stmts);
+      return EmitVcvt(v_f16, f32,
+                      {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                      stmts);
+    }
+    if (from == DataType::Int(16)) {
+      return EmitVcvt(src.v0, f32,
+                      {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                      stmts);
+    }
+    if (from == DataType::UInt(16)) {
+      Var v_u32 = EmitVcvt(src.v0, DataType::UInt(32),
+                           {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                           stmts);
+      Var v_i32 = EmitReinterpret(v_u32, DataType::Int(32), stmts);
+      return EmitVcvt(v_i32, f32,
+                      {StringImm("ROUND_R"), StringImm("MODE_ZEROING")}, stmts);
+    }
+    if (from == DataType::Int(32)) {
+      return EmitVcvt(src.v0, f32,
+                      {StringImm("ROUND_R"), StringImm("MODE_ZEROING")}, stmts);
+    }
+    if (from == DataType::UInt(32)) {
+      return EmitU32ToF32(src.v0, stmts);
+    }
+    if (from == DataType::Int(64)) {
+      ICHECK(src.is_pair());
+      Var r0 = EmitVcvt(src.v0, f32,
+                        {StringImm("ROUND_R"), StringImm("PART_EVEN"),
+                         StringImm("MODE_ZEROING")},
+                        stmts);
+      Var r1 = EmitVcvt(src.v1, f32,
+                        {StringImm("ROUND_R"), StringImm("PART_EVEN"),
+                         StringImm("MODE_ZEROING")},
+                        stmts);
+      return EmitDintlvPair(r0, r1, stmts).v0;
+    }
+    if (from == DataType::UInt(64)) {
+      ICHECK(src.is_pair());
+      Var m32 = GetMask(32);
+      DataType u32 = DataType::UInt(32);
+      Var u0 = EmitReinterpret(src.v0, u32, stmts);
+      Var u1 = EmitReinterpret(src.v1, u32, stmts);
+      RegValue lohi = EmitDintlvPair(u0, u1, stmts);
+      Var lo_f32 = EmitU32ToF32(lohi.v0, stmts);
+      Var hi_f32 = EmitU32ToF32(lohi.v1, stmts);
+      // Scale by 2^32 as two exact 65536.0f multiplications so float literal
+      // formatting never truncates 4294967296.0f.
+      Var scale = EmitDup(f32, FloatImm(f32, 65536.0), stmts);
+      Var hi_s1 = MakeReg(f32);
+      stmts->push_back(
+          tirx::Bind(hi_s1, Call(hi_s1->dtype, simd_vmul(),
+                                 {hi_f32, scale, m32,
+                                  StringImm("MODE_ZEROING")})));
+      Var hi_s2 = MakeReg(f32);
+      stmts->push_back(
+          tirx::Bind(hi_s2, Call(hi_s2->dtype, simd_vmul(),
+                                 {hi_s1, scale, m32,
+                                  StringImm("MODE_ZEROING")})));
+      Var res = MakeReg(f32);
+      stmts->push_back(
+          tirx::Bind(res, Call(res->dtype, simd_vadd(),
+                               {hi_s2, lo_f32, m32,
+                                StringImm("MODE_ZEROING")})));
+      return res;
+    }
+    LOG(FATAL) << "AscendSimdVFLowerParallel: unsupported cast source dtype "
+               << from;
+    return NullVar();
+  }
+
+  RegValue EmitFromFloat32(const Var &f32_val, DataType to,
+                           Array<Stmt> *stmts) {
+    DataType i32 = DataType::Int(32);
+    DataType u32 = DataType::UInt(32);
+    DataType i64 = DataType::Int(64);
+    if (to == DataType::Float(32)) {
+      return {f32_val, NullVar()};
+    }
+    if (to.is_float16() || to.is_bfloat16()) {
+      return {EmitVcvt(f32_val, to,
+                       {StringImm("ROUND_R"), StringImm("RS_DISABLE"),
+                        StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                       stmts),
+              NullVar()};
+    }
+    if (IsSupportedFP8(to)) {
+      return {EmitVcvt(f32_val, to,
+                       {StringImm("ROUND_R"), StringImm("RS_ENABLE"),
+                        StringImm("PART_P0"), StringImm("MODE_ZEROING")},
+                       stmts),
+              NullVar()};
+    }
+    // Float -> integer follows TIR Cast semantics: truncate toward zero,
+    // non-saturating (out-of-range values wrap at the target width), matching
+    // the scalar C lowering.
+    if (to == i32) {
+      return {EmitVcvt(f32_val, i32,
+                       {StringImm("ROUND_Z"), StringImm("RS_DISABLE"),
+                        StringImm("MODE_ZEROING")},
+                       stmts),
+              NullVar()};
+    }
+    if (to == DataType::Int(8) || to == DataType::UInt(8) ||
+        to == DataType::Int(16) || to == DataType::UInt(16)) {
+      // Truncate to int32 first so the final narrowing is an exact integer
+      // truncation instead of introducing an f16 rounding rung.  The hardware
+      // CAST saturation switch defaults to on, so mask the low bits before
+      // narrowing to preserve C/TIR wrap-around semantics; then reinterpret
+      // the unsigned narrow result for signed destination types.
+      Var v_i32 = EmitVcvt(f32_val, i32,
+                           {StringImm("ROUND_Z"), StringImm("RS_DISABLE"),
+                            StringImm("MODE_ZEROING")},
+                           stmts);
+      int64_t bits = to.bits();
+      Var mask_val = EmitDup(i32, IntImm(i32, bits == 8 ? 0xFF : 0xFFFF),
+                             stmts);
+      Var masked = MakeReg(i32);
+      stmts->push_back(
+          tirx::Bind(masked, Call(masked->dtype, simd_vand(),
+                                  {v_i32, mask_val, GetMask(32),
+                                   StringImm("MODE_ZEROING")})));
+      DataType narrow_u = bits == 8 ? DataType::UInt(8) : DataType::UInt(16);
+      Var v_narrow =
+          EmitVcvt(masked, narrow_u,
+                   {StringImm("RS_DISABLE"),
+                    StringImm(bits == 8 ? "PART_P0" : "PART_EVEN"),
+                    StringImm("MODE_ZEROING")},
+                   stmts);
+      return {EmitReinterpret(v_narrow, to, stmts), NullVar()};
+    }
+    if (to == u32) {
+      Var v_i32 = EmitVcvt(f32_val, i32,
+                           {StringImm("ROUND_Z"), StringImm("RS_DISABLE"),
+                            StringImm("MODE_ZEROING")},
+                           stmts);
+      return {EmitReinterpret(v_i32, u32, stmts), NullVar()};
+    }
+    if (to == i64 || to == DataType::UInt(64)) {
+      RegValue dup_pair = EmitIntlvPair(f32_val, f32_val, stmts);
+      Var v0 = EmitVcvt(dup_pair.v0, i64,
+                        {StringImm("ROUND_Z"), StringImm("RS_DISABLE"),
+                         StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                        stmts);
+      Var v1 = EmitVcvt(dup_pair.v1, i64,
+                        {StringImm("ROUND_Z"), StringImm("RS_DISABLE"),
+                         StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                        stmts);
+      if (to == DataType::UInt(64)) {
+        v0 = EmitReinterpret(v0, to, stmts);
+        v1 = EmitReinterpret(v1, to, stmts);
+      }
+      return {v0, v1};
+    }
+    LOG(FATAL) << "AscendSimdVFLowerParallel: unsupported cast target dtype "
+               << to;
+    return {NullVar(), NullVar()};
+  }
+
+  RegValue EmitIntToInt(const RegValue &src, DataType from, DataType to,
+                        Array<Stmt> *stmts) {
+    if (from == to) {
+      return src;
+    }
+    if (from.bits() == to.bits()) {
+      if (from.bits() == 64) {
+        ICHECK(src.is_pair());
+        return {EmitReinterpret(src.v0, to, stmts),
+                EmitReinterpret(src.v1, to, stmts)};
+      }
+      return {EmitReinterpret(src.v0, to, stmts), NullVar()};
+    }
+    // Widening
+    if (to.bits() > from.bits()) {
+      if (to.bits() == 64) {
+        if (from.is_int()) {
+          Var v_i32 = (from.bits() == 32)
+                          ? src.v0
+                          : EmitIntToInt(src, from, DataType::Int(32), stmts).v0;
+          RegValue dup_pair = EmitIntlvPair(v_i32, v_i32, stmts);
+          Var v0 = EmitVcvt(
+              dup_pair.v0, DataType::Int(64),
+              {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")}, stmts);
+          Var v1 = EmitVcvt(
+              dup_pair.v1, DataType::Int(64),
+              {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")}, stmts);
+          if (to == DataType::UInt(64)) {
+            v0 = EmitReinterpret(v0, to, stmts);
+            v1 = EmitReinterpret(v1, to, stmts);
+          }
+          return {v0, v1};
+        }
+        // Unsigned -> 64-bit: interleave u32 with zeros to zero-extend cleanly
+        // into 64-bit little-endian lanes without needing u32->u64 vcvt.
+        Var v_u32 = (from.bits() == 32)
+                        ? src.v0
+                        : EmitIntToInt(src, from, DataType::UInt(32), stmts).v0;
+        Var zero_u32 = EmitDup(DataType::UInt(32),
+                               IntImm(DataType::UInt(32), 0), stmts);
+        RegValue pair = EmitIntlvPair(v_u32, zero_u32, stmts);
+        return {EmitReinterpret(pair.v0, to, stmts),
+                EmitReinterpret(pair.v1, to, stmts)};
+      }
+      DataType same_sign_dst =
+          from.is_int() ? DataType::Int(to.bits()) : DataType::UInt(to.bits());
+      std::string part =
+          (from.bits() == 8 && to.bits() == 32) ? "PART_P0" : "PART_EVEN";
+      Var widened = EmitVcvt(
+          src.v0, same_sign_dst,
+          {StringImm(part), StringImm("MODE_ZEROING")}, stmts);
+      return {EmitReinterpret(widened, to, stmts), NullVar()};
+    }
+    // Narrowing
+    if (from.bits() == 64) {
+      ICHECK(src.is_pair());
+      Var s0 = EmitReinterpret(src.v0, DataType::Int(64), stmts);
+      Var s1 = EmitReinterpret(src.v1, DataType::Int(64), stmts);
+      Var r0 = EmitVcvt(s0, DataType::Int(32),
+                        {StringImm("RS_DISABLE"), StringImm("PART_EVEN"),
+                         StringImm("MODE_ZEROING")},
+                        stmts);
+      Var r1 = EmitVcvt(s1, DataType::Int(32),
+                        {StringImm("RS_DISABLE"), StringImm("PART_EVEN"),
+                         StringImm("MODE_ZEROING")},
+                        stmts);
+      Var v_i32 = EmitDintlvPair(r0, r1, stmts).v0;
+      if (to == DataType::Int(32)) {
+        return {v_i32, NullVar()};
+      }
+      return EmitIntToInt({v_i32, NullVar()}, DataType::Int(32), to, stmts);
+    }
+    if (from.bits() == 32) {
+      if (to.bits() == 16) {
+        return {EmitVcvt(src.v0, to,
+                         {StringImm("RS_DISABLE"), StringImm("PART_EVEN"),
+                          StringImm("MODE_ZEROING")},
+                         stmts),
+                NullVar()};
+      }
+      Var v_u8 = EmitVcvt(src.v0, DataType::UInt(8),
+                          {StringImm("RS_DISABLE"), StringImm("PART_P0"),
+                           StringImm("MODE_ZEROING")},
+                          stmts);
+      return {EmitReinterpret(v_u8, to, stmts), NullVar()};
+    }
+    // 16-bit -> 8-bit
+    Var v_u8 = EmitVcvt(src.v0, DataType::UInt(8),
+                        {StringImm("RS_DISABLE"), StringImm("PART_EVEN"),
+                         StringImm("MODE_ZEROING")},
+                        stmts);
+    return {EmitReinterpret(v_u8, to, stmts), NullVar()};
+  }
+
+  RegValue EmitCanonicalCast(const RegValue &src, DataType from, DataType to,
+                             Array<Stmt> *stmts) {
+    if (from == to) {
+      return src;
+    }
+    // -> bool: exact != 0 comparison preserving -0.0 (false), NaN (true), and
+    // all 64 bits of int64/uint64.
+    if (to.is_bool()) {
+      if (from.is_int() || from.is_uint()) {
+        if (from.bits() == 64) {
+          ICHECK(src.is_pair());
+          Var m32 = GetMask(32);
+          DataType u32 = DataType::UInt(32);
+          Var u0 = EmitReinterpret(src.v0, u32, stmts);
+          Var u1 = EmitReinterpret(src.v1, u32, stmts);
+          RegValue lohi = EmitDintlvPair(u0, u1, stmts);
+          Var combined = MakeReg(u32);
+          stmts->push_back(
+              tirx::Bind(combined, Call(combined->dtype, simd_vor(),
+                                        {lohi.v0, lohi.v1, m32,
+                                         StringImm("MODE_ZEROING")})));
+          return {EmitCmpNeZeroToBoolU8(combined, u32, stmts), NullVar()};
+        }
+        return {EmitCmpNeZeroToBoolU8(src.v0, from, stmts), NullVar()};
+      }
+      Var f32_val = EmitToFloat32(src, from, stmts);
+      return {EmitCmpNeZeroToBoolU8(f32_val, DataType::Float(32), stmts),
+              NullVar()};
+    }
+    // bool -> *: normalize byte to 0/1, then delegate to uint8 -> to.
+    if (from.is_bool()) {
+      Var norm_u8 = EmitCmpNeZeroToBoolU8(src.v0, DataType::UInt(8), stmts);
+      return EmitCanonicalCast({norm_u8, NullVar()}, DataType::UInt(8), to, stmts);
+    }
+    const bool from_int = from.is_int() || from.is_uint();
+    const bool to_int = to.is_int() || to.is_uint();
+    if (from_int && to_int) {
+      return EmitIntToInt(src, from, to, stmts);
+    }
+    // Direct single-instruction shortcuts that preserve canonical layout.
+    if (from.is_float16() &&
+        (to == DataType::Int(8) || to == DataType::UInt(8))) {
+      return {EmitVcvt(src.v0, to,
+                       {StringImm("ROUND_Z"), StringImm("RS_DISABLE"),
+                        StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                       stmts),
+              NullVar()};
+    }
+    if (from.is_float16() && to == DataType::Int(16)) {
+      return {EmitVcvt(src.v0, to,
+                       {StringImm("ROUND_Z"), StringImm("RS_DISABLE"),
+                        StringImm("MODE_ZEROING")},
+                       stmts),
+              NullVar()};
+    }
+    if (from.is_float16() &&
+        (to == DataType::Int(32) || to == DataType::UInt(32))) {
+      Var v_i32 = EmitVcvt(src.v0, DataType::Int(32),
+                           {StringImm("ROUND_Z"), StringImm("PART_EVEN"),
+                            StringImm("MODE_ZEROING")},
+                           stmts);
+      return {EmitReinterpret(v_i32, to, stmts), NullVar()};
+    }
+    if ((from == DataType::Int(8) || from == DataType::UInt(8)) &&
+        to.is_float16()) {
+      return {EmitVcvt(src.v0, to,
+                       {StringImm("PART_EVEN"), StringImm("MODE_ZEROING")},
+                       stmts),
+              NullVar()};
+    }
+    // General float <-> float and int <-> float route through the f32 hub.
+    Var f32_val = EmitToFloat32(src, from, stmts);
+    return EmitFromFloat32(f32_val, to, stmts);
   }
 
   Var EmitUnary(const PrimExpr &value, DataType dtype, const Op &op,
                 Array<Stmt> *stmts) {
     Var src = DecomposeExpr(value, dtype, stmts);
     Var dst = MakeReg(dtype);
+    Var mask = GetMask(static_cast<int>(PhysicalBits(dtype)));
     stmts->push_back(
         tirx::Bind(dst, Call(dst->dtype, op,
-                             {src, mask_var_, StringImm("MODE_ZEROING")})));
+                             {src, mask, StringImm("MODE_ZEROING")})));
     return dst;
   }
 
@@ -359,15 +911,26 @@ private:
     Var lhs = DecomposeExpr(lhs_expr, dtype, stmts);
     Var rhs = DecomposeExpr(rhs_expr, dtype, stmts);
     Var dst = MakeReg(dtype);
+    Var mask = GetMask(static_cast<int>(PhysicalBits(dtype)));
     stmts->push_back(tirx::Bind(
         dst, Call(dst->dtype, op,
-                  {lhs, rhs, mask_var_, StringImm("MODE_ZEROING")})));
+                  {lhs, rhs, mask, StringImm("MODE_ZEROING")})));
     return dst;
   }
 
-  Var DecomposeExpr(const PrimExpr &expr, DataType dtype, Array<Stmt> *stmts) {
+  RegValue DecomposeExprVal(const PrimExpr &expr, DataType dtype,
+                            Array<Stmt> *stmts) {
+    if (const auto *cast = expr.as<CastNode>()) {
+      ICHECK(canonical_cast_mode_)
+          << "AscendSimdVFLowerParallel: CastNode encountered outside "
+             "canonical cast mode";
+      RegValue src = DecomposeExprVal(cast->value, cast->value.dtype(), stmts);
+      return EmitCanonicalCast(src, cast->value.dtype(), cast->dtype, stmts);
+    }
+
     if (const auto *load = expr.as<BufferLoadNode>()) {
-      Var reg = MakeReg(dtype);
+      DataType load_dtype =
+          canonical_cast_mode_ ? load->buffer->dtype : dtype;
       bool depends_on_vreg = false;
       if (parallel_var_) {
         for (const auto &idx : load->indices) {
@@ -378,6 +941,55 @@ private:
         }
       }
 
+      if (canonical_cast_mode_) {
+        int64_t bits = PhysicalBits(load_dtype);
+        if (depends_on_vreg) {
+          if (bits == 64) {
+            Var r0 = MakeReg(load_dtype);
+            Var r1 = MakeReg(load_dtype);
+            PrimExpr a0 =
+                MakeAddressOf(load->buffer, load->indices, /*rw_mask=*/1, 0);
+            PrimExpr a1 =
+                MakeAddressOf(load->buffer, load->indices, /*rw_mask=*/1, 32);
+            stmts->push_back(
+                tirx::Bind(r0, Call(r0->dtype, simd_vld(),
+                                    {a0, StringImm("NORM")})));
+            stmts->push_back(
+                tirx::Bind(r1, Call(r1->dtype, simd_vld(),
+                                    {a1, StringImm("NORM")})));
+            return {r0, r1};
+          }
+          std::string dist = (bits == 8)    ? "UNPK4_B8"
+                             : (bits == 16) ? "UNPK_B16"
+                                            : "NORM";
+          Var reg = MakeReg(load_dtype);
+          PrimExpr addr =
+              MakeAddressOf(load->buffer, load->indices, /*rw_mask=*/1);
+          stmts->push_back(tirx::Bind(
+              reg, Call(reg->dtype, simd_vld(), {addr, StringImm(dist)})));
+          return {reg, NullVar()};
+        }
+        ICHECK(bits == 8 || bits == 16 || bits == 32)
+            << "AscendSimdVFLowerParallel: scalar broadcast load requires "
+               "8/16/32-bit element type, got "
+            << load_dtype;
+        std::string dist = (bits == 8)    ? "BRC_B8"
+                           : (bits == 16) ? "BRC_B16"
+                                          : "BRC_B32";
+        Var reg = MakeReg(load_dtype);
+        PrimExpr addr =
+            MakeAddressOf(load->buffer, load->indices, /*rw_mask=*/1);
+        PrimExpr vld_call =
+            Call(reg->dtype, simd_vld(), {addr, StringImm(dist)});
+        if (outer_parallel_var_) {
+          scalar_loads_.push_back(tirx::Bind(reg, vld_call));
+        } else {
+          stmts->push_back(tirx::Bind(reg, vld_call));
+        }
+        return {reg, NullVar()};
+      }
+
+      Var reg = MakeReg(dtype);
       PrimExpr addr = MakeAddressOf(load->buffer, load->indices, /*rw_mask=*/1);
       PrimExpr vld_call =
           Call(reg->dtype, simd_vld(),
@@ -387,62 +999,96 @@ private:
       } else {
         stmts->push_back(tirx::Bind(reg, vld_call));
       }
-      return reg;
+      return {reg, NullVar()};
     }
 
     if (const auto *n = expr.as<AddNode>()) {
-      return EmitBinary(n->a, n->b, dtype, simd_vadd(), stmts);
+      return {EmitBinary(n->a, n->b, dtype, simd_vadd(), stmts), NullVar()};
     }
     if (const auto *n = expr.as<SubNode>()) {
       if (is_zero(n->a)) {
-        return EmitUnary(n->b, dtype, simd_vneg(), stmts);
+        return {EmitUnary(n->b, dtype, simd_vneg(), stmts), NullVar()};
       }
-      return EmitBinary(n->a, n->b, dtype, simd_vsub(), stmts);
+      return {EmitBinary(n->a, n->b, dtype, simd_vsub(), stmts), NullVar()};
     }
     if (const auto *n = expr.as<MulNode>()) {
-      return EmitBinary(n->a, n->b, dtype, simd_vmul(), stmts);
+      return {EmitBinary(n->a, n->b, dtype, simd_vmul(), stmts), NullVar()};
     }
     if (const auto *n = expr.as<DivNode>()) {
-      return EmitBinary(n->a, n->b, dtype, simd_vdiv(), stmts);
+      return {EmitBinary(n->a, n->b, dtype, simd_vdiv(), stmts), NullVar()};
     }
 
     if (const auto *call = expr.as<CallNode>()) {
       if (const auto *opn = call->op.as<OpNode>()) {
         std::string n = opn->name;
         if (n == "tir.exp" && call->args.size() == 1) {
-          return EmitUnary(call->args[0], dtype, simd_vexp(), stmts);
+          return {EmitUnary(call->args[0], dtype, simd_vexp(), stmts), NullVar()};
         }
         if ((n == "tir.log" || n == "tir.ln") && call->args.size() == 1) {
-          return EmitUnary(call->args[0], dtype, simd_vln(), stmts);
+          return {EmitUnary(call->args[0], dtype, simd_vln(), stmts), NullVar()};
         }
         if (n == "tir.sqrt" && call->args.size() == 1) {
-          return EmitUnary(call->args[0], dtype, simd_vsqrt(), stmts);
+          return {EmitUnary(call->args[0], dtype, simd_vsqrt(), stmts), NullVar()};
         }
         if (n == "tir.fabs" && call->args.size() == 1) {
-          return EmitUnary(call->args[0], dtype, simd_vabs(), stmts);
+          return {EmitUnary(call->args[0], dtype, simd_vabs(), stmts), NullVar()};
         }
       }
     }
 
     if (expr.as<FloatImmNode>() || expr.as<IntImmNode>()) {
-      Var reg = MakeReg(dtype);
-      stmts->push_back(
-          tirx::Bind(reg, Call(reg->dtype, simd_vdup(),
-                               {expr, mask_var_, StringImm("MODE_ZEROING")})));
-      return reg;
+      DataType lit_dtype = canonical_cast_mode_ ? expr.dtype() : dtype;
+      return {EmitDup(lit_dtype, expr, stmts), NullVar()};
     }
 
     LOG(FATAL) << "AscendSimdVFLowerParallel: unsupported expr: " << expr;
-    return Var();
+    return {NullVar(), NullVar()};
+  }
+
+  Var DecomposeExpr(const PrimExpr &expr, DataType dtype, Array<Stmt> *stmts) {
+    RegValue val = DecomposeExprVal(expr, dtype, stmts);
+    ICHECK(!val.is_pair())
+        << "AscendSimdVFLowerParallel: unexpected 64-bit pair in single-reg "
+           "context for expr: "
+        << expr;
+    return val.v0;
   }
 
   Stmt LowerBufferStore(const BufferStoreNode *store, DataType dtype) {
     Array<Stmt> stmts;
-    Var result = DecomposeExpr(store->value, dtype, &stmts);
+    DataType store_dtype =
+        canonical_cast_mode_ ? store->buffer->dtype : dtype;
+    RegValue result = DecomposeExprVal(store->value, store_dtype, &stmts);
+    if (canonical_cast_mode_) {
+      int64_t bits = PhysicalBits(store_dtype);
+      Var m32 = GetMask(32);
+      if (bits == 64) {
+        ICHECK(result.is_pair());
+        stmts.push_back(Evaluate(
+            Call(DataType::Void(), simd_vsts(),
+                 {MakeAddressOf(store->buffer, store->indices, /*rw_mask=*/2,
+                                0),
+                  result.v0, m32, StringImm("NORM_B32")})));
+        stmts.push_back(Evaluate(
+            Call(DataType::Void(), simd_vsts(),
+                 {MakeAddressOf(store->buffer, store->indices, /*rw_mask=*/2,
+                                32),
+                  result.v1, m32, StringImm("NORM_B32")})));
+        return MakeSeq(stmts);
+      }
+      std::string dist = (bits == 8)    ? "PK4_B32"
+                         : (bits == 16) ? "PK_B32"
+                                        : "NORM_B32";
+      Stmt vsts_stmt = Evaluate(
+          Call(DataType::Void(), simd_vsts(),
+               {MakeAddressOf(store->buffer, store->indices, /*rw_mask=*/2),
+                result.v0, m32, StringImm(dist)}));
+      return AppendStmt(stmts, vsts_stmt);
+    }
     Stmt vsts_stmt = Evaluate(
         Call(DataType::Void(), simd_vsts(),
              {MakeAddressOf(store->buffer, store->indices, /*rw_mask=*/2),
-              result, mask_var_, StringImm("NORM_B32")}));
+              result.v0, mask_var_, StringImm("NORM_B32")}));
     return AppendStmt(stmts, vsts_stmt);
   }
 
@@ -596,7 +1242,7 @@ private:
     }
 
     vreg_size_ = ComputeVRegSize(dtype);
-    elem_bits_ = dtype.bits();
+    elem_bits_ = PhysicalBits(dtype);
 
     // Fill the *region*, not the physical allocation. After
     // MaterializeMultiBuffer, an in-loop T.fill of a logical UB becomes a
@@ -910,6 +1556,10 @@ private:
 
   Stmt LowerParallel(const ForNode *vreg_for, const ForNode *serial_for) {
     int saved_frag_counter = frag_counter_;
+    bool saved_canonical = canonical_cast_mode_;
+    Var saved_m8 = mask_b8_;
+    Var saved_m16 = mask_b16_;
+    Var saved_m32 = mask_b32_;
     frag_counter_ = 0;
 
     int64_t vreg_ext = Downcast<IntImm>(vreg_for->extent)->value;
@@ -917,8 +1567,22 @@ private:
         serial_for ? Downcast<IntImm>(serial_for->extent)->value : 1;
 
     DataType dtype = InferDType(vreg_for->body);
-    vreg_size_ = ComputeVRegSize(dtype);
-    elem_bits_ = dtype.bits();
+    canonical_cast_mode_ = NeedsCanonicalCastMode(vreg_for->body);
+    mask_b8_ = NullVar();
+    mask_b16_ = NullVar();
+    mask_b32_ = NullVar();
+    if (canonical_cast_mode_) {
+      // Every canonical chunk processes 64 logical elements:
+      //  - 8-bit/bool: UNPK4_B8 / PK4_B32 (64 B, 32 B aligned)
+      //  - 16-bit:     UNPK_B16 / PK_B32  (128 B, 32 B aligned)
+      //  - 32-bit:     NORM     / NORM_B32 (256 B, 32 B aligned)
+      //  - 64-bit:     2x NORM  / 2x NORM_B32 (512 B, 32 B aligned)
+      vreg_size_ = 64;
+      elem_bits_ = 32;
+    } else {
+      vreg_size_ = ComputeVRegSize(dtype);
+      elem_bits_ = PhysicalBits(dtype);
+    }
     ICHECK_EQ(vreg_ext % vreg_size_, 0)
         << "T.Parallel inside SimdVF requires VReg extent divisible by VReg "
            "size ("
@@ -942,12 +1606,28 @@ private:
     mask_var_ = Var("mask", DataType::Bool(256));
     scalar_loads_.clear();
 
-    PrimExpr mask_value =
-        Call(DataType::Bool(256), simd_pset(),
-             {IntImm(DataType::Int(32), elem_bits_), StringImm("PAT_ALL")});
-
     Stmt body = LowerParallelBody(vreg_for->body, dtype);
-    Stmt masked_body = BindStmt(mask_var_, mask_value, body);
+    Stmt masked_body;
+    if (canonical_cast_mode_) {
+      Array<Stmt> prefix;
+      auto emit_mask = [&](const Var &mvar, int bits) {
+        if (mvar.defined()) {
+          PrimExpr mval = Call(DataType::Bool(256), simd_pset(),
+                               {IntImm(DataType::Int(32), bits),
+                                StringImm("PAT_ALL")});
+          prefix.push_back(tirx::Bind(mvar, mval));
+        }
+      };
+      emit_mask(mask_b8_, 8);
+      emit_mask(mask_b16_, 16);
+      emit_mask(mask_b32_, 32);
+      masked_body = AppendStmt(prefix, body);
+    } else {
+      PrimExpr mask_value =
+          Call(DataType::Bool(256), simd_pset(),
+               {IntImm(DataType::Int(32), elem_bits_), StringImm("PAT_ALL")});
+      masked_body = BindStmt(mask_var_, mask_value, body);
+    }
     Stmt inner_loop =
         For(chunk_var_, IntImm(DataType::Int(32), 0),
             IntImm(DataType::Int(32), nchunks), ForKind::kSerial, masked_body);
@@ -976,6 +1656,10 @@ private:
     parallel_extent_ = saved_extent;
     outer_parallel_var_ = saved_ov;
     frag_counter_ = saved_frag_counter;
+    canonical_cast_mode_ = saved_canonical;
+    mask_b8_ = saved_m8;
+    mask_b16_ = saved_m16;
+    mask_b32_ = saved_m32;
     return result;
   }
 };

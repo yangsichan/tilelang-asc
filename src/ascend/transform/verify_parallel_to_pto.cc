@@ -273,7 +273,7 @@ private:
         oss << "buffer `" << buffer->name << "` element dtype " << buffer->dtype
             << " is not supported by the unified element "
                "addressing (no sub-byte packed types, no "
-               "pre-vectorized elements, no FP64, 8/16/32-bit widths only)";
+               "pre-vectorized elements, no FP64, 8/16/32/64-bit widths only)";
         parent_->Fail("dtype", oss.str());
       }
     }

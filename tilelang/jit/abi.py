@@ -36,6 +36,22 @@ def _stamp_callee_allocated_decision(func: PrimFunc) -> PrimFunc:
     return func.with_attr(CALLEE_ALLOCATED_OUTPUTS_ATTR, 1)
 
 
+def _supports_callee_allocated_output_dtypes(func: PrimFunc, output_indices: list[int]) -> bool:
+    """Torch's DLPack exchange allocator does not handle float8 DLPack codes.
+
+    Keep float8 outputs on the caller-preallocated path so the adapter can
+    create them with ``torch.empty``.
+    """
+    normalized = _normalize_output_indices(output_indices, len(func.params))
+    for index in normalized:
+        param = func.params[index]
+        if param in func.buffer_map:
+            dtype = str(func.buffer_map[param].dtype)
+            if dtype.startswith("float8"):
+                return False
+    return True
+
+
 def prepare_tvm_ffi_callee_allocated_outputs(
     func: PrimFunc,
     out_idx: list[int] | int | None,
@@ -48,7 +64,8 @@ def prepare_tvm_ffi_callee_allocated_outputs(
     ``supports_callee_allocated_outputs``, the ABI decision is recorded on the
     derived PrimFunc so lowering and the runtime adapter both honor it.
     Otherwise ``tilelang_out_idx`` stays purely declarative and the kernel
-    keeps the caller-preallocated output path.
+    keeps the caller-preallocated output path.  Outputs with dtypes unsupported
+    by the TVM-FFI Torch allocator (currently float8) also stay on that path.
     """
     requested_indices = None if out_idx is None else ([out_idx] if isinstance(out_idx, int) else list(out_idx))
     attr_indices = None
@@ -60,7 +77,11 @@ def prepare_tvm_ffi_callee_allocated_outputs(
             num_params = len(func.params)
             if _normalize_output_indices(requested_indices, num_params) != _normalize_output_indices(attr_indices, num_params):
                 raise ValueError("out_idx does not match the PrimFunc's tilelang_out_idx attribute")
-        if attr_indices and supports_callee_allocated_outputs:
+        if (
+            attr_indices
+            and supports_callee_allocated_outputs
+            and _supports_callee_allocated_output_dtypes(func, attr_indices)
+        ):
             func = _stamp_callee_allocated_decision(func)
         return func, attr_indices
 
@@ -69,6 +90,6 @@ def prepare_tvm_ffi_callee_allocated_outputs(
         return func, None
     _normalize_output_indices(output_indices, len(func.params))
     func = func.with_attr(OUT_IDX_ATTR, output_indices)
-    if supports_callee_allocated_outputs:
+    if supports_callee_allocated_outputs and _supports_callee_allocated_output_dtypes(func, output_indices):
         func = _stamp_callee_allocated_decision(func)
     return func, output_indices
