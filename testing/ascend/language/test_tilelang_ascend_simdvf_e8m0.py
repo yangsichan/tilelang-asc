@@ -56,6 +56,16 @@ def test_bf16_to_fp8_default_round(dtype, expected):
     assert T.simd.vcvt(x, dtype, mask).args[2].value == expected
 
 
+def test_e8m0_vcvt_partial_masks():
+    x = tirx.Var("x", "bfloat16x128")
+    narrow_mask = T.simd.pset(16, "PAT_VL64")
+    wide_mask = T.simd.pset(8, "PAT_VL128")
+    scale = T.simd.vcvt(x, "float8_e8m0fnu", mask=narrow_mask, round="ROUND_C", part=1)
+    y = T.simd.vcvt(scale, "bfloat16", mask=wide_mask, part=1)
+    assert scale.args[1].same_as(narrow_mask)
+    assert y.args[1].same_as(wide_mask)
+
+
 @pytest.mark.parametrize("src, dst", [("float32x64", "float8_e8m0fnu"), ("float8_e8m0fnux256", "float32")])
 def test_e8m0_rejects_fp32(src, dst):
     with pytest.raises(ValueError, match="Unsupported vcvt conversion"):
@@ -64,12 +74,13 @@ def test_e8m0_rejects_fp32(src, dst):
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("part", [0, 1])
+@pytest.mark.parametrize("sat", [True, False])
 @pytest.mark.parametrize("round_mode, codes", [(None, [126, 127, 128, 129]), ("ROUND_Z", [126, 127, 127, 128])])
-def test_e8m0_vcvt_roundtrip(part, round_mode, codes):
+def test_e8m0_vcvt_roundtrip(part, sat, round_mode, codes):
     if get_npu_arch() not in ("dav-9201", "dav-9202", "dav-920r1", "dav-920r2"):
         pytest.skip("BF16/E8M0 vcvt requires A6")
 
-    kernel = tilelang.compile(_e8m0_kernel(round_mode, True, part), target="ascend", out_idx=[1, 2])
+    kernel = tilelang.compile(_e8m0_kernel(round_mode, sat, part), target="ascend", out_idx=[1, 2])
     x = torch.tensor([0.5, 1.0, 1.5, 3.0], dtype=torch.bfloat16).repeat(32)
     packed, y = kernel(x.to("npu"))
     expected = torch.zeros(256, dtype=torch.uint8)
