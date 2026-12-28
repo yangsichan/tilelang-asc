@@ -128,11 +128,12 @@ def update_mask(value, width=32):
 
 
 def _mask_bits(dtype_like) -> int:
-    """CCE predicate width (b8/b16/b32/b64) for a dtype's element type."""
+    """CCE predicate width (b8/b16/b32) for a dtype's element type."""
     elem = str(dtype_like).split("x", 1)[0]
     if elem not in _ELEM_BITS:
         raise ValueError(f"Cannot infer default mask width for dtype '{dtype_like}'")
-    return max(_ELEM_BITS[elem], 8)  # CCE has no pset_b4; float4 -> b8
+    # CCE has no pset_b4 or pset_b64; float4 -> b8 and int64/uint64 -> b32.
+    return min(max(_ELEM_BITS[elem], 8), 32)
 
 
 # Auto default-mask cache: one bound pset per element-bit width, reused across maskless
