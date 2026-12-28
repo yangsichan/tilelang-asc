@@ -1,15 +1,20 @@
-"""A6 SIMD conversions between BF16 values and E8M0 scale bytes."""
+"""A6 SIMD conversions between BF16 values and E8M0 scale bytes.
 
-import pytest
+Run the device cases directly on A6 or npusim with
+ASCEND_NPU_ARCH=dav-9201 python3 test_tilelang_ascend_simdvf_e8m0.py
+"""
+
+from itertools import product
+
 import torch
 
 import tilelang
 import tilelang.ascend.language as T
-import tilelang.testing
 from tilelang.contrib.bisheng import get_npu_arch
-from tilelang.engine.lower import lower
-from tvm import tirx
-from tvm.target import Target
+
+A6_ARCHS = ("dav-9201", "dav-9202", "dav-920r1", "dav-920r2")
+ROUND_CASES = [(None, [126, 127, 128, 129]), ("ROUND_Z", [126, 127, 127, 128])]
+ROUNDTRIP_CASES = [(part, sat, mode, codes) for part, sat, (mode, codes) in product((0, 1), (True, False), ROUND_CASES)]
 
 
 def _e8m0_kernel(round_mode, sat, part):
@@ -34,6 +39,39 @@ def _e8m0_kernel(round_mode, sat, part):
             T.copy(y_ub, Y)
 
     return kernel
+
+
+def _check_roundtrip(part, sat, round_mode, codes):
+    kernel = tilelang.compile(_e8m0_kernel(round_mode, sat, part), target="ascend", out_idx=[1, 2])
+    x = torch.tensor([0.5, 1.0, 1.5, 3.0], dtype=torch.bfloat16).repeat(32)
+    packed, y = kernel(x.to("npu"))
+    expected = torch.zeros(256, dtype=torch.uint8)
+    expected[part::2] = torch.tensor(codes, dtype=torch.uint8).repeat(32)
+    torch.testing.assert_close(packed.cpu(), expected, rtol=0, atol=0)
+    # Normal E8M0 codes are BF16 exponents with a zero significand field.
+    decoded = (expected[part::2].to(torch.int16) << 7).view(torch.bfloat16)
+    torch.testing.assert_close(y.cpu(), decoded, rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    if get_npu_arch() not in A6_ARCHS:
+        raise SystemExit("Set ASCEND_NPU_ARCH to your A6 target, e.g. dav-9201")
+
+    for part, sat, round_mode, codes in ROUNDTRIP_CASES:
+        print(f"round={round_mode} sat={sat} part={part}", end=" ", flush=True)
+        _check_roundtrip(part, sat, round_mode, codes)
+        print("PASS", flush=True)
+    print(f"All {len(ROUNDTRIP_CASES)} E8M0 roundtrips passed.")
+    raise SystemExit(0)
+
+
+# Keep pytest and its device checks out of the standalone npusim run.
+import pytest
+
+import tilelang.testing
+from tilelang.engine.lower import lower
+from tvm import tirx
+from tvm.target import Target
 
 
 @pytest.mark.parametrize("round_mode, expected_round", [(None, "ROUND_C"), ("ROUND_Z", "ROUND_Z")])
@@ -73,23 +111,8 @@ def test_e8m0_rejects_fp32(src, dst):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("part", [0, 1])
-@pytest.mark.parametrize("sat", [True, False])
-@pytest.mark.parametrize("round_mode, codes", [(None, [126, 127, 128, 129]), ("ROUND_Z", [126, 127, 127, 128])])
+@pytest.mark.parametrize("part, sat, round_mode, codes", ROUNDTRIP_CASES)
 def test_e8m0_vcvt_roundtrip(part, sat, round_mode, codes):
-    if get_npu_arch() not in ("dav-9201", "dav-9202", "dav-920r1", "dav-920r2"):
+    if get_npu_arch() not in A6_ARCHS:
         pytest.skip("BF16/E8M0 vcvt requires A6")
-
-    kernel = tilelang.compile(_e8m0_kernel(round_mode, sat, part), target="ascend", out_idx=[1, 2])
-    x = torch.tensor([0.5, 1.0, 1.5, 3.0], dtype=torch.bfloat16).repeat(32)
-    packed, y = kernel(x.to("npu"))
-    expected = torch.zeros(256, dtype=torch.uint8)
-    expected[part::2] = torch.tensor(codes, dtype=torch.uint8).repeat(32)
-    torch.testing.assert_close(packed.cpu(), expected, rtol=0, atol=0)
-    # Normal E8M0 codes are BF16 exponents with a zero significand field.
-    decoded = (expected[part::2].to(torch.int16) << 7).view(torch.bfloat16)
-    torch.testing.assert_close(y.cpu(), decoded, rtol=0, atol=0)
-
-
-if __name__ == "__main__":
-    tilelang.testing.main()
+    _check_roundtrip(part, sat, round_mode, codes)
