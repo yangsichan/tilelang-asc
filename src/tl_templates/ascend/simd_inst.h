@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <type_traits>
 
 #include "c_api/asc_simd.h"
@@ -22,9 +23,6 @@ template <> struct vec<fp8_e4_t> {
   using type = vector_f8e4m3;
 };
 template <> struct vec<fp8_e5_t> {
-  using type = vector_f8e5m2;
-};
-template <> struct vec<float8_e5m2_t> {
   using type = vector_f8e5m2;
 };
 template <> struct vec<float8_e8m0_t> {
@@ -76,6 +74,101 @@ template <typename FirstVec, typename SecondVec = FirstVec> struct vec_pair {
 };
 
 template <typename T> using vec_t = typename vec<T>::type;
+
+namespace fp8_detail {
+
+template <int ExpBits, int MantBits, bool SaturateToMaxFinite>
+__simd_callee__ inline uint8_t encode_from_float(float value) {
+  const uint32_t bits = __builtin_bit_cast(uint32_t, value);
+  const uint32_t sign = (bits >> 24) & 0x80u;
+  const uint32_t abs_bits = bits & 0x7fffffffu;
+
+  constexpr int kBias = (1 << (ExpBits - 1)) - 1;
+  constexpr int kMaxExpField = (1 << ExpBits) - 1;
+  constexpr int kMaxFiniteExp =
+      SaturateToMaxFinite ? kMaxExpField : kMaxExpField - 1;
+  constexpr uint32_t kMaxFinite =
+      (static_cast<uint32_t>(kMaxFiniteExp) << MantBits) |
+      (SaturateToMaxFinite ? ((1u << MantBits) - 2u)
+                           : ((1u << MantBits) - 1u));
+  constexpr uint32_t kInf = static_cast<uint32_t>(kMaxExpField) << MantBits;
+  constexpr uint32_t kNaN = kInf | ((1u << MantBits) - 1u);
+
+  if (abs_bits == 0) {
+    return static_cast<uint8_t>(sign);
+  }
+  const int exp8 = static_cast<int>(abs_bits >> 23);
+  const uint32_t mant23 = abs_bits & 0x7fffffu;
+  if (exp8 == 0xff) {
+    if (mant23 != 0) {
+      return static_cast<uint8_t>(sign | kNaN);
+    }
+    return static_cast<uint8_t>(sign |
+                                (SaturateToMaxFinite ? kMaxFinite : kInf));
+  }
+  if (exp8 == 0) {
+    // float32 subnormals are far below the smallest FP8 subnormal.
+    return static_cast<uint8_t>(sign);
+  }
+
+  const int exp_field = exp8 - 127 + kBias;
+  if (exp_field <= 0) {
+    const int shift = 24 - MantBits - exp_field;
+    if (shift >= 32) {
+      return static_cast<uint8_t>(sign);
+    }
+    const uint32_t sig = (1u << 23) | mant23;
+    const uint32_t rem = sig & ((1u << shift) - 1u);
+    const uint32_t half = 1u << (shift - 1);
+    uint32_t mant = sig >> shift;
+    if (rem > half || (rem == half && (mant & 1u))) {
+      ++mant;
+    }
+    if (mant >= (1u << MantBits)) {
+      return static_cast<uint8_t>(sign | (1u << MantBits));
+    }
+    return static_cast<uint8_t>(sign | mant);
+  }
+
+  const int shift = 23 - MantBits;
+  const uint32_t rem = mant23 & ((1u << shift) - 1u);
+  const uint32_t half = 1u << (shift - 1);
+  uint32_t mant = mant23 >> shift;
+  if (rem > half || (rem == half && (mant & 1u))) {
+    ++mant;
+  }
+  int e = exp_field;
+  if (mant >= (1u << MantBits)) {
+    mant = 0;
+    ++e;
+  }
+  const bool overflow =
+      SaturateToMaxFinite
+          ? (e > kMaxExpField ||
+             (e == kMaxExpField && mant == (1u << MantBits) - 1u))
+          : (e >= kMaxExpField);
+  if (overflow) {
+    return static_cast<uint8_t>(sign |
+                                (SaturateToMaxFinite ? kMaxFinite : kInf));
+  }
+  return static_cast<uint8_t>(sign | (static_cast<uint32_t>(e) << MantBits) |
+                              mant);
+}
+
+}  // namespace fp8_detail
+
+// Convert a float32 fill value to its FP8 storage byte without naming an FP8
+// scalar type in __simd_vf__ code (bisheng crashes generating LLVM IR for FP8
+// scalar conversions there). The encoding matches torch's cast: E4M3FN
+// saturates to the max finite value, E5M2 overflows to infinity, and both round
+// to nearest even, including signed zero.
+__simd_callee__ inline uint8_t fp8_e4m3_byte(float value) {
+  return fp8_detail::encode_from_float<4, 3, true>(value);
+}
+
+__simd_callee__ inline uint8_t fp8_e5m2_byte(float value) {
+  return fp8_detail::encode_from_float<5, 2, false>(value);
+}
 
 // C APIs produce a zeroing result for masked register operations. Legalized
 // MODE_MERGING calls use this helper to preserve inactive destination lanes,

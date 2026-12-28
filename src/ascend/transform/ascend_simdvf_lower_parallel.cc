@@ -17,6 +17,7 @@
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
+#include "ascend/target_utils.h"
 #include "op/utils.h"
 
 #include <functional>
@@ -590,13 +591,41 @@ private:
     Array<Range> ranges = buf_region->region;
     PrimExpr value = call->args[1];
     DataType dtype = buf->dtype;
+    const bool is_fp8 = IsAscendVectorizableFP8(dtype);
 
-    if (value->dtype != dtype) {
+    // Element type of the register that carries the fill value. It differs from
+    // the buffer dtype where the CCE has no data register for that dtype:
+    // - bool storage is one byte per element, but boolx256 is the SimdVF
+    //   predicate type (256 bits) and there is no vec_t<bool>, so the value
+    //   travels in a uint8 register. It stays cast to bool on the way, which
+    //   lets C++ normalize any nonzero fill to the byte 1.
+    // - An FP8 fill broadcasts its storage byte through a uint8 register too:
+    //   naming an FP8 scalar inside __simd_vf__ makes bisheng crash during
+    //   LLVM IR generation. A scalar helper converts the float32 fill value to
+    //   the FP8 byte, so one kernel serves both constant and runtime values.
+    DataType reg_dtype = dtype;
+    if (dtype.is_bool()) {
+      if (value->dtype != dtype) {
+        value = Cast(dtype, value);
+      }
+      reg_dtype = DataType::UInt(8);
+      value = Cast(reg_dtype, value);
+    } else if (is_fp8) {
+      if (!(value->dtype.is_float() && value->dtype.bits() == 32)) {
+        value = Cast(DataType::Float(32), value);
+      }
+      const char *byte_fn = dtype.is_float8_e5m2()
+                                ? "simd_inst::fp8_e5m2_byte"
+                                : "simd_inst::fp8_e4m3_byte";
+      reg_dtype = DataType::UInt(8);
+      value = Call(reg_dtype, builtin::call_pure_extern(),
+                   {StringImm(byte_fn), value});
+    } else if (value->dtype != dtype) {
       value = Cast(dtype, value);
     }
 
-    vreg_size_ = ComputeVRegSize(dtype);
-    elem_bits_ = dtype.bits();
+    vreg_size_ = ComputeVRegSize(reg_dtype);
+    elem_bits_ = reg_dtype.bits();
 
     // Fill the *region*, not the physical allocation. After
     // MaterializeMultiBuffer, an in-loop T.fill of a logical UB becomes a
@@ -612,7 +641,7 @@ private:
         << vreg_size_ << "), got region " << buf_region << " of buffer " << buf;
 
     int64_t nchunks = total / vreg_size_;
-    Var frag = MakeReg(dtype);
+    Var frag = MakeReg(reg_dtype);
     Var mask("mask", DataType::Bool(256));
     Var chunk("vchunk", DataType::Int(32));
 
