@@ -285,13 +285,22 @@ __simd_callee__ inline vector_bool psel(vector_bool src_0, vector_bool src_1,
   return dst;
 }
 
-// Keep conversion dispatch on the CCE intrinsic to cover its full type matrix.
 // The trailing controls vary by dtype: part/round, optional rs/part, then mode.
 template <typename U, typename SrcVec, typename... Controls>
 __simd_callee__ inline vec_t<U> vcvt(SrcVec src, vector_bool mask,
                                      Controls... controls) {
   vec_t<U> dst;
-  ::vcvt(dst, src, mask, controls...);
+#if (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
+  // Bisheng exposes E8M0 conversions only through named intrinsics.
+  if constexpr (std::is_same<U, float8_e8m0_t>::value) {
+    ::vcvt_bf162e8m0(dst, src, mask, controls...);
+  } else if constexpr (std::is_same<SrcVec, vector_f8e8m0>::value) {
+    ::vcvt_e8m02bf16(dst, src, mask, controls...);
+  } else
+#endif
+  {
+    ::vcvt(dst, src, mask, controls...);
+  }
   return dst;
 }
 
