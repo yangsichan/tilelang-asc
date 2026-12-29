@@ -298,7 +298,24 @@ __simd_callee__ inline vec_t<U> vcvt(SrcVec src, vector_bool mask,
 template <typename SrcVec>
 __simd_callee__ inline vec_pair<SrcVec> vdintlv(SrcVec src_0, SrcVec src_1) {
   vec_pair<SrcVec> dst;
-  asc_deintlv(dst.v0, dst.v1, src_0, src_1);
+  if constexpr (std::is_same<SrcVec, vector_s64>::value ||
+                std::is_same<SrcVec, vector_u64>::value) {
+    // CCE 没有 64-bit 的 asc_deintlv 重载：把每个 64-bit lane 看作两个
+    // 32-bit lane，先拆分高低 32 位，再各自压缩偶/奇 lane，最后交错还原。
+    vector_u32 low, high;
+    asc_deintlv(low, high, reinterpret_cast<vector_u32 &>(src_0),
+                reinterpret_cast<vector_u32 &>(src_1));
+    vector_u32 low_even, low_odd, high_even, high_odd;
+    asc_deintlv(low_even, low_odd, low, low);
+    asc_deintlv(high_even, high_odd, high, high);
+    vector_u32 unused;
+    asc_intlv(reinterpret_cast<vector_u32 &>(dst.v0), unused, low_even,
+              high_even);
+    asc_intlv(reinterpret_cast<vector_u32 &>(dst.v1), unused, low_odd,
+              high_odd);
+  } else {
+    asc_deintlv(dst.v0, dst.v1, src_0, src_1);
+  }
   return dst;
 }
 
@@ -995,7 +1012,14 @@ __simd_callee__ inline __ubuf__ T *vsstb(vec_t<T> src, __ubuf__ T *base,
 template <typename T>
 __simd_callee__ inline void vsts_norm(vec_t<T> data, __ubuf__ T *base,
                                       int32_t offset, vector_bool mask) {
-  asc_storealign(base, data, offset, mask);
+  if constexpr (std::is_same<T, int64_t>::value ||
+                std::is_same<T, uint64_t>::value) {
+    // asc_storealign 没有 64-bit 重载，按 64 个 uint32 lane 存储并使用 b32 mask。
+    asc_storealign(reinterpret_cast<__ubuf__ uint32_t *>(base),
+                   reinterpret_cast<vector_u32 &>(data), offset * 2, mask);
+  } else {
+    asc_storealign(base, data, offset, mask);
+  }
 }
 
 template <typename T>
