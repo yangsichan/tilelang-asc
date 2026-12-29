@@ -1,9 +1,3 @@
-"""A6 SIMD conversions between BF16 values and E8M0 scale bytes.
-
-Run the device cases directly on A6 or npusim with
-ASCEND_NPU_ARCH=dav-9201 python3 test_tilelang_ascend_simdvf_e8m0.py
-"""
-
 from itertools import product
 
 import torch
