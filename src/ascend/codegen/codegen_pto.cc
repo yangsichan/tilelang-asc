@@ -4972,7 +4972,9 @@ CodeGenTileLangPTO::PrintVmiAnnotationValue(const std::string &key,
     if (const auto *dtype_name = value.as<StringImmNode>()) {
       const std::string &name = dtype_name->value;
       // PTODSL int-to-int widening requires a signed/unsigned source
-      // (si16/ui16), not TVM's signless i16.
+      // (si16/ui16), not TVM's signless i16; bool UB pointers use signless i8.
+      if (name == "i8")
+        return "pto.i8";
       if (name == "si8")
         return "pto.si8";
       if (name == "si16")

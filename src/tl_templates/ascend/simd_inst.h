@@ -995,7 +995,15 @@ __simd_callee__ inline __ubuf__ T *vsstb(vec_t<T> src, __ubuf__ T *base,
 template <typename T>
 __simd_callee__ inline void vsts_norm(vec_t<T> data, __ubuf__ T *base,
                                       int32_t offset, vector_bool mask) {
-  asc_storealign(base, data, offset, mask);
+  if constexpr (std::is_same<T, int64_t>::value ||
+                std::is_same<T, uint64_t>::value) {
+    // asc_storealign has no 64-bit overload; store the 256-byte register as 64
+    // uint32_t lanes with the b32 mask.
+    asc_storealign(reinterpret_cast<__ubuf__ uint32_t *>(base),
+                   reinterpret_cast<vector_u32 &>(data), offset * 2, mask);
+  } else {
+    asc_storealign(base, data, offset, mask);
+  }
 }
 
 template <typename T>
@@ -1028,6 +1036,7 @@ __simd_callee__ inline void vsts_pack_quarter(vec_t<T> data, __ubuf__ T *base,
     asc_storealign_pack_quarter(base, data, offset, mask);
   } else if constexpr (std::is_same<T, fp8_e4_t>::value ||
                        std::is_same<T, fp8_e5_t>::value ||
+                       std::is_same<T, float8_e5m2_t>::value ||
                        std::is_same<T, float4_e2m1x2_t>::value ||
                        std::is_same<T, float4_e1m2x2_t>::value ||
                        std::is_same<T, uint8_t>::value ||

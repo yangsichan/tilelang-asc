@@ -241,6 +241,14 @@ enum class VectorCastOp {
   /*! Real non-integer conversion (f16/bf16/FP8 -> f32, f32 -> f16/bf16/FP8);
    * empty options still mean a conversion, never a no-op. */
   kNonIntegerConvert,
+  /*! Exact uint32 -> float32 via two 16-bit signed halves (avoids missing
+   * uint32 -> uint64 hardware vcvt). */
+  kUint32ToFloat32,
+  /*! Compare != 0 via vcmp("ne") + vsel(1, 0) into byte-carrier uint8. */
+  kToBool,
+  /*! Normalize byte-carrier bool (!= 0) via vcmp("ne") + vsel(1, 0) into
+   * the step target type (float32). */
+  kFromBool,
 };
 
 struct VectorCastStep {
@@ -343,7 +351,13 @@ LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
  *    feasibility is guessed here;
  *  - VMI non-integer: a real conversion action for f16/bf16/FP8 -> f32
  *    (empty options are not a no-op) and for f32 -> f16/bf16/FP8 with the
- *    existing rounding/saturation policy.
+ *    existing rounding/saturation policy;
+ *  - VMI through-float32 / bool: a pair the single-instruction matrix does not
+ *    expose (float <-> integer, FP8 <-> FP16/BF16/integer, f16 <-> bf16,
+ *    FP8 <-> FP8, and bool <-> numeric) becomes an equivalent chain whose every
+ *    rung is a VMI primitive (`vcvt`, `vinterpret_cast`, or `vcmp`/`vsel` for
+ *    bool); the chain's own rounding/saturation policy is pinned, so an
+ *    explicit hint is mapped onto the final rung or rejected.
  *
  * `cast` carries the backend annotations written by the frontend cast
  * helpers (rounding mode, saturation flag, stochastic rbits operand). They
