@@ -270,7 +270,11 @@ std::string CCEUBufType(DataType dtype) {
     return "int" + std::to_string(dtype.bits()) + "_t";
   if (dtype.is_uint())
     return "uint" + std::to_string(dtype.bits()) + "_t";
-  return "float";
+  LOG(FATAL) << "Unsupported CCE UB element type " << dtype
+             << ": bool is the SimdVF predicate type, so predicate payloads "
+             << "move through T.simd.pld/pst (T.simd.vld2 loads a pair of "
+             << "them), and byte-addressed data must be declared uint8";
+  return "";
 }
 
 struct PipePair {
@@ -376,33 +380,33 @@ void CodeGenTileLangAscend::PrintCCEVectorSuffix(DataType t, std::ostream &os) {
   os << CCEVectorSuffix(t);
 }
 
-static std::string GetAscendFP8Type(DataType type) {
-  std::stringstream stream;
-  int32_t lanes = type.lanes();
-  std::string vec;
-  if (type.is_scalar()) {
-    vec = "";
-  } else if (lanes == 2) {
-    vec = "_2";
-  } else if (lanes == 4) {
-    vec = "_4";
-  } else if (lanes == 8) {
-    vec = "_8";
-  } else {
-    LOG(FATAL) << "Only support scalar and vector types of width (2, 4, 8) for "
-                  "Ascend fp8";
+  static std::string GetAscendFP8Type(DataType type) {
+    std::stringstream stream;
+    int32_t lanes = type.lanes();
+    std::string vec;
+    if (type.is_scalar()) {
+      vec = "";
+    } else if (lanes == 2) {
+      vec = "_2";
+    } else if (lanes == 4) {
+      vec = "_4";
+    } else if (lanes == 8) {
+      vec = "_8";
+    } else {
+      LOG(FATAL) << "Only support scalar and vector types of width (2, 4, 8) for "
+                    "Ascend fp8";
+    }
+    if (type.is_float8_e4m3() || type.is_float8_e4m3fn()) {
+      stream << "fp8_e4" << vec << "_t";
+    } else if (type.is_float8_e5m2()) {
+      stream << "fp8_e5" << vec << "_t";
+    } else if (type.is_float8_e8m0fnu()) {
+      stream << "fp8_e8" << vec << "_t";
+    } else {
+      LOG(FATAL) << "Unsupported Ascend fp8 type " << type;
+    }
+    return stream.str();
   }
-  if (type.is_float8_e4m3() || type.is_float8_e4m3fn()) {
-    stream << "fp8_e4" << vec << "_t";
-  } else if (type.is_float8_e5m2()) {
-    stream << "fp8_e5" << vec << "_t";
-  } else if (type.is_float8_e8m0fnu()) {
-    stream << "fp8_e8" << vec << "_t";
-  } else {
-    LOG(FATAL) << "Unsupported Ascend fp8 type " << type;
-  }
-  return stream.str();
-}
 
 static std::string GetAscendFP8ScalarValueType(DataType type) {
   if (type.is_float8_e4m3() || type.is_float8_e4m3fn()) {
@@ -3391,23 +3395,31 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   ICHECK_EQ(target_ty.lanes(), from_ty.lanes());
 
   if (from_ty.is_scalar()) {
+    // In SimdVF the scalar feeds CCE builtin intrinsics, so it must name the
+    // CCE builtin fp8 type (fp8_e4_t / fp8_e5_t). In SimtVF the scalar is a
+    // per-lane value and relies on the TileLang struct's float conversions.
+    auto scalar_fp8_type = [this](DataType t) {
+      return IsInsideSimtVF() ? GetAscendFP8ScalarValueType(t)
+                              : GetAscendFP8Type(t);
+    };
+
     if (from_ty.is_float() && from_ty.bits() == 32 &&
         tl::IsAscendVectorizableFP8(target_ty)) {
-      os << GetAscendFP8ScalarValueType(target_ty) << "(";
+      os << scalar_fp8_type(target_ty) << "(";
       PrintExpr(op->value, os);
       os << ")";
       return;
     }
 
     if (from_ty.is_float16() && tl::IsAscendVectorizableFP8(target_ty)) {
-      os << GetAscendFP8ScalarValueType(target_ty) << "(static_cast<float>(";
+      os << scalar_fp8_type(target_ty) << "(static_cast<float>(";
       PrintExpr(op->value, os);
       os << "))";
       return;
     }
 
     if (from_ty.is_bfloat16() && tl::IsAscendVectorizableFP8(target_ty)) {
-      os << GetAscendFP8ScalarValueType(target_ty) << "(__bfloat162float(";
+      os << scalar_fp8_type(target_ty) << "(__bfloat162float(";
       PrintExpr(op->value, os);
       os << "))";
       return;
