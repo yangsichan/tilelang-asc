@@ -3,7 +3,20 @@
 import re
 
 import tilelang
+from tilelang import tvm
 from tilelang.ascend import language as T
+from tvm import tirx
+
+
+def test_ub_to_ub_codegen():
+    dst = tirx.decl_buffer((4, 80), "float16", name="dst", scope="shared.dyn")
+    src = tirx.decl_buffer((4, 64), "float16", name="src", scope="shared.dyn")
+    op = tvm.ir.Op.get("tl.ascend_copy_ubuf_to_ubuf")
+    call = tirx.call_intrin("void", op, dst.data, src.data, 4, 3, 1, 2)
+    func = tirx.PrimFunc([dst.data, src.data], tirx.Evaluate(call)).with_attr({"global_symbol": "main", "calling_conv": 2})
+    build = tvm.ffi.get_global_func("target.build.tilelang_ascend_without_compile")
+    source = build(tvm.IRModule({"main": func}), tvm.target.Target("ascend")).inspect_source()
+    assert re.search(r"asc_copy_ub2ub\([^,]*dst[^,]*, [^,]*src[^,]*, 4, 3, 1, 2\);", source), source
 
 
 def runtime_divisor_copy():

@@ -145,8 +145,8 @@ inline uint16_t GetAscendCopyPipeMask(const Buffer &src, const Buffer &dst) {
   if (IsL0CBuffer(src) && (IsSharedBuffer(dst) || IsGlobalBuffer(dst))) {
     return PipeMask(ResourcePipe::kFixpipe);
   }
-  // All remaining Ascend copies lower to element-wise work on the Vector
-  // core rather than an MTE instruction.
+  // UB-to-UB copies use the vector pipe both here and after lowering to
+  // ascend_copy_ubuf_to_ubuf. Keep the existing default for other copies.
   return PipeMask(ResourcePipe::kVector);
 }
 
@@ -244,7 +244,8 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_nd2nz_post_copy())) {
     return PipeMask(ResourcePipe::kMTE3);
   }
-  if (op.same_as(ascend_nd2nz_scatter()) || name.rfind("tl.simd.", 0) == 0 ||
+  if (op.same_as(ascend_copy_ubuf_to_ubuf()) ||
+      op.same_as(ascend_nd2nz_scatter()) || name.rfind("tl.simd.", 0) == 0 ||
       op.same_as(sync_warp()) || op.same_as(ballot_sync()) ||
       op.same_as(ballot()) || op.same_as(activemask()) ||
       op.same_as(warp_reduce_sum()) || op.same_as(warp_reduce_max()) ||
