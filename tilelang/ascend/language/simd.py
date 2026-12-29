@@ -85,6 +85,10 @@ _ELEM_BITS = {
     "float8_e5m2": 8,
     "float8_e8m0fnu": 8,
     "float4_e2m1fn": 4,
+    # ``bool`` is the SimdVF predicate element. A ``vector_bool`` register holds
+    # 256 predicate bits and predicate payloads are byte-addressed in UB, so
+    # bool sizes like uint8: 2048 // 8 == 256 lanes, 32 bytes per register.
+    "bool": 8,
 }
 
 
@@ -95,8 +99,6 @@ _UNSIGNED_OF_BITS = {8: "uint8", 16: "uint16", 32: "uint32", 64: "uint64"}
 
 def _vreg_lanes(dtype_str: DType) -> int:
     key = str(dtype_str)
-    if key == "bool":
-        return 256
     if key not in _ELEM_BITS:
         raise ValueError(f"Unknown element dtype '{key}'. Must be one of {sorted(_ELEM_BITS)}")
     elem_bits = _ELEM_BITS[key]
@@ -106,6 +108,23 @@ def _vreg_lanes(dtype_str: DType) -> int:
 def _vec_dtype(elem_dtype: DType) -> str:
     lanes = _vreg_lanes(elem_dtype)
     return f"{elem_dtype}x{lanes}"
+
+
+def _reject_predicate_element(func_name: str, elem_dtype: str) -> None:
+    """Reject ``bool`` on the data movement path.
+
+    ``bool`` is the SimdVF predicate element: ``boolx256`` is a 256-bit
+    ``vector_bool``, not a 2048-bit data register, and the CCE has no
+    ``vec_t<bool>``. Letting a bool buffer reach the data path used to emit a
+    ``float`` access of the wrong width and granularity, because codegen mapped
+    the unhandled element type to its ``float`` fallback.
+    """
+    if elem_dtype == "bool":
+        raise TypeError(
+            f"{func_name} does not move bool data: bool is the SimdVF predicate type. "
+            "Use T.simd.pld/T.simd.pst for predicate payloads (T.simd.vld2 loads a pair "
+            "of them), or declare the buffer as uint8 to move one byte per element."
+        )
 
 
 def pset(elem_width: int, dist: str = "PAT_ALL"):
@@ -352,6 +371,7 @@ def vld(addr, dist="NORM", *, post_inc=None):
         if not (isinstance(addr, BufferLoad) and addr.buffer.scope() == "local.var" and str(addr.dtype) == "handle"):
             raise ValueError("vld post_inc requires a mutable pointer from make_ubuf_ptr")
         elem_dtype = _ubuf_ptr_dtype(addr)
+        _reject_predicate_element("vld post_inc", elem_dtype)
         bits = _ELEM_BITS.get(elem_dtype)
         if bits not in (8, 16, 32):
             raise ValueError("vld post_inc requires an 8/16/32-bit pointer element dtype")
@@ -372,6 +392,7 @@ def vld(addr, dist="NORM", *, post_inc=None):
         return SimdPair(_bind(pair), (vec_dtype, "handle"))
     if isinstance(addr, BufferLoad):
         elem_dtype = str(addr.buffer.dtype)
+        _reject_predicate_element("vld", elem_dtype)
         elem_bits = _ELEM_BITS.get(elem_dtype)
         lanes = _vreg_lanes(elem_dtype)
         extent = lanes
@@ -406,6 +427,7 @@ def vld(addr, dist="NORM", *, post_inc=None):
         vec_dtype = f"{elem_dtype}x{lanes}"
     else:
         inner_load = addr.args[0]
+        _reject_predicate_element("vld", str(inner_load.buffer.dtype))
         vec_dtype = _vec_dtype(inner_load.buffer.dtype)
 
     return tirx.call_intrin(vec_dtype, _Op("tl.simd.vld"), addr, dist)
@@ -414,23 +436,84 @@ def vld(addr, dist="NORM", *, post_inc=None):
 _VLD2_DISTS = ("DINTLV_B8", "DINTLV_B16", "DINTLV_B32")
 
 
-def vld2(addr, dist="DINTLV_B16", off=None):
-    """Dual-dest vector load: ``a, b = vld2(x_ub[i, col], dist=\"DINTLV_B8\")``.
+def _dintlv_dist(elem_dtype: str) -> str:
+    """The deinterleave distribution that matches an element width."""
+    bits = _ELEM_BITS.get(elem_dtype)
+    if bits is None:
+        raise ValueError(f"Unknown element dtype '{elem_dtype}'. Must be one of {sorted(_ELEM_BITS)}")
+    # CCE has no 4-bit deinterleave; float4 pairs travel as bytes.
+    return f"DINTLV_B{max(bits, 8)}"
 
-    Supported dists:
+
+def _vld2_predicates(addr, dist, off):
+    """Load the two predicate payloads a bool buffer spans into two registers.
+
+    Two loads are the whole story: CANN has no ``vector_bool`` overload of
+    ``asc_loadalign_deintlv``, so a dual-destination predicate load can only be
+    two ``asc_loadalign`` calls over consecutive payloads. Splitting one payload
+    into even/odd lanes stays a register operation (``pdintlv``).
+    """
+    if off is not None:
+        raise ValueError("vld2 on a bool buffer does not take `off`; express the displacement in `addr`")
+    if dist is None:
+        dist = "NORM"
+    if dist in _VLD2_DISTS:
+        raise ValueError(
+            f"vld2 on a bool buffer loads predicate payloads, so dist must be one of {_PREDICATE_LOAD_DISTS}, "
+            f"got {dist!r}. The CCE has no deinterleaving predicate load; chain T.simd.pdintlv to split one "
+            "predicate into even/odd lanes."
+        )
+    _validate_predicate_dist("vld2", dist, _PREDICATE_LOAD_DISTS)
+    if not isinstance(addr, BufferLoad):
+        raise ValueError("vld2 on a bool buffer expects a buffer element such as mask_ub[i], so the second payload can be addressed")
+    # One payload per result register, counted in elements of the bool buffer.
+    step = _PREDICATE_PAYLOAD_BYTES[dist] * 8 // _ELEM_BITS["bool"]
+    indices = list(addr.indices)
+    indices[-1] = indices[-1] + step
+    return (pld(addr, dist=dist), pld(BufferLoad(addr.buffer, indices), dist=dist))
+
+
+def vld2(addr, dist=None, off=None):
+    """Dual-dest load: ``a, b = vld2(x_ub[i, col])``.
+
+    A data element type deinterleaves one 512-byte span into two 2048-bit
+    registers. ``dist`` names the element width to deinterleave by and defaults
+    to the width of the buffer's element type:
+
       - ``DINTLV_B8``: load 512xu8/fp8 -> two 256-lane regs (even/odd bytes)
       - ``DINTLV_B16``: load 256xbf16/u16 -> two 128-lane regs
       - ``DINTLV_B32``: load 128xf32/u32 -> two 64-lane regs
 
-    The access_ptr footprint is always 2x the single-vector width. This is an
-    opaque memory load: the pair is bound once at this program point so the two
-    ``pair_get`` calls from the unpack share a single load rather than issuing
-    two independent loads.
+    An explicit ``dist`` must match the element width. The AscendC lowering
+    derives the granularity from the element type and ignores the name, while
+    the PTO lowering forwards it, so a mismatch makes the two backends disagree
+    instead of failing.
+
+    ``bool`` is the SimdVF predicate element, so a bool buffer loads predicate
+    payloads rather than deinterleaving data: two back-to-back payloads selected
+    by ``dist`` ("NORM" 32 bytes, "US" 16, "DS" 64) become two ``vector_bool``
+    results, and the footprint is twice that payload. The DINTLV names are
+    rejected for bool because the CCE has no deinterleaving predicate load; use
+    :func:`pdintlv` when even/odd lanes are what you need.
+
+    The access_ptr footprint of a data load is always 2x the single-vector
+    width. This is an opaque memory load: the pair is bound once at this program
+    point so the two ``pair_get`` calls from the unpack share a single load
+    rather than issuing two independent loads. The bool path issues two
+    independent predicate loads and returns a plain tuple.
     """
-    if isinstance(dist, str) and dist not in _VLD2_DISTS:
+    elem_dtype = str(addr.buffer.dtype) if isinstance(addr, BufferLoad) else str(addr.args[0].buffer.dtype)
+    if elem_dtype == "bool":
+        return _vld2_predicates(addr, dist, off)
+
+    if dist is None:
+        dist = _dintlv_dist(elem_dtype)
+    if not isinstance(dist, str) or dist not in _VLD2_DISTS:
         raise ValueError(f"vld2 only supports dist in {_VLD2_DISTS}, got {dist!r}")
+    expected = _dintlv_dist(elem_dtype)
+    if dist != expected:
+        raise ValueError(f"vld2 distribution {dist!r} must match dtype {elem_dtype!r}, expected {expected!r}")
     if isinstance(addr, BufferLoad):
-        elem_dtype = str(addr.buffer.dtype)
         lanes = _vreg_lanes(elem_dtype)
         # Dual-dest deinterleave always consumes 2x vector width from UB.
         extent = lanes * 2
@@ -439,8 +522,7 @@ def vld2(addr, dist="DINTLV_B16", off=None):
     else:
         # Pre-wrapped access_ptr: this path does not auto-double the footprint
         # (same as vld). Callers must size extent to 2x vector width themselves.
-        inner_load = addr.args[0]
-        vec_dtype = _vec_dtype(inner_load.buffer.dtype)
+        vec_dtype = _vec_dtype(elem_dtype)
 
     args = [addr, dist]
     if off is not None:
@@ -462,6 +544,7 @@ def vsts(addr, src, mask=None, dist="NORM_B32", extent=None):
     Optional ``extent`` overrides the default access_ptr footprint (e.g. 8 for
     a dense PAT_VL8 NORM_B16 recip pack).
     """
+    _reject_predicate_element("vsts", str(src.dtype).split("x", 1)[0])
     if mask is None:
         mask = _default_mask(src.dtype)
     if isinstance(addr, BufferLoad):
@@ -488,6 +571,7 @@ def vst2(addr, src0, src1):
     a pre-wrapped access_ptr must cover both vectors.
     """
     dtype = tvm.DataType(src0.dtype)
+    _reject_predicate_element("vst2", str(src0.dtype).split("x", 1)[0])
     if str(src0.dtype) != str(src1.dtype) or dtype.bits not in (8, 16, 32) or dtype.lanes != 2048 // dtype.bits:
         raise TypeError("vst2 requires two matching full vectors with 8/16/32-bit elements")
     if isinstance(addr, BufferLoad):
