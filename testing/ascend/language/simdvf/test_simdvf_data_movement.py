@@ -1,10 +1,53 @@
-"""SIMD interleave/deinterleave lane ordering."""
+"""SIMD lane ordering and broadcasts."""
 
 import pytest
 import torch
 import tilelang
 import tilelang.testing
 import tilelang.ascend.language as T
+from tilelang.contrib import bisheng
+
+
+def vdupv_e8m0_kernel():
+    @T.prim_func
+    def kernel(A: T.Tensor((256,), "uint8"), O: T.Tensor((2, 256), "uint8")):
+        with T.Kernel(1):
+            src = T.alloc_shared((256,), "uint8")
+            dst = T.alloc_shared((2, 256), "uint8")
+            T.copy(A, src)
+            with T.SimdVF():
+                # Keep the E8M0 bit patterns intact across the PyTorch boundary.
+                x = T.reinterpret(T.simd.vld(src[0]), "float8_e8m0fnux256")
+                mask = T.simd.pset(8, "PAT_VL32")
+                low = T.simd.vdupv(x, mask, pos="POS_LOWEST")
+                high = T.simd.vdupv(x, mask, pos="POS_HIGHEST")
+                T.simd.vsts(dst[0, 0], T.reinterpret(low, "uint8x256"))
+                T.simd.vsts(dst[1, 0], T.reinterpret(high, "uint8x256"))
+            T.copy(dst, O)
+
+    return kernel
+
+
+@tilelang.testing.requires_ascend(support_required="compile-only")
+def test_vdupv_e8m0_compiles():
+    # Only device compilation instantiates the POS_HIGHEST path in simd_inst.h.
+    try:
+        bisheng.find_bisheng_path()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    tilelang.lower(vdupv_e8m0_kernel(), target="ascend", enable_device_compile=True)
+
+
+@tilelang.testing.requires_ascend
+def test_vdupv_e8m0_masked_broadcast():
+    # The mask limits destination writes. POS_HIGHEST still reads lane 255.
+    values = torch.full((256,), 127, dtype=torch.uint8)
+    values[0], values[-1] = 126, 129
+    expected = torch.zeros((2, 256), dtype=torch.uint8)
+    expected[0, :32] = values[0]
+    expected[1, :32] = values[-1]
+    result = tilelang.compile(vdupv_e8m0_kernel(), target="ascend", out_idx=-1)(values.npu())
+    assert torch.equal(result.cpu(), expected)
 
 
 @tilelang.testing.requires_ascend
