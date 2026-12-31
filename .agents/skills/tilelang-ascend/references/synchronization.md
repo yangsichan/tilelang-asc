@@ -5,7 +5,8 @@ Contents: [scheduling modes](#choose-the-scheduling-mode),
 [conditional epochs](#conditional-execution-and-epochs),
 [manual multibuffering](#manual-multibuffering-limited-support),
 [control flow](#control-flow-and-stage-shifting),
-[independent AIV execution](#independent-aiv-execution),
+[independent AIV execution](#independent-aiv-execution) (A5),
+[single-AIV synchronization](#single-aiv-synchronization) (A6),
 [conflict hints](#dependency-analysis-and-conflict-hints),
 [storage protocol](#trace-the-complete-storage-protocol).
 
@@ -257,7 +258,7 @@ do not remove it solely because its extent is one.
 
 ### Independent AIV execution
 
-With automatic scheduling or `T.Stage`, `T.MixedKernel(..., sids=2)` supports
+On A5, with automatic scheduling or `T.Stage`, `T.MixedKernel(..., sids=2)` supports
 different AIV roles and loop bounds, including alternating roles through
 `sid == i % 2`. Keep common Cube work outside `sid` guards. UB and
 sub-core-dependent scalar state are local to each AIV; L1, L0, and GM storage
@@ -289,6 +290,24 @@ sub-core's values, including uses after the loop. Ambiguous exits controlling
 common Cube work or Cube work from both sub-cores are rejected; use a common
 exit condition or separate loops. Complete examples are in
 `testing/ascend/auto_schedule/test_schedule_integration.py`.
+
+The A5 Cube addresses the two AIV flag banks with offsets 0 and 16.
+A kernel with `sids=1` uses only the first bank.
+
+### Single-AIV synchronization
+
+A6 pairs one AIC with one AIV. For L0C→UB transfers, use `T.copy` and
+omit `sub_blockid` or set it to zero. AIV0 must consume the whole region.
+If a tile is processed in successive slices, each Fixpipe write must finish
+before its vector consumer, and each consumer must finish before UB reuse.
+Do not use `T.dual_copy`, two-AIV launches, or implicit second-AIV work.
+
+The pair shares one bank of 16 mode-4 flags. For manual synchronization,
+match each signal and wait under the same guards, including on the final
+partial tile. With automatic scheduling, keep producer and consumer regions
+explicit so the compiler can infer these dependencies. The group has 2 KiB
+of SS, unlike A5's 3 KiB; both targets still require publication and reuse
+ordering for shared slots.
 
 ## Dependency analysis and conflict hints
 

@@ -2,7 +2,7 @@
 name: tilelang-ascend
 description: >
   Write, port, tune, and debug TileLang kernels for Huawei Ascend NPUs. Covers the
-  Ascend dialect, AIC/AIV work partitioning and independent AIV execution,
+  Ascend dialect, A5 dual-AIV and A6 single-AIV execution, AIC/AIV work partitioning,
   SIMD/SIMT operations, memory and data movement, T.Stage scheduling,
   synchronization, performance measurement, profiling, operation cycle
   measurements, and VF latency annotations.
@@ -22,11 +22,25 @@ The explicit dialect exposes Ascend-specific APIs such as `T.MixedKernel`
 and `T.SimdVF`. For installation, follow the repository's current build
 documentation and [tilelang-build](../tilelang-build/SKILL.md).
 
+## Target selection: A5 and A6
+
+Resolve the target before choosing the kernel's execution geometry. On A5
+(`dav-3510`), one AIC pairs with two AIVs; both AscendC and PTO are supported.
+On A6 (`dav-920r1` or `dav-9201`), one AIC pairs with one AIV; use AscendC
+only. The usual `target="ascend"` detects the device and defaults to A5 if
+no device or architecture is available. For offline A6 compilation, set
+Target `arch`/`mcpu` or `ASCEND_NPU_ARCH`. See the
+[backend guide](../../../tilelang/ascend/README.md) for target precedence and
+supported architecture names. All targets use 248 KiB usable UB per AIV;
+SIMT VF reserves 32 KiB, leaving 216 KiB. SS capacity is 3 KiB on A5 and
+2 KiB on A6 per mixed group.
+
 ## Task-specific references
 
 - [Scheduling and synchronization](references/synchronization.md): automatic,
   T.Stage performance tuning, buffer ownership and version modes, conditional
-  execution, independent AIV roles, conflict hints, and fully manual protocols.
+  execution, independent AIV roles on A5, single-AIV synchronization on A6,
+  conflict hints, and fully manual protocols.
 
 - [Profiling recipes](references/profiling.md): device timing, regression tools,
   generated-source experiments, and operation cycle measurements with npusim.
@@ -210,7 +224,7 @@ with T.Kernel(NUM_BLOCKS) as bx:
 
 ### 3.2 MixedKernel: Sub-Core Access and Selection
 
-Use `T.MixedKernel(NUM_BLOCKS, sids=2)` when the program needs the AIV sub-core
+**A5 (two AIVs).** Use `T.MixedKernel(NUM_BLOCKS, sids=2)` when the program needs the AIV sub-core
 ID returned with `bx`, or explicitly controls the active AIV count (`sids=1`
 or `2`). With automatic scheduling enabled, `sids=1` activates only AIV0;
 `sids=2` preserves the two-AIV launch even when there is no Cube work.
@@ -232,6 +246,15 @@ loop exits.
 See the mixed-core epilogues in `examples/ascend/deepgemm/kernels/epilogue.py`.
 Follow the actual buffer extents when partitioning output; a local half-sized
 buffer is not a full-sized buffer to split again.
+
+**A6 (one AIV).** Use `T.Kernel(NUM_BLOCKS)` for ordinary mixed work.
+When the sub-block ID is needed, use `T.MixedKernel(NUM_BLOCKS, sids=1)`;
+for a manual vector region use `T.Vector(vector=1)`. The only sub-block ID
+is zero. Do not port an A5 kernel by changing the launch count alone: remove
+implicit two-AIV work partitioning and make AIV0 cover the full output tile,
+or process explicit successive slices. Explicit two-AIV launches and
+`T.dual_copy` are unsupported on A6. See
+[single-AIV synchronization](references/synchronization.md#single-aiv-synchronization).
 
 ### 3.3 Fully Manual Mixed Kernels
 
@@ -298,6 +321,12 @@ logical generation. SS accesses are scalar-only; VF, DMA and atomics are
 unsupported.
 With AutoSchedule disabled, supply the publication and reuse handshakes
 explicitly; see `testing/ascend/language/test_tilelang_ascend_ss.py`.
+
+On A6, the same `T.alloc_ss` API allocates a 2048-byte shared pool for one
+AIC and one AIV. The scalar-only access, static sizes, 32-byte alignment,
+publication/reuse protocol, and version accounting still apply; no AIV-peer
+partitioning is needed. On either target, UB uses the 248 KiB budget, or
+216 KiB with SIMT VF, including all live physical versions and alignment gaps.
 
 For a deferred reduction inside `T.SimtVF`, use the reducer epoch API. Given
 float32 UB buffers `x_ub[TILE]` and `sum_ub[1]`:
@@ -445,7 +474,7 @@ T.copy(X[row_slice, col_slice], x_l1)
 # L1 → L0A/L0B (used in L0-staged GEMM)
 T.copy(x_l1[f, :, k_slice], x_l0[sf, :, :])
 
-# L0C → UB (via dual_copy for M-split) or L0C → GM
+# L0C → UB (A5: dual_copy for M-split; A6: single-destination copy) or L0C → GM
 T.copy(res, C[row, col])
 
 # GM → L1 with an explicit L2 load policy
@@ -467,7 +496,7 @@ path:
 |---|---|
 | `T.copy`, GM→L1 or GM→UB | `NORMAL_FV` (0) |
 | `T.copy`, UB→GM | `NOTALLOC_CI` (4) |
-| `T.dual_copy`, UB→GM | `NORMAL_FV` (0), explicitly passed by its frontend |
+| `T.dual_copy` (A5), UB→GM | `NORMAL_FV` (0), explicitly passed by its frontend |
 
 **Padded GM→UB copy (`pad_value=` / `data_select=`).** Ordinary GM→UB DMA
 supports byte-granular rows with independent source/destination pitches;
@@ -503,7 +532,7 @@ T.copy(A[:, :], a_ub[:, :30], data_select=True)
 - Numerical coverage: `test_gm_to_ub_pad_value` in
   `testing/ascend/language/test_tilelang_ascend_dma_copy.py`.
 
-### 6.2 T.dual_copy (Ascend-Only)
+### 6.2 T.dual_copy (A5 only)
 
 Distributes a logical tile across two AIV sub-cores in a mixed kernel. The
 two AIVs cooperate on the tile; use `T.MixedKernel(..., sids=2)` to request
@@ -546,6 +575,22 @@ T.dual_copy(o_ub, O[row_start:row_end, 0:D])
 # With L2 cache control
 T.dual_copy(temp, C[row, col], l2_cache_ctrl="NOTALLOC_PW")
 ```
+
+**A6 single-AIV epilogues.** Use `T.copy` with matching logical regions for
+L0C→UB and UB→GM (omit `sub_blockid` or set it to zero). For a full tile,
+allocate the full accumulator shape in UB and use its full extent for the
+vector loops and the output store:
+
+```python
+temp_ub = T.alloc_shared((TILE_M, TILE_N), accum_dtype)
+T.copy(res_l0c, temp_ub)
+# Apply the vector epilogue to every row and column of temp_ub.
+T.copy(temp_ub, C[row : row + TILE_M, col : col + TILE_N])
+```
+
+If a tile exceeds the UB budget, use explicit sequential slices with matching
+source, local buffer, and destination regions rather than halving the tile and
+assuming a second AIV handles the rest.
 
 ### 6.3 Strides and Tails
 
@@ -766,14 +811,16 @@ and its original caller, with repeated-run checks when determinism is required.
    based on data-flow analysis. When writing to UB in one thread and
    reading in another, sync is automatic. No manual barriers needed.
 
-9. **dual_copy shape mismatch**: For the illustrated L0C-to-UB M-split
+9. **A5 dual_copy shape mismatch**: For the illustrated L0C-to-UB M-split
    across two AIVs, the destination holds half the rows. Other copy directions
    have different ownership and shape relationships; inspect their lowering.
 
-10. **AIV output ownership**: When both AIVs store parts of one tile, partition
+10. **A5 AIV output ownership**: When both AIVs store parts of one tile, partition
     GM regions explicitly with `sid` or use the matching `T.dual_copy`.
     When a guard selects one AIV to drain a complete tile, keep the full tile
     extent; that pattern does not require another half-tile split.
+    On A6, a guard such as `sid == i % 2` or a half-tile offset based on
+    `sid` must be rewritten to cover all iterations and output regions on AIV0.
 
 11. **Hardware warp-reduce dtypes**: `T.warp_reduce_sum`,
     `T.warp_reduce_max`, and `T.warp_reduce_min` lower directly to the

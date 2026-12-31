@@ -9,6 +9,7 @@
 
 #include "ascend/layout/ascend_layouts.h"
 #include "ascend/op/builtin.h"
+#include "ascend/target_utils.h"
 #include "ascend_mte_plan.h"
 #include "backend/common/target_utils.h"
 #include "layout/layout.h"
@@ -733,6 +734,9 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
     }
 
     int dual_dst_ctl = op.dual_dst_ctl;
+    TVM_FFI_CHECK(AscendAivCount(T.target) == 2 || dual_dst_ctl == 0,
+                  ValueError)
+        << "A6 L0C->UB does not support dual destinations";
     PrimExpr copy_inner = src_inner.size;
     PrimExpr copy_rows = src_row.size;
     if (dual_dst_ctl == 0) {

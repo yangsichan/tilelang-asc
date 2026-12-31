@@ -408,6 +408,7 @@ CubeFrame Cube() { return CubeFrame(tvm::ffi::make_object<CubeFrameNode>()); }
 class VectorFrameNode : public TIRFrameNode {
 public:
   int vector_count;
+  bool implicit_count{false};
   tvm::tirx::Var sid_var;
   size_t parent_alloc_count_{0};
 
@@ -441,7 +442,9 @@ public:
     body = AttrStmt(iv, tirx::attr::thread_extent, extent, body);
 
     Map<String, ObjectRef> annotations;
-    annotations.Set("vector_count", IntImm(dtype, vector_count));
+    annotations.Set("vector_count", extent);
+    if (implicit_count)
+      annotations.Set("tl.auto_aiv_count", Integer(1));
     Stmt stmt = SBlock({}, {}, {}, "VECTOR", body, std::nullopt, stolen_bufs,
                        {}, annotations);
 
@@ -472,10 +475,11 @@ public:
                                                 VectorFrameNode);
 };
 
-VectorFrame Vector(int vector_count) {
+VectorFrame Vector(int vector_count, bool implicit_count) {
   ICHECK(vector_count >= 1 && vector_count <= 2)
       << "Vector core count must be 1 or 2, got " << vector_count;
   auto n = tvm::ffi::make_object<VectorFrameNode>();
+  n->implicit_count = implicit_count;
   n->vector_count = vector_count;
   n->sid_var = tvm::tirx::Var("sid", DataType::Int(32));
   return VectorFrame(n);

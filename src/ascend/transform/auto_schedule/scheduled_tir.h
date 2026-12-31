@@ -38,6 +38,7 @@
 #include "../core_mask.h"
 #include "./ir_structure.h"
 #include "./multi_buffer.h"
+#include "ascend/target_utils.h"
 #include "ascend/transform/attr.h"
 #include "support/check.h"
 #include "transform/common/attr.h"
@@ -94,6 +95,7 @@ struct ScheduledTIRMetadata {
   bool has_buffer_aliases{false};
   // Number of AIV subcores requested by T.MixedKernel. Absent for T.Kernel.
   std::optional<int> num_aiv_subcores;
+  int AivCount() const { return num_aiv_subcores.value_or(AscendAivCount()); }
   // Conflict declarations attached to the kernel's outermost sequence.
   ffi::Array<ffi::Any> root_conflict_hints;
 };

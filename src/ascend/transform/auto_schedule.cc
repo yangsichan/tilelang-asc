@@ -1669,7 +1669,8 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
   unit_builder.SetStorageGroups(groups);
   int64_t shared_mem_limit = GetSharedMemoryLimit(kernel_body);
   unit_builder.SetMemoryLimit("shared", shared_mem_limit);
-  if (auto value = metadata.kernel_root->annotations.Get(kAivStorageMap)) {
+  if (auto value = metadata.kernel_root->annotations.Get(kAivStorageMap);
+      value && AscendAivCount() == 2) {
     unit_builder.SetAivStorages(value.value().cast<AivStorageMap>());
     unit_builder.SetMemoryLimit("shared.aiv0", shared_mem_limit);
     unit_builder.SetMemoryLimit("shared.aiv1", shared_mem_limit);
@@ -1678,8 +1679,7 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
   unit_builder.SetMemoryLimit("shared.l0c", GetL0CMemoryLimit(target));
   unit_builder.SetMemoryLimit("shared.l0a", GetL0AMemoryLimit(target));
   unit_builder.SetMemoryLimit("shared.l0b", GetL0BMemoryLimit(target));
-  // One SS pool is shared by AIC and both AIVs, unlike per-AIV UB storage.
-  unit_builder.SetMemoryLimit("shared.ss", kAscendSSMemoryBytes);
+  unit_builder.SetMemoryLimit("shared.ss", AscendSSMemoryBytes());
   constexpr int64_t kUnlimitedMemory = 1LL << 40;
   for (const String &scope : metadata.unlimit_memory_scopes) {
     unit_builder.SetMemoryLimit(scope, kUnlimitedMemory);

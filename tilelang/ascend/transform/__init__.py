@@ -177,7 +177,7 @@ def LowerScheduledTIR():
 
 
 def RewriteDualCopy():
-    """Lower dual-copy operations using the enclosing vector-core sid."""
+    """Expand A5 dual copies or validate A6 single-AIV routes before scheduling."""
     return _ffi_api.RewriteDualCopy()  # type: ignore
 
 

@@ -1,3 +1,4 @@
+import importlib
 import io
 import subprocess
 from types import SimpleNamespace
@@ -6,6 +7,10 @@ import pytest
 
 from tvm.target import Target
 
+import tilelang
+from tilelang.ascend import language as T
+from tilelang.ascend import target as ascend_target
+from tilelang.backend.module import create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.jit.adapter import libgen
 from tilelang.jit import kernel as jit_kernel
@@ -13,17 +18,123 @@ from tilelang.transform import PassConfigKey
 
 
 def test_target_npu_arch_priority(monkeypatch):
-    monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-env")
-
-    target = Target({"kind": "ascend", "arch": "dav-arch", "mcpu": "dav-mcpu"})
-    assert bisheng.get_target_npu_arch(target) == "dav-arch"
-
-    target = Target({"kind": "ascend", "mcpu": "dav-mcpu"})
-    assert bisheng.get_target_npu_arch(target) == "dav-mcpu"
-    assert bisheng.get_target_npu_arch(Target("ascend")) == "dav-env"
+    monkeypatch.setattr(ascend_target, "_device_soc", lambda: "Ascend960")
+    monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-3510")
+    for spec, expected in [
+        ({"kind": "ascend", "arch": "dav-3510", "mcpu": "dav-920r1"}, "dav-3510"),
+        ({"kind": "ascend", "mcpu": "dav-920r1"}, "dav-920r1"),
+        ({"kind": "ascend", "arch": "dav-9201"}, "dav-920r1"),
+        ({"kind": "ascend", "mcpu": "dav-9201"}, "dav-920r1"),
+        ("ascend", "dav-3510"),
+    ]:
+        target = create_backend_context(spec).target
+        assert target.attrs["arch"] == bisheng.get_target_npu_arch(target) == expected
 
     monkeypatch.delenv("ASCEND_NPU_ARCH")
-    assert bisheng.get_target_npu_arch(Target("ascend")) == "dav-3510"
+    assert create_backend_context("ascend").target.attrs["arch"] == "dav-920r1"
+    monkeypatch.setattr(ascend_target, "_device_soc", lambda: "Ascend950PR_9589")
+    assert create_backend_context("ascend").target.attrs["arch"] == "dav-3510"
+
+
+@pytest.mark.parametrize("attr, value, count", [("arch", "Ascend950", 2), ("arch", "Ascend960", 1), ("mcpu", "dav-9201", 1)])
+def test_explicit_target_context_selects_aiv_count(monkeypatch, attr, value, count):
+    monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-3510" if count == 1 else "dav-920r1")
+    with create_backend_context(Target({"kind": "ascend", attr: value})).target:
+        assert ascend_target.current_aiv_count() == count
+        assert ascend_target.ss_capacity() == (2048 if count == 1 else 3072)
+
+
+@pytest.mark.parametrize("device", [None, "unknown"])
+def test_offline_default_and_unrecognized_device(monkeypatch, device):
+    monkeypatch.delenv("ASCEND_NPU_ARCH", raising=False)
+    monkeypatch.setattr(ascend_target, "_device_soc", lambda: device)
+    if device is None:
+        assert create_backend_context("ascend").target.attrs["arch"] == "dav-3510"
+    else:
+        with pytest.raises(ValueError, match="ASCEND_NPU_ARCH"):
+            create_backend_context("ascend")
+    monkeypatch.setenv("ASCEND_NPU_ARCH", "unknown")
+    with pytest.raises(ValueError, match="ASCEND_NPU_ARCH"):
+        create_backend_context("ascend")
+    monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-9201")
+    assert create_backend_context("ascend").target.attrs["arch"] == "dav-920r1"
+
+
+@pytest.mark.parametrize("supported", ["dav-9201", "dav-920r1", None])
+def test_a6_bisheng_arch_probe(monkeypatch, tmp_path, supported):
+    compiler = str(tmp_path / "bisheng")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        assert command[0] == compiler and "--cce-aicore-only" in command
+        arch = next(flag.split("=", 1)[1] for flag in command if flag.startswith("--npu-arch="))
+        calls.append(arch)
+        return subprocess.CompletedProcess(command, 0 if arch == supported else 1, stdout="unsupported")
+
+    monkeypatch.setattr(bisheng, "find_bisheng_path", lambda: compiler)
+    monkeypatch.setattr(bisheng.subprocess, "run", fake_run)
+    assert "--npu-arch=dav-3510" in bisheng.get_bisheng_compile_options("dav-3510")
+    assert calls == []
+
+    if supported is None:
+        with pytest.raises(RuntimeError, match="does not support the tested A6 architectures"):
+            bisheng.get_bisheng_compile_options("dav-9201")
+        assert calls == ["dav-9201", "dav-920r1"]
+    else:
+        flags = bisheng.get_bisheng_compile_options("dav-9201")
+        assert f"--npu-arch={supported}" in flags
+        assert "-D__BISHENG_CCEC__" in flags
+        assert calls == (["dav-9201"] if supported == "dav-9201" else ["dav-9201", "dav-920r1"])
+        before = list(calls)
+        assert bisheng.get_bisheng_compile_options("dav-920r1") == flags
+        assert calls == before
+
+
+@pytest.mark.parametrize("autotune", [False, True])
+def test_jit_reuses_kernels_only_for_the_resolved_arch(monkeypatch, autotune):
+    compiled = []
+
+    def compile_source(func, *, target, **kwargs):
+        compiled.append(target.attrs["arch"])
+        return tilelang.lower(func, target=target, enable_device_compile=False).kernel_source
+
+    monkeypatch.setattr(importlib.import_module("tilelang.jit"), "compile", compile_source)
+
+    @tilelang.jit(target="ascend")
+    def kernel(n):
+        @T.prim_func
+        def main(A: T.Tensor((n,), "float32"), B: T.Tensor((n,), "float32")):
+            with T.MixedKernel(1):
+                ub = T.alloc_shared((n,), "float32")
+                T.copy(A, ub)
+                T.copy(ub, B)
+
+        return main
+
+    if autotune:
+        from tilelang.autotuner.tuner import AutoTuneImpl, AutoTuner
+
+        cache_keys = []
+
+        def tune(self, *args, **kwargs):
+            target = self.compile_args.target
+            cache_keys.append(self.generate_cache_key({}, {}))
+            count = 1 if target.attrs["arch"] == "dav-920r1" else 2
+            with monkeypatch.context() as env:
+                env.setenv("ASCEND_NPU_ARCH", "dav-3510" if count == 1 else "dav-920r1")
+                func = self.jit_elaborate()
+                assert f"__mix__(1, {count})" in tilelang.lower(func, target=target, enable_device_compile=False).kernel_source
+                return SimpleNamespace(kernel=self.jit_compile(), config={})
+
+        monkeypatch.setattr(AutoTuner, "run", tune)
+        kernel = AutoTuneImpl(jit_impl=kernel, configs=[{}])
+
+    for arch, count in [("dav-3510", 2), ("dav-9201", 1), ("dav-920r1", 1), ("dav-3510", 2)]:
+        monkeypatch.setenv("ASCEND_NPU_ARCH", arch)
+        assert f"__mix__(1, {count})" in kernel(64)
+    assert compiled == ["dav-3510", "dav-920r1"]
+    if autotune:
+        assert len(cache_keys) == 2 and cache_keys[0] != cache_keys[1]
 
 
 @pytest.mark.parametrize(
@@ -49,8 +160,9 @@ def test_cython_compile_preserves_target_and_options(monkeypatch, tmp_path, conf
 
     source_file = SourceFile()
 
-    monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-env")
+    monkeypatch.setenv("ASCEND_NPU_ARCH", "dav-3510")
     monkeypatch.setattr(bisheng, "find_bisheng_path", lambda: "bisheng")
+    monkeypatch.setattr(bisheng, "_resolve_a6_bisheng_arch", lambda path: "dav-9201")
     monkeypatch.setattr(
         libgen.tempfile,
         "NamedTemporaryFile",
@@ -63,7 +175,7 @@ def test_cython_compile_preserves_target_and_options(monkeypatch, tmp_path, conf
 
     monkeypatch.setattr(libgen.subprocess, "run", fake_run)
 
-    target = Target({"kind": "ascend", "arch": "dav-target"})
+    target = Target({"kind": "ascend", "arch": "dav-920r1"})
     pass_configs = {PassConfigKey.TL_DEVICE_COMPILE_FLAGS: configured_flags}
     source = 'extern "C" void kernel() {}'
 
@@ -90,7 +202,7 @@ def test_cython_compile_preserves_target_and_options(monkeypatch, tmp_path, conf
     else:
         compile_library(target=target, pass_configs=pass_configs, compile_flags=compile_flags, device_kernel_source=source)
 
-    assert [option for option in captured_command if option.startswith("--npu-arch=")] == ["--npu-arch=dav-target"]
+    assert [option for option in captured_command if option.startswith("--npu-arch=")] == ["--npu-arch=dav-9201"]
 
     expected_llvm_options = ["-cce-aicore-dcpreload-args=false"]
     if configured_flags is not None:

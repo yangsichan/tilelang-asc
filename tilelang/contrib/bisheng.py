@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
@@ -65,6 +66,29 @@ def get_bisheng_version() -> str:
     if not lines or "clang version " not in lines[0]:
         raise RuntimeError(f"Cannot determine Bisheng version from: {output}")
     return lines[0].strip()
+
+
+@cache
+def supports_device_cvlink_mmap_flag() -> bool:
+    """Return whether bisheng accepts ``--cce-disable-device-cvlink-mmap``.
+
+    Older CANN toolchains (such as 9.2.0 clang 15.0.5) reject the option and
+    abort the whole device compilation, so probe once and only pass it when
+    supported.
+    """
+    command = [find_bisheng_path(), "--cce-disable-device-cvlink-mmap", "--version"]
+    timeout = env.get_compile_timeout_seconds()
+    timeout = 60 if timeout is None else min(timeout, 60)
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
 # Prefer the metadata files used by ptoas, then the toolkit's top-level release.
@@ -138,7 +162,9 @@ def normalize_options(options: str | Sequence[str] | None) -> list[str]:
 
 def get_npu_arch(npu_arch: str | None = None) -> str:
     """Resolve the Bisheng NPU architecture option."""
-    return npu_arch or os.environ.get("ASCEND_NPU_ARCH", "dav-3510")
+    from tilelang.ascend.target import resolve_npu_arch
+
+    return resolve_npu_arch(npu_arch)
 
 
 def get_target_npu_arch(target: Target) -> str:
@@ -150,18 +176,52 @@ def get_target_npu_arch(target: Target) -> str:
     return get_npu_arch()
 
 
+@cache
+def _resolve_a6_bisheng_arch(bisheng_path: str) -> str:
+    """Select the accepted A6 spelling with a real device compile probe."""
+    timeout = env.get_compile_timeout_seconds()
+    timeout = 60 if timeout is None else min(timeout, 60)
+    diagnostics = []
+    with tempfile.TemporaryDirectory(prefix="tl_bisheng_arch_") as tmp:
+        source = Path(tmp, "probe.asc")
+        source.write_text('extern "C" __global__ __vector__ void tl_arch_probe() {}\n', encoding="utf-8")
+        for arch in ("dav-9201", "dav-920r1"):
+            command = [
+                bisheng_path,
+                f"--npu-arch={arch}",
+                "-std=c++20",
+                "--cce-aicore-only",
+                str(source),
+                "-o",
+                str(Path(tmp, "probe.aibin")),
+            ]
+            try:
+                result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(f"Bisheng A6 architecture probe failed: {shlex.join(command)}") from exc
+            if result.returncode == 0:
+                return arch
+            diagnostics.append(f"{arch}: {result.stdout}")
+    raise RuntimeError("Bisheng does not support the tested A6 architectures:\n" + "\n".join(diagnostics))
+
+
 def get_bisheng_compile_options(
     npu_arch: str | None = None,
     options: str | Sequence[str] | None = None,
 ) -> list[str]:
     """Return common Bisheng options shared by tvm-ffi and Cython paths."""
+    from tilelang.ascend.target import A6_ARCH
+
     resolved_arch = get_npu_arch(npu_arch)
+    compiler_arch = _resolve_a6_bisheng_arch(find_bisheng_path()) if resolved_arch == A6_ARCH else resolved_arch
     result = ["-O2", "-fPIC", "-std=c++20", "-mllvm", "-cce-aicore-dcpreload-args=false"]
-    if resolved_arch:
-        result.append(f"--npu-arch={resolved_arch}")
-    if resolved_arch in ("dav-9201", "dav-9202", "dav-920r1", "dav-920r2"):
+    result.append(f"--npu-arch={compiler_arch}")
+    if resolved_arch == A6_ARCH:
         result.append("-D__BISHENG_CCEC__")
-    result.extend(normalize_options(options))
+    extra = normalize_options(options)
+    if any(flag.split("=")[0] == "--npu-arch" for flag in extra):
+        raise ValueError("Set the Ascend architecture through Target or ASCEND_NPU_ARCH")
+    result.extend(extra)
     return result
 
 
@@ -189,8 +249,9 @@ def compile_ascend(
         The Ascend kernel source code.
 
     npu_arch : str, optional
-        NPU architecture string passed via ``--npu-arch=<arch>`` (e.g.
-        ``"dav-3510"``).  If *None*, ``ASCEND_NPU_ARCH`` env-var is used.
+        Logical NPU architecture (e.g. ``"dav-920r1"`` or ``"dav-9201"``).
+        A6 compiler spelling is selected by probing Bisheng. If omitted, use
+        ASCEND_NPU_ARCH, the active NPU, or the offline A5 default.
 
     options : str or list of str, optional
         Extra flags forwarded to bisheng.
@@ -225,11 +286,11 @@ def compile_ascend(
         find_bisheng_path(),
         *compile_options,
         "--cce-aicore-only",
-        "--cce-disable-device-cvlink-mmap",  # Avoid ld.lld mmap write amplification on distributed FS
-        temp_code,
-        "-o",
-        file_target,
     ]
+    if supports_device_cvlink_mmap_flag():
+        # Avoid ld.lld mmap write amplification on distributed FS.
+        compile_command.append("--cce-disable-device-cvlink-mmap")
+    compile_command.extend([temp_code, "-o", file_target])
     _run_command(compile_command, code, verbose, "device compilation")
 
     with open(file_target, "rb") as f:

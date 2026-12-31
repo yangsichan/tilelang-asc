@@ -158,9 +158,7 @@ class LibraryGenerator:
             extra_compile_options = []
             command = [
                 find_bisheng_path(),
-                *get_bisheng_compile_options(npu_arch),
-                *configured_options,
-                *explicit_options,
+                *get_bisheng_compile_options(npu_arch, [*configured_options, *explicit_options]),
                 # Avoid using mmap to write linker output, thus more friendly for distributed FS
                 "-Wl,--no-mmap-output-file",
                 "--shared",

@@ -95,6 +95,7 @@ ExtractAscendFuncInfo(const IRModule &mod) {
 }
 
 ffi::Module BuildTileLangAscend(IRModule mod, Target target) {
+  With<Target> scope(target);
   std::string code = AscendCodeGen(mod);
 
   if (const auto f =
@@ -120,6 +121,7 @@ ffi::Module BuildTileLangAscend(IRModule mod, Target target) {
 }
 
 ffi::Module BuildTileLangAscendWithoutCompile(IRModule mod, Target target) {
+  With<Target> scope(target);
   std::string code = AscendCodeGen(mod);
   if (const auto f =
           ffi::Function::GetGlobal("tilelang_callback_ascend_postproc")) {
