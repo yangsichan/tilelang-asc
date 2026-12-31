@@ -3382,7 +3382,7 @@ private:
 // ============================================================================
 SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
   std::vector<std::shared_ptr<IRStructure>> &root = scheduled_tir.tree;
-  int num_aiv_subcores = scheduled_tir.metadata.num_aiv_subcores.value_or(2);
+  int num_aiv_subcores = scheduled_tir.metadata.AivCount();
   CoreMask vector_mask = VectorCoreMask(num_aiv_subcores);
   L0StorageGroups groups(
       CollectL0SFBindings(scheduled_tir.metadata.kernel_root));

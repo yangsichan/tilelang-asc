@@ -36,21 +36,21 @@ def alloc_l1(shape: ShapeType, dtype: DType, scope="shared.l1") -> Buffer:
 
 
 def alloc_ss(shape: ShapeType, dtype: DType = "uint32") -> Buffer:
-    """Allocate scalar storage shared by one AIC and its two AIVs.
+    """Allocate scalar storage shared by a mixed group (3 KiB on A5, 2 KiB on A6).
 
     SS buffers have static shapes, uint32/uint64 elements, and 32-byte aligned
-    allocation bases within the MIX 1:2 group's 3 KiB SS pool. Allocation does
+    allocation bases within the group's SS pool. Allocation does
     not initialize the contents. ``T.view`` may reinterpret the same storage.
     SS follows ordinary buffer optimization semantics; unused accesses may
     be removed. Synchronization establishes publication and slot-reuse order.
 
-    The two AIVs must write disjoint byte ranges. AIV/AIC dependencies use
+    On A5 the two AIVs must write disjoint ranges. AIV/AIC dependencies use
     ordinary automatic cross-core synchronization. Direct AIV peer dependencies
     require explicit synchronization, as with other shared storage. Manual
     kernels must supply their own publication and slot-reuse protocol.
     Automatic multibuffering uses the same ownership and version annotations
     as L1. All views share one version clock; every version counts toward the
-    group's 3072-byte capacity. SS is scalar-only: VF access, DMA and atomics
+    group's capacity. SS is scalar-only: VF access, DMA and atomics
     are not supported.
     """
     dtype = DataType(dtype)
@@ -65,8 +65,11 @@ def alloc_ss(shape: ShapeType, dtype: DType = "uint32") -> Buffer:
     elements = 1
     for extent in extents:
         elements *= int(extent)
-    if elements * dtype.bits // 8 > 3072:
-        raise ValueError("alloc_ss exceeds the MIX 1:2 SS capacity of 3072 bytes")
+    from tilelang.ascend.target import ss_capacity
+
+    capacity = ss_capacity()
+    if elements * dtype.bits // 8 > capacity:
+        raise ValueError(f"alloc_ss exceeds the SS capacity of {capacity} bytes")
     return _with_span(T.sblock_alloc_buffer(extents, str(dtype), scope="shared.ss"))
 
 

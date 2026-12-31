@@ -21,6 +21,7 @@
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
+#include "ascend/target_utils.h"
 #include "backend/common/target_utils.h"
 #include "transform/common/attr.h"
 
@@ -359,9 +360,8 @@ void CodeGenTileLangAscend::PrintFuncPrefix(std::ostream &os) {
   }
   switch (kernel_mode_) {
   case AscendKernelMode::kMix:
-    // dav-3510's direct AIC-to-AIV data paths require the physical 1:2 group.
-    // mix_aiv_count_ controls how many of those AIVs execute the vector body.
-    os << "__global__ __mix__(1, 2) ";
+    // A5 always launches two physical AIVs, even for sids=1.
+    os << "__global__ __mix__(1, " << tl::AscendAivCount() << ") ";
     break;
   case AscendKernelMode::kVector:
     os << "__global__ __vector__ ";
@@ -583,7 +583,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_vector_subcores = false;
   bool has_nd2nz_post_copy = false;
   bool has_cooperative_groups = false;
-  int vector_count = 2;
+  int vector_count = tl::AscendAivCount();
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
     if (const auto *block = n.as<SBlockNode>()) {
       if (block->name_hint == "CUBE")
@@ -593,10 +593,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
         if (auto opt = block->annotations.Get("vector_count")) {
           has_vector_subcores = true;
           const auto *count = opt.value().as<IntImmNode>();
-          ICHECK(count != nullptr && (count->value == 1 || count->value == 2))
-              << "Mixed-kernel vector_count must be the constant integer 1 or "
-                 "2, got "
-              << opt.value();
+          ICHECK(count && count->value >= 1 &&
+                 count->value <= tl::AscendAivCount())
+              << "Invalid vector_count for Ascend target: " << opt.value();
           vector_count = count->value;
         }
       }
@@ -676,8 +675,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   }
 
   if (has_vector && (has_cube || has_vector_subcores)) {
-    // An explicit subcore group needs the 1C2V launch geometry even when
-    // its Cube stream is empty. A pure Vector launch exposes only sid 0.
+    // Preserve the target's mixed launch geometry for explicit groups.
     kernel_mode_ = AscendKernelMode::kMix;
     mix_aiv_count_ = vector_count;
   } else if (has_cube) {
@@ -928,7 +926,7 @@ void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
       PrintIndent();
       stream << "if ASC_IS_AIV {\n";
       int scope = BeginScope();
-      if (mix_aiv_count_ == 1) {
+      if (mix_aiv_count_ == 1 && tl::AscendAivCount() == 2) {
         PrintIndent();
         stream << "if (asc_get_sub_block_id() == 0) {\n";
         int active_aiv_scope = BeginScope();
@@ -1520,6 +1518,10 @@ void CodeGenTileLangAscend::EmitGmToL1Copy_(const CallNode *op) {
 void CodeGenTileLangAscend::EmitL0cToUbufCopy_(const CallNode *op) {
   ICHECK_EQ(op->args.size(), 26)
       << "tl.ascend_copy_matrix_cc_to_ub expects exactly 26 arguments";
+  if (tl::AscendAivCount() == 1) {
+    ICHECK(is_zero(op->args[7]) && is_zero(op->args[8]))
+        << "A6 L0C->UB requires single-destination mode and sub_blockid=0";
+  }
 
   PrintIndent();
   stream << "asc_set_l0c_copy_nz_para(1, 0, 0);\n";
@@ -3086,7 +3088,7 @@ void CodeGenTileLangAscend::VisitStmt_(const AttrStmtNode *op) {
         PrintIndent();
         PrintType(iv->var.dtype(), stream);
         stream << " " << AllocVarID(iv->var.get()) << " = ";
-        if (iv->thread_tag == "cthread") {
+        if (iv->thread_tag == "cthread" && tl::AscendAivCount() == 2) {
           stream << "asc_get_sub_block_id()";
         } else {
           stream << "0";
@@ -3149,12 +3151,14 @@ void CodeGenTileLangAscend::VisitStmt_(const AllocBufferNode *op) {
     stream << " *" << vid << " = (" << qualifier << " ";
     PrintType(dtype, stream);
     if (tl::IsSSBuffer(op->buffer)) {
-      ICHECK(kernel_mode_ == AscendKernelMode::kMix && mix_aiv_count_ == 2)
-          << "SS buffers require a MIX kernel with two AIVs";
+      ICHECK(kernel_mode_ == AscendKernelMode::kMix &&
+             mix_aiv_count_ == tl::AscendAivCount())
+          << "SS buffers require a MIX kernel with all physical AIVs";
       auto elements = GetRef<AllocBuffer>(op).ConstantAllocationSize();
       ICHECK(elements.has_value() && elements.value() > 0 &&
-             elements.value() <= 3072 / dtype.bytes())
-          << "SS allocations require a static total size of at most 3072 bytes";
+             elements.value() <= tl::AscendSSMemoryBytes() / dtype.bytes())
+          << "SS allocations require a static total size of at most "
+          << tl::AscendSSMemoryBytes() << " bytes";
     }
     // SS, like L1, starts at zero in its own address space. This is the
     // dav-3510 device value returned by AscendC::GetSsbufBaseAddr().

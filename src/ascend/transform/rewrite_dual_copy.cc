@@ -22,8 +22,10 @@
  * \brief Lower Ascend dual-copy operations using the enclosing cthread sid.
  */
 
+#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/buffer.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
@@ -37,6 +39,7 @@
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
 #include "ascend/op/utils.h"
+#include "ascend/target_utils.h"
 #include "op/copy.h"
 #include "op/utils.h"
 #include "support/check.h"
@@ -219,6 +222,169 @@ private:
   bool needs_sid_{false};
 };
 
+// Check implicit launches before specializing sid to zero. A guard may
+// restrict work to AIV0, but AIV1 must never contribute a separate region.
+class ImplicitAivCheck : public StmtExprVisitor {
+public:
+  explicit ImplicitAivCheck(Var sid) : sid_(std::move(sid)) {}
+
+private:
+  static constexpr const char *kMessage =
+      "A6 has one AIV. This implicit launch depends on a second AIV. "
+      "Use T.MixedKernel(..., sids=1) or T.Vector(vector=1) and cover the "
+      "full tile on AIV0.";
+
+  bool DependsOnSid(const PrimExpr &expr) const {
+    return UsesVar(expr, [&](const VarNode *v) { return v == sid_.get(); });
+  }
+
+  PrimExpr At(const PrimExpr &expr, int sid) {
+    return analyzer_.Simplify(
+        Substitute(expr, {{sid_, IntImm(sid_.dtype(), sid)}}));
+  }
+
+  void CheckPartition(const PrimExpr &expr) {
+    PrimExpr value = Substitute(expr, bindings_);
+    if (DependsOnSid(value)) {
+      TVM_FFI_CHECK(analyzer_.CanProveEqual(At(value, 0), At(value, 1)),
+                    ValueError)
+          << kMessage << " Partitioned index or loop bound: " << expr;
+    }
+  }
+
+  void VisitStmt_(const BindNode *op) final {
+    PrimExpr value = Substitute(op->value, bindings_);
+    if (DependsOnSid(value))
+      bindings_.Set(op->var, value);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const IfThenElseNode *op) final {
+    PrimExpr cond = Substitute(op->condition, bindings_);
+    if (DependsOnSid(cond)) {
+      PrimExpr first = At(cond, 0), second = At(cond, 1);
+      if (!analyzer_.CanProveEqual(first, second)) {
+        // A guard such as sid == 0 has no work on the second AIV.
+        if (is_zero(second) && !op->else_case.has_value())
+          return;
+        TVM_FFI_THROW(ValueError) << kMessage << " Guard: " << cond;
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    CheckPartition(op->min);
+    CheckPartition(op->extent);
+    if (op->step.has_value())
+      CheckPartition(op->step.value());
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void CheckIndices(const Buffer &buffer, const Array<PrimExpr> &indices) {
+    // Local UB addresses are private to each AIV. Check partitions of
+    // memory shared with the other AIV or the cube.
+    if (IsGlobalBuffer(buffer) || IsL1Buffer(buffer) || IsL0CBuffer(buffer) ||
+        IsSSBuffer(buffer)) {
+      for (size_t i = 0; i < indices.size(); ++i) {
+        if (indices.size() == buffer->shape.size() && is_one(buffer->shape[i]))
+          continue;
+        CheckPartition(indices[i]);
+      }
+    }
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(region())) {
+      // tl.region carries the starting BufferLoad, access mask and extents.
+      for (size_t i = 2; i < op->args.size(); ++i)
+        CheckPartition(op->args[i]);
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    CheckIndices(op->buffer, op->indices);
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    CheckIndices(op->buffer, op->indices);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  Var sid_;
+  Map<Var, PrimExpr> bindings_;
+  arith::Analyzer analyzer_;
+};
+
+// A PrimFunc can be built before tilelang.lower receives a Target.
+// Only specialize implicit counts. Explicit two-AIV requests must fail.
+class SingleAivLaunch : public StmtMutator {
+  bool auto_vector_{false};
+
+  Stmt VisitStmt_(const SBlockNode *op) final {
+    bool saved = auto_vector_;
+    bool implicit = op->annotations.count("tl.auto_aiv_count");
+    auto_vector_ = implicit && op->name_hint == "VECTOR";
+    SBlock block = Downcast<SBlock>(StmtMutator::VisitStmt_(op));
+    auto_vector_ = saved;
+    if (implicit) {
+      auto *writer = block.CopyOnWrite();
+      writer->annotations.Set("vector_count", Integer(1));
+      writer->annotations.erase("tl.auto_aiv_count");
+    }
+    return block;
+  }
+
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    const auto *iv = op->node.as<IterVarNode>();
+    if (op->attr_key != tirx::attr::thread_extent || !iv ||
+        iv->thread_tag != "cthread")
+      return StmtMutator::VisitStmt_(op);
+    const auto *realize = op->body.as<SBlockRealizeNode>();
+    const auto *block =
+        realize ? realize->block.get() : op->body.as<SBlockNode>();
+    if (!auto_vector_ &&
+        !(block && block->annotations.count("tl.auto_aiv_count")))
+      return StmtMutator::VisitStmt_(op);
+    ImplicitAivCheck check(iv->var);
+    check(op->body);
+    IterVar sid(Range(0, 1), iv->var, iv->iter_type, iv->thread_tag);
+    return AttrStmt(sid, op->attr_key, Integer(1), VisitStmt(op->body),
+                    op->span);
+  }
+};
+
+class A6CopyValidator : public StmtExprVisitor {
+  void VisitStmt_(const AttrStmtNode *op) final {
+    const auto *iv = op->node.as<IterVarNode>();
+    if (op->attr_key == tirx::attr::thread_extent && iv &&
+        iv->thread_tag == "cthread") {
+      TVM_FFI_CHECK(is_one(op->value), ValueError)
+          << "A6 requires a single AIV (cthread extent 1)";
+      analyzer_.Bind(iv->var, make_zero(iv->var.dtype()));
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (IsAscendCopyCall(op) && !op->annotations.empty()) {
+      AscendCopy copy(op->args, op->annotations);
+      TVM_FFI_CHECK(copy->dual_dst_ctl == 0 && !op->annotations.count("double"),
+                    ValueError)
+          << "A6 has one AIV and does not support T.dual_copy. Use T.copy "
+             "with a full tile or explicit single-AIV slices.";
+      TVM_FFI_CHECK(analyzer_.CanProveEqual(copy->sub_blockid, Integer(0)),
+                    ValueError)
+          << "A6 requires sub_blockid=0, got " << copy->sub_blockid;
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  arith::Analyzer analyzer_;
+};
+
 class DualCopyRewriter : public StmtMutator {
 public:
   explicit DualCopyRewriter(bool allow_root_sid_synthesis)
@@ -368,6 +534,13 @@ private:
 tvm::transform::Pass RewriteDualCopy() {
   auto pass_func = [](PrimFunc func, const IRModule &,
                       const tvm::transform::PassContext &pass_context) {
+    AscendTargetScope scope(func->GetAttr<Target>(tvm::attr::kTarget));
+    if (AscendAivCount() == 1) {
+      func.CopyOnWrite()->body = SingleAivLaunch()(func->body);
+      A6CopyValidator validator;
+      validator(func->body);
+      return func;
+    }
     bool enable_auto_schedule =
         pass_context->GetConfig<Bool>(kEnableAutoSchedule, Bool(true)).value();
     func.CopyOnWrite()->body =

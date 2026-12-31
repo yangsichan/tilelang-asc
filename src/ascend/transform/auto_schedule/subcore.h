@@ -47,8 +47,7 @@ public:
                         const Var &sid) {
     ICHECK(!root->annotations.count(kSplitSubcores));
     ScheduledTIR scheduled = DecodeScheduledTIR(root, outer_ctx);
-    SubcoreProjector projector(sid,
-                               scheduled.metadata.num_aiv_subcores.value_or(2));
+    SubcoreProjector projector(sid, scheduled.metadata.AivCount());
     projector.FindVaryingValues(scheduled.tree);
     if (!projector.NeedsProjection(scheduled.tree))
       return root;

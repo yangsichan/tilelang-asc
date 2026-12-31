@@ -1,17 +1,37 @@
-# TileLang Ascend 950 Backend
+# TileLang Ascend Backend (A5 and A6)
 
 This guide shows how to install TileLang and run kernels on **Huawei Ascend
-950 NPUs**. The Ascend dialect reuses TileLang's shared frontend, with Ascend-specific
+950 (A5) and 960 (A6) NPUs**. The Ascend dialect reuses TileLang's shared frontend, with Ascend-specific
 lowering, scheduling, synchronization, and code generation for Cube and Vector
 execution.
 
 ![Ascend 950 backend architecture](../../images/ascend-950-backend-architecture.png)
 
+## Architecture selection
+
+| Device family | Target architecture | Mixed launch | SS per group | Code generation |
+| --- | --- | --- | --- | --- |
+| A5 (Ascend950) | `dav-3510` | `__mix__(1, 2)` | 3 KiB | AscendC and PTO |
+| A6 (Ascend960) | `dav-920r1` | `__mix__(1, 1)` | 2 KiB | AscendC |
+
+On A5, `T.MixedKernel` defaults to two active AIVs; `sids=1` restricts
+execution to AIV0 while preserving the physical two-AIV launch. On A6 the
+only valid sub-block ID is zero, and explicit two-AIV launches and
+`T.dual_copy` are unsupported. A5 kernels with two-AIV work partitioning must
+be adapted to cover the full logical output on the single AIV.
+
+Both targets use 248 KiB UB per AIV (256 KiB minus 8 KiB reserved).
+A SIMT VF reserves another 32 KiB, leaving 216 KiB. Account for all physical
+buffer versions, alignment gaps and simultaneously live allocations.
+
+For source-only lowering, set `enable_device_compile=False` on
+`tilelang.lower` and inspect the artifact's `kernel_source`.
+
 ## Installation
 
 ### Prerequisites
 
-To compile and run kernels, use an Ascend 950 environment with:
+To compile and run kernels, use an A5 or A6 environment with:
 
 - A compatible Ascend driver and CANN toolkit, including `bisheng`, the
   CCE-capable `ld.lld`, and the Ascend runtime libraries.
@@ -79,7 +99,7 @@ even with the same TileLang version and target.
 ### Selecting AscendC or PTO code generation
 
 On Ascend NPUs the default target is `ascend`, which uses the AscendC code
-generator. Select a different device code generator with
+generator. PTO is available on A5 only. On A5, select a different device code generator with
 `TILELANG_DEFAULT_TARGET` or the `target` argument of `@tilelang.jit` and
 `tilelang.compile`:
 
@@ -106,7 +126,9 @@ export TILELANG_EXECUTION_BACKEND=pto      # or: pto only (legacy Cython launche
 
 `target="ascend", execution_backend="pto"` also selects PTO with the legacy
 Cython launcher. It remains supported for compatibility, but new code should
-use `target="pto"`.
+use `target="pto"` on A5. On A6, use AscendC.
+
+### A5: dual-AIV GEMM + ReLU
 
 The following example implements the same GEMM with a fused ReLU epilogue as
 the [main README](../../README.md#quick-start), while using Huawei Ascend 950
@@ -182,9 +204,36 @@ print("GEMM + ReLU passed.")
   [DeepGEMM copy kernels](../../examples/ascend/deepgemm/kernels/copy.py)
   for cache policies in optimized matrix kernels.
 
+### A6: adapting the GEMM + ReLU epilogue
+
+The A5 example above relies on dual-destination copies. For A6, keep the
+same GEMM and persistent tile structure, but make the following changes:
+
+- Choose `block_N=128` (instead of 224) so the full `256 × 128` float32
+  accumulator tile fits in UB with the SIMT reservation.
+- Allocate the entire output tile in UB, not `block_M // 2` rows. Set its
+  buffer versions to one in this example to keep the allocation within budget.
+- Replace each `T.dual_copy` by `T.copy` and process all rows in the SIMT loop.
+  Keep the final global store region equal to the full tile.
+
+```python
+C_ub = T.alloc_shared((block_M, block_N), T.float32)
+T.annotate_buffer_versions({C_ub: 1})
+# Inside the persistent tile loop, after the GEMM reduction:
+T.copy(C_l0c, C_ub)
+with T.SimtVF(threads=128):
+    for i, j in T.Parallel(block_M, block_N):
+        C_ub[i, j] = T.max(C_ub[i, j], 0)
+T.copy(C_ub, C[m : m + block_M, n : n + block_N], l2_cache_ctrl="NOTALLOC_PW")
+```
+
+This uses one AIV for the whole output; the host call can still use
+`target="ascend"`. When adapting other A5 kernels, also review any `sid`-based
+partitioning or alternating iteration guards, since a second AIV is absent.
+
 ## Writing Ascend Kernels
 
-### Selecting PTO code generation
+### Selecting PTO code generation (A5 only)
 
 `target="pto"` uses the same Ascend lowering pipeline as AscendC but selects
 PTODSL code generation and the PTO backend module. For example, use
@@ -216,7 +265,7 @@ TileLang path divides the work as follows:
 
 | Area | You write with TileLang | Ascend C code you can skip | What the compiler does |
 | --- | --- | --- | --- |
-| Buffering and data movement | `T.alloc_*`, `T.copy`, `T.dual_copy` | `TPipe` / `TQue` setup and DMA calls | Plans storage; lowers copies and supported layout conversions |
+| Buffering and data movement | `T.alloc_*`, `T.copy`, `T.dual_copy` (A5) | `TPipe` / `TQue` setup and DMA calls | Plans storage; lowers copies and supported layout conversions |
 | Tiling and tiled operators | Shapes/dtypes, tile sizes, block count, and ops such as `T.gemm` | Low-level operator implementations | Lowers tiled ops to hardware instructions |
 | SIMT computation | Scalar code and `T.Parallel` in `T.SimtVF(threads=...)` | Thread mapping and barrier placement | Maps iterations to threads; inserts barriers for detected cross-thread hazards |
 | SIMD computation | Explicit `T.simd.*` operations and masks in `T.SimdVF()` | Device-function boilerplate | Lowers SIMD ops into device functions |
@@ -247,6 +296,10 @@ separately for each valid batch. The destination must use a canonical matrix lay
 This batched path is not supported by the PTO target.
 
 ## Examples
+
+Examples using explicit two-AIV execution or `T.dual_copy` target A5.
+For A6, adapt their copy regions, UB allocations, and vector loop coverage
+as described above before running them.
 
 Start with the [persistent GEMM](../../examples/ascend/example_gemm.py), which
 demonstrates swizzling, pipelining, precision modes and mixed-core epilogues.

@@ -643,7 +643,7 @@ tvm::transform::Pass ResolveCore() {
                            scheduled_tir.metadata.buffer_versions,
                            context.outer_sid,
                            L0StorageGroups(CollectL0SFBindings(context.root)),
-                           scheduled_tir.metadata.num_aiv_subcores.value_or(2));
+                           scheduled_tir.metadata.AivCount());
           return EncodeScheduledTIR(std::move(scheduled_tir));
         });
   };

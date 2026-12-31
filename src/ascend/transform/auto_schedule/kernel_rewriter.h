@@ -34,6 +34,7 @@
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include "ascend/target_utils.h"
 #include "support/check.h"
 #include "transform/common/constr_visitor.h"
 
@@ -140,6 +141,7 @@ private:
 inline PrimFunc RewriteTilelangKernels(PrimFunc func, const char *pass_name,
                                        const TilelangKernelRewrite &rewrite,
                                        bool require_kernel) {
+  AscendTargetScope scope(func->GetAttr<Target>(tvm::attr::kTarget));
   std::vector<TilelangKernelContext> kernel_contexts =
       kernel_rewriter_detail::TilelangKernelContextCollector::Collect(
           func->body);

@@ -104,6 +104,10 @@ def dual_copy(
     Raises:
         ValueError: If the split direction cannot be inferred from shapes.
     """
+    from tilelang.ascend.target import current_aiv_count
+
+    if current_aiv_count() == 1:
+        raise ValueError("A6 does not support T.dual_copy. Use single-destination T.copy.")
     src_shape = _get_shape(src)
     dst_shape = _get_shape(dst)
 

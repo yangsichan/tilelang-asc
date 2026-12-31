@@ -473,6 +473,59 @@ def _make_subcore_gemm(pattern, steps, unit_flag=0):
 
 
 @pytest.mark.parametrize("pattern", ["epilogue", "fixed", "halves", "switch"])
+@pytest.mark.parametrize("via_jit", [False, True])
+def test_a6_rejects_implicit_second_aiv(pattern, via_jit):
+    target = tvm.target.Target({"kind": "ascend", "arch": "dav-920r1"})
+
+    @tilelang.jit(target=target)
+    def kernel(steps):
+        return _make_subcore_gemm(pattern, steps)
+
+    func = kernel.get_tir(5) if via_jit else _make_subcore_gemm(pattern, 5)
+    with pytest.raises(ValueError, match="second AIV.*sids=1"):
+        tilelang.lower(func, target=target, enable_device_compile=False)
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_a6_rejects_implicit_vector_slice(bound):
+    target = tvm.target.Target({"kind": "ascend", "arch": "dav-920r1"})
+
+    def make_kernel():
+        @T.prim_func
+        def main(A: T.Tensor((64,), "float32"), B: T.Tensor((64,), "float32")):
+            with T.Kernel(1), T.Vector() as sid:
+                ub = T.alloc_shared((32,), "float32")
+                offset = sid * 32
+                T.copy(A[offset : offset + 32], ub)
+                T.copy(ub, B[offset : offset + 32])
+
+        return main
+
+    if bound:
+        with target:
+            func = make_kernel()
+    else:
+        func = make_kernel()
+    with pytest.raises(ValueError, match="second AIV.*vector=1"):
+        tilelang.lower(func, target=target, enable_device_compile=False)
+
+
+@pytest.mark.parametrize("sids", [None, 1])
+def test_a6_accepts_single_aiv_guard(sids):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float32"), B: T.Tensor((64,), "float32")):
+        with T.MixedKernel(1, sids=sids) as (_, sid):
+            ub = T.alloc_shared((64,), "float32")
+            if sid == 0:
+                T.copy(A, ub)
+                T.copy(ub, B)
+
+    target = {"kind": "ascend", "arch": "dav-920r1"}
+    source = tilelang.lower(main, target=target, enable_device_compile=False).kernel_source
+    assert "__mix__(1, 1)" in source and "* B)" in source
+
+
+@pytest.mark.parametrize("pattern", ["epilogue", "fixed", "halves", "switch"])
 def test_subcore_roles_survive_complete_lowering(pattern):
     snapshots = {}
 

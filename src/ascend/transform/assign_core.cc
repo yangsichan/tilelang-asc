@@ -418,7 +418,7 @@ tvm::transform::Pass AssignCore() {
           ScheduledTIR scheduled_tir =
               DecodeScheduledTIR(root, context.outer_ctx);
           AssignCoreMasks(scheduled_tir.tree, context.outer_sid,
-                          scheduled_tir.metadata.num_aiv_subcores.value_or(2));
+                          scheduled_tir.metadata.AivCount());
           return EncodeScheduledTIR(std::move(scheduled_tir));
         });
   };
