@@ -131,7 +131,11 @@ struct float_e5m2_t {
 // using fp8_e4_t = tl::float_e4m3_t;
 using fp8_e4_t = float8_e4m3_t;
 using fp8_e5_t = tl::float_e5m2_t;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+using fp8_e8_t = float8_e8m0_t;
+#else
 using fp8_e8_t = uint8_t;
+#endif
 
 using fp8_e4_2_t = uint16_t;
 using fp8_e4_4_t = uint32_t;

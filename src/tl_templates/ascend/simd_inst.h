@@ -285,13 +285,55 @@ __simd_callee__ inline vector_bool psel(vector_bool src_0, vector_bool src_1,
   return dst;
 }
 
-// Keep conversion dispatch on the CCE intrinsic to cover its full type matrix.
+#if (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
+#define SIMD_INST_TRY_E8M0(CApi)                                               \
+  if constexpr (part == PART_ODD && requires { CApi##_v2(dst, src, mask); }) { \
+    return CApi##_v2(dst, src, mask);                                          \
+  }                                                                            \
+  if constexpr (part == PART_EVEN && requires { CApi(dst, src, mask); }) {     \
+    return CApi(dst, src, mask);                                               \
+  }
+
+template <typename Dst, typename Src, typename Round, typename Sat,
+          typename Part, typename Mode>
+__simd_callee__ inline void vcvt_e8m0(Dst &dst, Src src, vector_bool mask,
+                                      Round round, Sat sat, Part part,
+                                      Mode mode) {
+  if constexpr (round == ROUND_C && sat == RS_ENABLE) {
+    SIMD_INST_TRY_E8M0(asc_bfloat162e8m0_ru_sat)
+  } else if constexpr (round == ROUND_C) {
+    SIMD_INST_TRY_E8M0(asc_bfloat162e8m0_ru)
+  } else if constexpr (round == ROUND_Z && sat == RS_ENABLE) {
+    SIMD_INST_TRY_E8M0(asc_bfloat162e8m0_rz_sat)
+  } else if constexpr (round == ROUND_Z) {
+    SIMD_INST_TRY_E8M0(asc_bfloat162e8m0_rz)
+  }
+  ::vcvt_bf162e8m0(dst, src, mask, round, sat, part, mode);
+}
+
+template <typename Dst, typename Src, typename Part, typename Mode>
+__simd_callee__ inline void vcvt_e8m0(Dst &dst, Src src, vector_bool mask,
+                                      Part part, Mode mode) {
+  SIMD_INST_TRY_E8M0(asc_e8m02bfloat16)
+  ::vcvt_e8m02bf16(dst, src, mask, part, mode);
+}
+#undef SIMD_INST_TRY_E8M0
+#endif
+
 // The trailing controls vary by dtype: part/round, optional rs/part, then mode.
 template <typename U, typename SrcVec, typename... Controls>
 __simd_callee__ inline vec_t<U> vcvt(SrcVec src, vector_bool mask,
                                      Controls... controls) {
   vec_t<U> dst;
-  ::vcvt(dst, src, mask, controls...);
+#if (__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202)
+  if constexpr (std::is_same<U, float8_e8m0_t>::value ||
+                std::is_same<SrcVec, vector_f8e8m0>::value) {
+    vcvt_e8m0(dst, src, mask, controls...);
+  } else
+#endif
+  {
+    ::vcvt(dst, src, mask, controls...);
+  }
   return dst;
 }
 
